@@ -1,5 +1,32 @@
 # Changelog
 
+## [1.58.0](https://github.com/openai/openai-cli/compare/v1.57.2...v1.58.0) (2026-11-29)
+
+
+### Features
+
+* clarify key and service-account inventory ([#422](https://github.com/openai/openai-cli/issues/422)) ([3565f80](https://github.com/openai/openai-cli/commit/3565f8027a6cd7c923f1306d4df391776868e43d))
+
+## [1.57.2](https://github.com/openai/openai-cli/compare/v1.57.1...v1.57.2) (2026-11-28)
+
+
+### Bug Fixes
+
+* bump the go-minor-and-patch group across 1 directory with 3 updates ([#793](https://github.com/openai/openai-cli/issues/793)) ([f0db96c](https://github.com/openai/openai-cli/commit/f0db96ccf90311905ed7db11d5e44af79d9a9d84))
+
+## [1.57.1](https://github.com/openai/openai-cli/compare/v1.57.0...v1.57.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* bump the golang-x group across 1 directory with 2 updates ([#792](https://github.com/openai/openai-cli/issues/792)) ([c4b1537](https://github.com/openai/openai-cli/commit/c4b153704c9c202bbea264db27ccba2110589704))
+
+
+### Chores
+
+* **api:** correct metadata documentation ([#799](https://github.com/openai/openai-cli/issues/799)) ([6334136](https://github.com/openai/openai-cli/commit/6334136d330ebe2126c3d3b4a085f7c7f6190702))
+* **deps:** update openai-go to v3.108.0 ([#794](https://github.com/openai/openai-cli/issues/794)) ([450bd20](https://github.com/openai/openai-cli/commit/450bd20c5dfa8806dc796c65bcdc3b240c76e714))
+
 ## [1.57.0](https://github.com/openai/openai-cli/compare/v1.56.1...v1.57.0) (2026-11-24)
 
 

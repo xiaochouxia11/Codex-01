@@ -106,8 +106,10 @@ For scripts, supply `OPENAI_API_KEY` through your environment or secret manager.
 ### Send a request
 
 ```sh
-openai responses create --model gpt-5.5 --input "Say this is a test"
+openai responses create --input "Say this is a test"
 ```
+
+New requests with input use `gpt-6.2-sol` on global, US, and EU OpenAI endpoints. Use `--model` to choose another model.
 
 ### Generate an image and save it locally
 
@@ -251,6 +253,7 @@ In PowerShell, press Enter after `openai images generate` to open the picker.
 | Upload and download files | [Files](docs/files.md) |
 | Submit batches and collect results | [Batches](docs/batches.md) |
 | Create vector stores, upload files, and search | [Vector stores](docs/vector-store-workspace.md) |
+| Replay a Decisions Playground request | [Decisions](docs/decisions-playground.md) |
 | Generate speech and work with audio | [Audio](docs/audio-workbench.md) |
 | Inspect and count tokens locally | [Tokenizer](docs/local-utilities.md) |
 | Test webhook handling | [Webhooks](docs/webhook-testing.md) |

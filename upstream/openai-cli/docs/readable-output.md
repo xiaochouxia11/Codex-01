@@ -9,11 +9,28 @@ openai files retrieve --file-id file-example
 openai files retrieve --file-id file-example | cat
 ```
 
-Objects show labeled fields. Nested values stay grouped. In a terminal, list
-commands show a table below your command when the columns fit. Wider or nested
-records use labeled fields. Pipes, explicit `--format text`, and live streams
-print individual records as they arrive. An empty list shows `No results.`
+Objects show labeled fields. Nested values stay grouped. In automatic terminal
+output, a completed plain-text result from `openai responses create` shows the
+answer first, followed by its model, response ID, and additional fields.
+The metadata labels use the CLI palette. For the detailed view, choose
+`--format text`. Structured responses and results with tool calls, citations,
+or refusals also use the detailed view.
+
+In a terminal, list commands show a table below your command when the columns
+fit. Records that need more space or have unfamiliar fields use labeled text.
+Pipes, explicit `--format text`, and live streams print individual records as
+they arrive. An empty list shows `No results.`
 and `--max-items 0` writes nothing.
+
+Known API timestamps in readable records use your local time zone and include
+the UTC offset. The CLI uses the first set value of `LC_ALL`, `LC_TIME`, and
+`LANG` for supported date layouts. Other locales use an ISO-style layout.
+Date-only fields use the same date layout and retain their calendar day.
+JSON, other data formats, and field extraction keep the original API values.
+
+In a terminal, `openai admin admin-api-keys list` shows the name, owner, masked
+key, and complete Admin key ID. Readable output uses `[redacted]` for the masked
+key. Choose `--format text` for inventory details such as creation and expiry.
 
 ## Browsing a list
 

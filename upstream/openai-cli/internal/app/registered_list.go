@@ -285,19 +285,23 @@ func registeredListRequest(request *http.Request, next option.MiddlewareNext) (*
 	}
 	response, err := next(request)
 	if err == nil && response != nil && response.Body != nil && response.StatusCode >= 200 && response.StatusCode < 300 {
-		response.Body = &listPageContinuation{ReadCloser: response.Body, accepted: func(page *listPageContinuation) {
-			metadata := &listPageMetadata{requestKey: key, hasMoreField: page.hasMoreField, more: page.more}
-			source.mu.Lock()
-			defer source.mu.Unlock()
-			if bound {
-				history.page = metadata
-			} else if history != nil && source.history == history && readNumber == history.readNumber {
-				source.pending.acceptDuringRead(history, metadata)
-			} else if source.readers == 0 || history != nil && (!history.reading || readNumber != history.readNumber) {
-				// A synchronous SDK continuation cannot finish after its Next returned.
-				source.pending.add(metadata)
-			}
-		}}
+		response.Body = &listPageContinuation{
+			ReadCloser:     response.Body,
+			checkInventory: request.Context().Value(keyInventoryScopeKey{}) != nil,
+			accepted: func(page *listPageContinuation) {
+				metadata := &listPageMetadata{requestKey: key, hasMoreField: page.hasMoreField, more: page.more}
+				source.mu.Lock()
+				defer source.mu.Unlock()
+				if bound {
+					history.page = metadata
+				} else if history != nil && source.history == history && readNumber == history.readNumber {
+					source.pending.acceptDuringRead(history, metadata)
+				} else if source.readers == 0 || history != nil && (!history.reading || readNumber != history.readNumber) {
+					// A synchronous SDK continuation cannot finish after its Next returned.
+					source.pending.add(metadata)
+				}
+			},
+		}
 	}
 	return response, err
 }
@@ -349,16 +353,22 @@ func collectListIterator[T any](list *registeredList, source PreparedListIterato
 		list.display = previous
 		list.mu.Unlock()
 	}()
+	emitted := false
 	for rows.Next() {
 		if !loadedPage && len(list.rows) >= list.pageSize && !list.yieldPending() {
 			return context.Canceled
 		}
 		list.rows = append(list.rows, rows.Current().Result)
+		emitted = true
 	}
 	if rows.LimitReached() {
 		list.unknownTotal = true
 	}
-	return rows.Err()
+	err := rows.Err()
+	if err == nil && !emitted && list.notice == "" && len(list.rows) == 0 {
+		list.notice = keyInventoryEmptyMessage(opts)
+	}
+	return err
 }
 
 func (list *registeredList) collectResponse(value gjson.Result, opts ShowJSONOpts) error {

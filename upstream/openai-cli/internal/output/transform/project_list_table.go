@@ -35,6 +35,14 @@ func ProjectRecordTable(ctx context.Context, operation string, items []gjson.Res
 	if err := ctx.Err(); err != nil {
 		return ListTableProjection{}, err
 	}
+	// Admin keys have a dedicated projection that masks the key. Other
+	// inventory routes need their scoped, redacted labeled presentation.
+	if resource := KeyInventoryResource(Route{Operation: operation, OutputKind: OutputPageItem}); resource != "" {
+		if resource == adminAPIKeyResource {
+			return projectAdminAPIKeyTable(ctx, items)
+		}
+		return ListTableProjection{}, nil
+	}
 	var object string
 	var headers, fields []string
 	switch operation {
