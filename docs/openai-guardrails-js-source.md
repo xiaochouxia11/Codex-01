@@ -1,8 +1,8 @@
 # openai/openai-guardrails-js 同步记录
 
 - 上游：https://github.com/openai/openai-guardrails-js
-- 上游提交：23b1276422d543a6abc7d3fe1317469f3e68e4de
-- 上游 tree：c31dfb6d8567ac7a9d24a48b0b4e442067cee64d
+- 上游提交：62939c0744e84ae8219cca10d127315389926958
+- 上游 tree：b8cb2fa22307d2cb2928e916170a29b3e75be5b3
 - 目录：upstream/openai-guardrails-js/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
