@@ -1,5 +1,50 @@
 # @openai/agents-core
 
+## 0.23.1
+
+### Patch Changes
+
+- 5c708cf: feat(core): Pass the tool call ID to apply_patch editors, including the sandbox function fallback (#2094).
+- dad5f76: fix(core): Require `@modelcontextprotocol/client` ^2.3.0 for its default redirect restrictions in SSE and Streamable HTTP (#2794). Modern tool listing stops on a repeated cursor only when the tools also repeat. If the tools change, listing continues and can hit `maxListPages`. Legacy clients still reject repeated cursors.
+- 90fc5e5: fix(mcp): Keep refused redirects out of tool discovery traces and tool output. Redirect errors now report the operation and HTTP status without the response body, reason phrase or destination. HTTP errors keep their SDK code and status (follow-up to #2794).
+- fb98a1f: fix(core): Preserve response-level `providerData` in `rawResponses` for streamed runs (#2808).
+- d8ecae1: docs(core): Clarify when the runner uses an agent's model or the runner default (#2707).
+- 8720442: fix: Preserve exact tool approval decisions when changing defaults, including saved runs.
+- 93f5dc6: fix(realtime): honor OPENAI_AGENTS_DISABLE_TRACING for Realtime API tracing (#2768)
+- c8eb1d7: fix(core): stop model retries once a parallel input guardrail has tripped (#2770)
+
+## 0.23.0
+
+### Minor Changes
+
+- ccceb64: fix(sandbox): require current trusted manifests when restoring environment values and reject unbound persisted secret references
+
+### Patch Changes
+
+- 5bd88d8: fix: keep nested approvals from `Agent.asTool()` when a `customOutputExtractor` is set by skipping the extractor until the nested run completes (#2099).
+- 31ca2f0: fix(tracing): keep logging valid spans when the console exporter skips an unserializable span (#2383)
+- efe1bde: Update compatible dependencies and preserve nested response usage details with the existing bounded schema.
+- 57d891f: fix(session): defer automatic compaction for pending shell, apply_patch, and computer approvals (#2784)
+- 78b7d5d: fix(core): end owned traces when the traced operation throws
+- 32e078b: fix(core): Respect `maxBatchSize` when flushing traces or shutting down the batch trace processor.
+- 90a6b52: fix: preserve sandbox permission checks in macOS test fixtures.
+- 3262619: fix(core): Allow MCP server names and custom tool cache keys such as `constructor` and `__proto__` during discovery and invalidation.
+- 049dbb3: fix(core): retain redacted tool results in session history after out-of-order approvals
+- d8ae689: fix: require replay-safety evidence before retrying hosted MCP requests
+- ad5567d: fix(core): preserve completed sibling results and callback values on approval resume (#2267)
+- 63db723: fix(core): do not emit agent_tool_end when an input guardrail stops a function tool before agent_tool_start (#2101)
+- f096f03: fix: Stream function-tool input to AI SDK UI as arguments arrive (#2317).
+- 624e535: Preserve permission checks in macOS test fixtures.
+- a5dc41f: fix(core): refresh cached MCP tools after invalidation by server name
+- fbc3175: fix(core): release pending and replaced stdio and SSE MCP connections without closing a newer client
+- 704b121: fix(core): Block retries of timed-out streams when the provider explicitly marks replay as unsafe.
+- 7e73b67: fix: preserve rejected tool results on session resume and cancel pending AI SDK UI stream reads
+- 28b6f80: fix(core): close SDK-owned sandbox sessions when startup fails
+- b9d6542: fix(core): allow overlapping tool listings on sessionless Streamable HTTP MCP servers (#2047)
+- 7e17ce6: fix(core): skip shell and apply_patch actions cancelled before execution
+- 4abbb83: fix(openai): snapshot appended messages before queuing compaction session writes
+- ebcef75: fix(core): exclude assistant commentary from structured final output (#2095)
+
 ## 0.22.0
 
 ### Minor Changes

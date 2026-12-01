@@ -317,9 +317,9 @@ export type ToolNotFoundBehavior = 'raise_error' | 'return_error_to_model';
  */
 export type RunConfig = {
   /**
-   * The model to use for the entire agent run. If set, will override the model set on every
-   * agent. String model names are resolved with the configured modelProvider, or the default
-   * model provider if no explicit provider is configured.
+   * The default model for agents that omit `model`. Each agent's own model name or `Model`
+   * instance takes precedence, including after a handoff. The configured `modelProvider`
+   * (or the default provider) resolves model names. The runner uses instances directly.
    */
   model?: string | Model;
 
@@ -1854,6 +1854,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                 guardrailHandlers: {
                   onParallelPromise: guardrailTracker.setPromise,
                   onParallelError: guardrailTracker.setError,
+                  onParallelTripwire: guardrailTracker.markTripwireTriggered,
                 },
                 emitAgentStart: (context, agent, inputItems) => {
                   this.emit('agent_start', context, agent, inputItems);
@@ -2038,6 +2039,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               {
                 onModelFailureUsage: (usage) =>
                   recordModelFailureUsage(usage, state, recordUsage),
+                canRetry: guardrailTracker.canRetry,
                 ...(serverConversationTracker
                   ? {
                       onPossiblyAcceptedRequestFailure: () =>
@@ -2904,6 +2906,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             inputGuardrailDefs: this.inputGuardrailDefs,
             guardrailHandlers: {
               onParallelPromise: guardrailTracker.setPromise,
+              onParallelTripwire: guardrailTracker.markTripwireTriggered,
               onParallelError: (err) => {
                 guardrailTracker.setError(err);
               },
@@ -3191,6 +3194,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               {
                 onModelFailureUsage: (usage) =>
                   recordModelFailureUsage(usage, result.state, recordUsage),
+                canRetry: guardrailTracker.canRetry,
                 onModelTimeout: () => {
                   timedOutModelCallFailed = true;
                 },
@@ -3241,6 +3245,9 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                   output: parsed.response.output,
                   responseId: parsed.response.id,
                   requestId: parsed.response.requestId,
+                  ...(parsed.response.providerData !== undefined
+                    ? { providerData: parsed.response.providerData }
+                    : {}),
                   ...(rawUsage !== undefined ? { rawUsage } : {}),
                 };
                 result.state._lastTurnResponse = finalResponse;
