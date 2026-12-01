@@ -1,8 +1,8 @@
 # openai/openai-python 同步记录
 
 - 上游：https://github.com/openai/openai-python
-- 上游提交：0c1b4e7d8c402243021c229848785a3a1af63ef1
-- 上游 tree：4a0b348251e4a314a17def6eb04bedc62bf2d036
+- 上游提交：ca8a5912e786a8b191091ed58ef7538cc1eadf24
+- 上游 tree：4b35e589f5580f0696a7eca958f839175b8b1039
 - 目录：upstream/openai-python/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
