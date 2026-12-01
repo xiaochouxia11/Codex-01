@@ -77,6 +77,7 @@ use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_login::default_client::CODEX_INTERNAL_ORIGINATOR_OVERRIDE_ENV_VAR;
 use codex_login::default_client::originator;
+use codex_mcp::ParentMcpBindings;
 use codex_model_provider::ModelCatalogFactory;
 use codex_model_provider::ProviderAuthContext;
 use codex_model_provider_info::ModelProviderInfo;
@@ -118,6 +119,7 @@ use codex_thread_store::StoredModelContext;
 use codex_thread_store::StoredThread;
 use codex_thread_store::ThreadMetadataPatch;
 use codex_thread_store::ThreadStore;
+use codex_thread_store::ThreadStoreCreatePreparation;
 use codex_thread_store::ThreadStoreError;
 use codex_thread_store::ThreadStoreResumePreparation;
 use codex_thread_store::UpdateThreadMetadataParams;
@@ -355,6 +357,8 @@ pub enum PromptCacheKey {
 }
 
 pub struct StartThreadOptions {
+    /// Tool version captured by a host preparing a child on another runtime.
+    pub inherited_multi_agent_version: Option<MultiAgentVersion>,
     pub config: Config,
     /// Opt out of root enrollment unless managed policy requires propagation.
     pub prevent_daybreak_program_propagation_enrollment: bool,
@@ -377,6 +381,8 @@ pub struct StartThreadOptions {
     pub thread_instructions_provider: Option<Arc<dyn ThreadInstructionsProvider>>,
     pub allow_provider_model_fallback: bool,
     pub initial_history: InitialHistory,
+    /// Store-owned state prepared before creating this thread.
+    pub create_preparation: Option<ThreadStoreCreatePreparation>,
     /// Store-owned state prepared while loading the resumed history.
     pub resume_preparation: Option<ThreadStoreResumePreparation>,
     /// Parent captured for `start_thread`, including a parent not in the live registry.
@@ -463,6 +469,8 @@ impl StartThreadOptions {
             thread_instructions_provider: None,
             allow_provider_model_fallback: false,
             initial_history: InitialHistory::New,
+            inherited_multi_agent_version: None,
+            create_preparation: None,
             resume_preparation: None,
             internal_parent: None,
             history_mode: None,
@@ -781,6 +789,15 @@ impl ThreadManager {
             unreachable!("Guardian policy loader must be set before the thread manager is shared");
         };
         state.guardian_policy_loader = Some(loader);
+        self
+    }
+
+    /// Attach launcher endpoints before sharing the manager. Isolated sessions use their own manager.
+    pub fn with_parent_mcp_bindings(mut self, bindings: ParentMcpBindings) -> Self {
+        let Some(state) = Arc::get_mut(&mut self.state) else {
+            unreachable!("MCP bindings must be set before the thread manager is shared");
+        };
+        Arc::make_mut(&mut state.mcp_manager).parent_bindings = bindings;
         self
     }
 
@@ -2296,17 +2313,15 @@ impl ThreadManagerState {
         forked_from_thread_id: Option<ThreadId>,
         config: &Config,
     ) -> MultiAgentVersion {
-        if let Some(multi_agent_version) = config.multi_agent_version_override() {
-            return multi_agent_version;
-        }
-        self.initial_multi_agent_version_for_spawn(
-            initial_history,
-            session_source,
-            parent_thread_id,
-            forked_from_thread_id,
-        )
-        .await
-        .unwrap_or_else(|| config.multi_agent_version_from_features())
+        let inherited = self
+            .initial_multi_agent_version_for_spawn(
+                initial_history,
+                session_source,
+                parent_thread_id,
+                forked_from_thread_id,
+            )
+            .await;
+        config.multi_agent_version_for_model(inherited)
     }
 
     async fn initial_multi_agent_version_for_spawn(
@@ -2666,6 +2681,7 @@ impl ThreadManagerState {
             HistoryInitialization::from_history(&options.initial_history)
         };
         let StartThreadOptions {
+            inherited_multi_agent_version,
             mut config,
             prevent_daybreak_program_propagation_enrollment,
             request_country,
@@ -2673,6 +2689,7 @@ impl ThreadManagerState {
             thread_instructions_provider,
             allow_provider_model_fallback,
             initial_history,
+            create_preparation,
             resume_preparation,
             internal_parent: _,
             history_mode,
@@ -2699,6 +2716,17 @@ impl ThreadManagerState {
         {
             return Err(CodexErr::InvalidRequest(
                 "thread store resume preparation requires a persisted resumed thread".to_string(),
+            ));
+        }
+        if create_preparation.is_some()
+            && (config.ephemeral
+                || !matches!(
+                    &initial_history,
+                    InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_)
+                ))
+        {
+            return Err(CodexErr::InvalidRequest(
+                "thread store create preparation requires a persisted new thread".to_string(),
             ));
         }
         let inherited_environments = captured_environments.or(inherited_environments);
@@ -2858,7 +2886,9 @@ impl ThreadManagerState {
         };
         // Both resume entry points must restore identities before children can be loaded lazily.
         if let InitialHistory::Resumed(resumed) = &initial_history
-            && initial_history.get_multi_agent_version() == Some(MultiAgentVersion::V2)
+            && initial_history
+                .get_multi_agent_version()
+                .is_some_and(MultiAgentVersion::uses_v2_runtime)
             && !session_source.is_non_root_agent()
             && let AgentControlInit::Local(control) = &agent_control
         {
@@ -2889,8 +2919,8 @@ impl ThreadManagerState {
         }
         let (exec_policy, multi_agent_version) = match isolation {
             SessionIsolation::Isolated => (None, Some(MultiAgentVersion::Disabled)),
-            SessionIsolation::Inherit if prepared_child.is_some() => {
-                (inherited_exec_policy, Some(MultiAgentVersion::V2))
+            SessionIsolation::Inherit if inherited_multi_agent_version.is_some() => {
+                (inherited_exec_policy, inherited_multi_agent_version)
             }
             SessionIsolation::Inherit => (
                 inherited_exec_policy,
@@ -3114,6 +3144,7 @@ impl ThreadManagerState {
             code_mode_session_provider: Arc::clone(&self.code_mode_session_provider),
             extensions,
             conversation_history: initial_history,
+            create_preparation,
             resume_preparation,
             history_initialization: startup_context.history_initialization,
             disabled_plugin_ids,

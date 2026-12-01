@@ -217,6 +217,7 @@ pub(crate) mod app_server_requests;
 mod app_server_thread_ownership;
 mod backend_banner_fallback;
 mod backend_events;
+mod backend_preferences;
 mod backend_registry;
 pub(crate) mod backend_selection;
 pub(crate) mod backend_sessions;
@@ -312,6 +313,7 @@ mod thread_session_state;
 mod thread_settings;
 mod thread_title;
 mod transcript_export;
+pub(crate) use transcript_export::ExportConflict;
 mod tui_mode_picker;
 mod user_turn_submission;
 mod user_verification;
@@ -494,8 +496,11 @@ impl AutoReviewMode {
 /// perceived typing speed for non-backlogged output.
 const COMMIT_ANIMATION_TICK: Duration = tui::TARGET_FRAME_INTERVAL;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AppExitInfo {
+    /// Keep Windows console Ctrl+C handled until the exit summary is printed.
+    #[cfg(windows)]
+    pub shutdown_ctrl_c: Option<Arc<tokio::signal::windows::CtrlC>>,
     pub token_usage: TokenUsage,
     pub thread_id: Option<ThreadId>,
     pub resume_hint: Option<ResumableThread>,
@@ -508,13 +513,8 @@ pub struct AppExitInfo {
 impl AppExitInfo {
     pub fn fatal(message: impl Into<String>) -> Self {
         Self {
-            token_usage: TokenUsage::default(),
-            thread_id: None,
-            resume_hint: None,
-            archive_warnings: Vec::new(),
-            disconnect_info: None,
-            update_action: None,
             exit_reason: ExitReason::Fatal(message.into()),
+            ..Default::default()
         }
     }
 }
@@ -534,8 +534,9 @@ pub(crate) enum AppRunControl {
     Exit(ExitReason),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum ExitReason {
+    #[default]
     UserRequested,
     TurnInterrupted,
     Fatal(String),
@@ -610,9 +611,6 @@ pub(crate) struct App {
     turn_tips: turn_tips::TurnTips,
     pub(crate) transcript_view: crate::transcript_view::TranscriptView,
     conversation_frame: owned_transcript::ConversationFrame,
-    last_rendered_history_tail: Option<history_ui::RenderedHistoryTail>,
-    last_thread_usage_status_cell: Option<history_ui::ThreadUsageStatusHistory>,
-    pub(crate) pending_thread_usage_history_refresh: bool,
 
     // Alternate-screen overlays: transcript, diff, and analytics.
     pub(crate) overlay: Option<Overlay>,
@@ -1417,7 +1415,7 @@ impl App {
             tui.frame_requester().schedule_frame();
             return Ok(AppRunControl::Continue);
         }
-        if self.overlay.is_some() {
+        if self.overlay_owns_input() {
             let _ = self
                 .handle_backtrack_overlay_event(tui, app_server, event)
                 .await?;

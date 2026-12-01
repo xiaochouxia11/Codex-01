@@ -91,7 +91,6 @@ use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::protocol::AdditionalContextKind;
 use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::EventMsg;
-#[cfg(not(target_os = "windows"))]
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ThreadSettingsOverrides;
@@ -186,6 +185,8 @@ mod catalog_apps_instructions;
 #[path = "scenarios_managed_human_approval_tests.rs"]
 mod managed_human_approval;
 
+#[path = "scenarios_code_mode_all_tools_tests.rs"]
+mod code_mode_all_tools;
 #[path = "scenarios_context_management_tools.rs"]
 mod context_management_tools;
 
@@ -2336,7 +2337,7 @@ async fn skill_read_recovers_omitted_installation_and_reads_selected_environment
         )?;
     let cwd = PathUri::from_host_native_path(&workspace_path)?;
     test.submit_turn_with_environments(
-        "Read the review and deployment instructions, find all deployment installations, then read the instructions from env-04.",
+        "Follow [$deploy](skill://executor-04/deploy/SKILL.md). Read the review and deployment instructions, find all deployment installations, then read the instructions from env-04.",
         Some(vec![TurnEnvironmentSelection {
             selected_capability_roots: Default::default(),
             environment_id: "env-04".to_string(),
@@ -2379,7 +2380,7 @@ async fn skill_read_recovers_omitted_installation_and_reads_selected_environment
     insta::assert_snapshot!(
         "skill_read_installation_recovery_request_history",
         context_snapshot::format_context_snapshot(
-            "Astra reads Cloud instructions, discovers an omitted deployment installation, and reads its instructions from env-04.",
+            "Astra loads the explicitly selected env-04 skill, reads Cloud instructions, discovers an omitted installation, and reads env-04 again.",
             &bodies.iter().map(SnapshotEntry::body).collect::<Vec<_>>(),
             &ContextSnapshotOptions::default().rewrite_known_segments(),
         )
@@ -3923,6 +3924,7 @@ async fn compact_filesystem_context(per_environment: bool, snapshot_name: &str) 
 
 #[test_case::test_case(PermissionPathScenario::OmittedPaths; "omitted_paths")]
 #[test_case::test_case(PermissionPathScenario::DeniedReads; "denied_reads")]
+#[test_case::test_case(PermissionPathScenario::EmptyWritableRoots; "empty_writable_roots")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_permission_paths_follow_selected_model(
     scenario: PermissionPathScenario,
@@ -3970,6 +3972,10 @@ async fn catalog_permission_paths_follow_selected_model(
         PermissionPathScenario::DeniedReads => (
             "catalog_denied_reads_follow_selected_model",
             "Catalog denied-read wording follows the selected model, appending changed permissions once while preserving prior input, denial facts, and mandatory policy warnings.",
+        ),
+        PermissionPathScenario::EmptyWritableRoots => (
+            "catalog_empty_writable_roots_follow_selected_model",
+            "Switching to empty root overrides appends permissions without the root sentence once, preserving automatic review, the ten-root filesystem profile, and earlier history.",
         ),
     };
     insta::assert_snapshot!(

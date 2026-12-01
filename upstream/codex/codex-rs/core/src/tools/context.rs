@@ -224,6 +224,10 @@ impl ToolOutput for McpToolOutput {
         self.result.code_mode_result(payload)
     }
 
+    fn mcp_result(&self) -> Option<&CallToolResult> {
+        Some(&self.result)
+    }
+
     fn tool_result_metadata(&self) -> ToolResultMetadata {
         if !self.result_metadata_capture_allowed {
             return ToolResultMetadata::default();
@@ -414,6 +418,20 @@ impl ToolOutput for ApplyPatchToolOutput {
 
 pub struct AbortedToolOutput {
     pub message: String,
+}
+
+impl AbortedToolOutput {
+    pub(crate) fn user(secs: f32) -> Self {
+        Self {
+            message: format!("aborted by user after {secs:.1}s"),
+        }
+    }
+
+    pub(crate) fn exec_command(secs: f32) -> Self {
+        Self {
+            message: format!("Wall time: {secs:.1} seconds\naborted by user"),
+        }
+    }
 }
 
 impl ToolOutput for AbortedToolOutput {

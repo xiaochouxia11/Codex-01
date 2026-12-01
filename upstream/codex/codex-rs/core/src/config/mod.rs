@@ -136,6 +136,7 @@ use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::permissions::DenyReadValidator;
 use codex_protocol::permissions::DenyReadViolation;
+use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::FileSystemSandboxPolicyContext;
@@ -1856,9 +1857,17 @@ impl Config {
             && reviewer_provider_id == OPENAI_PROVIDER_ID
     }
 
-    pub(crate) fn multi_agent_version_override(&self) -> Option<MultiAgentVersion> {
+    pub(crate) fn multi_agent_version_override(
+        &self,
+        selected: Option<MultiAgentVersion>,
+    ) -> Option<MultiAgentVersion> {
         if self.features.enabled(Feature::MultiAgentV2) {
-            Some(MultiAgentVersion::V2)
+            // This feature enables the shared runtime. Honor a more specific tool version.
+            Some(
+                selected
+                    .filter(|version| version.uses_v2_runtime())
+                    .unwrap_or(MultiAgentVersion::V2),
+            )
         } else if !self.agents_enabled {
             Some(MultiAgentVersion::Disabled)
         } else {
@@ -1867,20 +1876,21 @@ impl Config {
     }
 
     pub(crate) fn multi_agent_version_from_features(&self) -> MultiAgentVersion {
-        self.multi_agent_version_override().unwrap_or_else(|| {
-            if self.features.enabled(Feature::Collab) {
-                MultiAgentVersion::V1
-            } else {
-                MultiAgentVersion::Disabled
-            }
-        })
+        self.multi_agent_version_override(/*selected*/ None)
+            .unwrap_or_else(|| {
+                if self.features.enabled(Feature::Collab) {
+                    MultiAgentVersion::V1
+                } else {
+                    MultiAgentVersion::Disabled
+                }
+            })
     }
 
     pub(crate) fn multi_agent_version_for_model(
         &self,
         model_multi_agent_version: Option<MultiAgentVersion>,
     ) -> MultiAgentVersion {
-        self.multi_agent_version_override()
+        self.multi_agent_version_override(model_multi_agent_version)
             .or(model_multi_agent_version)
             .unwrap_or_else(|| self.multi_agent_version_from_features())
     }
@@ -1890,7 +1900,7 @@ impl Config {
         multi_agent_version: MultiAgentVersion,
     ) -> Option<usize> {
         match multi_agent_version {
-            MultiAgentVersion::V2 => Some(
+            MultiAgentVersion::V2 | MultiAgentVersion::V3 => Some(
                 self.multi_agent_v2
                     .max_concurrent_threads_per_session
                     .saturating_sub(1),
@@ -2128,6 +2138,7 @@ impl Config {
         }
 
         McpConfig {
+            parent_bindings: Default::default(),
             executor_discovery_v2: None,
             client: McpClientConfig {
                 chatgpt_base_url: self.chatgpt_base_url.clone(),
@@ -3824,10 +3835,30 @@ impl Config {
             && permission_profile.is_none()
             && default_permissions_override.is_none()
             && persisted_permission_profile_id.is_none();
-        let persisted_read_only = restore_persisted_profile
-            && persisted_permission_profile
-                .as_ref()
-                .is_some_and(|profile| *profile == PermissionProfile::read_only());
+        let persisted_permission_profile =
+            persisted_permission_profile.filter(|_| restore_persisted_profile);
+        let can_reuse_saved_profile = persisted_permission_profile.as_ref().is_some_and(|profile| {
+            requirements_toml.allowed_permission_profiles.is_none()
+                && !matches!(profile, PermissionProfile::External { .. })
+                && !profile.file_system_sandbox_policy().entries.iter().any(|entry| {
+                    entry.access.can_read()
+                        && matches!(entry.path, FileSystemPath::Path { .. } | FileSystemPath::GlobPattern { .. })
+                })
+                && permission_profile_catalog::permission_profile_satisfies_requirements(
+                    &config_layer_stack,
+                    profile,
+                )
+        });
+        // A checkpoint can contain concrete reads from a previous read-only recovery.
+        // When those grants cannot be reused, derive reads from today's configuration
+        // while keeping the saved restriction on writes and network access.
+        let persisted_read_only = persisted_permission_profile.as_ref().is_some_and(|profile| {
+            *profile == PermissionProfile::read_only()
+                || (!can_reuse_saved_profile
+                    && sandbox_mode_requirement_for_permission_profile(profile)
+                        == SandboxModeRequirement::ReadOnly
+                    && profile.network_sandbox_policy() == NetworkSandboxPolicy::Restricted)
+        });
         if persisted_read_only
             && !permission_profile_is_allowed(
                 &config_layer_stack,
@@ -3840,21 +3871,8 @@ impl Config {
                 "The saved read-only permission profile is disallowed by requirements. Select a permission profile explicitly to continue.",
             ));
         }
-        let persisted_permission_profile = persisted_permission_profile.filter(|profile| {
-            restore_persisted_profile
-                && (persisted_read_only || requirements_toml.allowed_permission_profiles.is_none())
-                // Executor-owned enforcement and materialized grants are not portable
-                // thread defaults. Reject the original mode before preserving denials.
-                && !matches!(profile, PermissionProfile::External { .. })
-                && !profile.file_system_sandbox_policy().entries.iter().any(|entry| {
-                    entry.access.can_read()
-                        && matches!(entry.path, FileSystemPath::Path { .. } | FileSystemPath::GlobPattern { .. })
-                })
-                && permission_profile_catalog::permission_profile_satisfies_requirements(
-                    &config_layer_stack,
-                    profile,
-                )
-        });
+        let persisted_permission_profile = persisted_permission_profile
+            .filter(|_| can_reuse_saved_profile || persisted_read_only);
         let persisted_permission_profile_id = if sandbox_mode.is_some()
             || permission_profile.is_some()
             || default_permissions_override.is_some()
@@ -4120,23 +4138,43 @@ impl Config {
             )
         };
         if let Some(saved) = persisted_permission_profile {
-            // Canonical read-only recovery can remove writes without replacing a
-            // narrower read allowlist from the current configuration.
-            let saved = if persisted_read_only
-                && (!file_system_sandbox_policy.has_full_disk_read_access()
-                    || matches!(permission_profile, PermissionProfile::External { .. }))
-            {
-                permission_profile.intersect_with_read_only().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "Could not restore the saved read-only permission profile under external enforcement. Select a permission profile explicitly to continue.",
-                    )
-                })?
-            } else {
-                saved
-            };
             let (mut saved_file_system, saved_network) = saved.to_runtime_permissions();
-            saved_file_system.preserve_deny_read_restrictions_from(&file_system_sandbox_policy);
+            if persisted_read_only {
+                let read_only = if file_system_sandbox_policy.has_full_disk_read_access()
+                    && !matches!(permission_profile, PermissionProfile::External { .. })
+                {
+                    PermissionProfile::read_only()
+                } else {
+                    permission_profile.intersect_with_read_only().ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Could not restore the saved read-only permission profile under external enforcement. Select a permission profile explicitly to continue.",
+                        )
+                    })?
+                };
+                // Only policies with deny globs contribute a scan depth. An
+                // unbounded scan must stay unbounded; bounded scans use the larger depth.
+                let glob_scan_max_depth = [&saved_file_system, &file_system_sandbox_policy]
+                    .into_iter()
+                    .filter(|policy| {
+                        policy.entries.iter().any(|entry| {
+                            entry.access == FileSystemAccessMode::Deny
+                                && matches!(entry.path, FileSystemPath::GlobPattern { .. })
+                        })
+                    })
+                    .map(|policy| policy.glob_scan_max_depth)
+                    .reduce(|saved, configured| {
+                        saved.zip(configured).map(|(saved, configured)| saved.max(configured))
+                    })
+                    .flatten();
+                let mut reads = read_only.file_system_sandbox_policy();
+                reads.preserve_deny_read_restrictions_from(&saved_file_system);
+                reads.preserve_deny_read_restrictions_from(&file_system_sandbox_policy);
+                reads.glob_scan_max_depth = glob_scan_max_depth;
+                saved_file_system = reads;
+            } else {
+                saved_file_system.preserve_deny_read_restrictions_from(&file_system_sandbox_policy);
+            }
             let restored = PermissionProfile::from_runtime_permissions_with_enforcement(
                 saved.enforcement(),
                 &saved_file_system,

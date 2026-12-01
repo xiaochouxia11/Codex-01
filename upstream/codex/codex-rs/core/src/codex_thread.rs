@@ -361,6 +361,13 @@ impl CodexThread {
         self.submit_with_trace(op, /*trace*/ None).await
     }
 
+    /// Interrupt this V3 worker and wait for its execution slot to be released.
+    /// The thread can accept subsequent messages. Call from outside the worker's own tool.
+    pub async fn stop_worker(&self) -> CodexResult<()> {
+        self.session.ensure_stoppable_worker(&self.session_source)?;
+        self.io.stop_worker().await
+    }
+
     /// Returns the source used for registration and agent-reference resolution.
     /// Internal runtimes can have a different source in their captured session settings.
     pub fn session_source(&self) -> &SessionSource {
@@ -1291,7 +1298,8 @@ impl CodexThread {
                     self.selected_model_info().await.as_ref(),
                     &config,
                 ),
-            } == MultiAgentVersion::V2
+            }
+            .uses_v2_runtime()
         {
             // Keep capacity eviction out between individual submissions. Each
             // submission retains its own pin through dispatch after this batch returns.
@@ -1650,8 +1658,14 @@ impl CodexThread {
         (Arc::new(mcp_config), runtime_context)
     }
 
+    /// Returns the selected version, or V2 when configuration enables its runtime
+    /// and the first turn has yet to select a tool version.
     pub fn multi_agent_version(&self) -> Option<MultiAgentVersion> {
-        self.session.multi_agent_version()
+        self.session.multi_agent_version().or_else(|| {
+            self.session
+                .enabled(Feature::MultiAgentV2)
+                .then_some(MultiAgentVersion::V2)
+        })
     }
 
     /// Shares an immutable view of the live parent model context and retained host facts.
