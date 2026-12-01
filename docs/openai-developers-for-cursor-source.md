@@ -1,8 +1,8 @@
 # openai/openai-developers-for-cursor 同步记录
 
 - 上游：https://github.com/openai/openai-developers-for-cursor
-- 上游提交：773bf911a0526a3f4bd395af6dd6de003917298c
-- 上游 tree：def53d372c3b77ffd76b6c34f11125c43f0b3953
+- 上游提交：24107d9612e3ac18a7d73d83bec70aed8a02b723
+- 上游 tree：05256d97427ef24df486dfc5f8f1cb55994f620e
 - 目录：upstream/openai-developers-for-cursor/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
