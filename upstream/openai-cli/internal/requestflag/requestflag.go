@@ -192,17 +192,7 @@ func applyStdinDataToFlags(cmd *cli.Command, data map[string]any, onSet func(cli
 			if innerFieldIsSet(inner) {
 				continue
 			}
-			if handled, err := setUntypedFlagFromStdin(flag, val, onSet); handled {
-				if err != nil {
-					return err
-				}
-				continue
-			}
-			setVal, err := formatForFlagSet(val)
-			if err != nil {
-				return stdinValueError(flag, fmt.Errorf("cannot format piped value for flag %q: %w", flag.Names()[0], err))
-			}
-			if err := setFlagFromStdin(flag, setVal, onSet); err != nil {
+			if err := setRequestFlagFromStdin(flag, val, onSet); err != nil {
 				return err
 			}
 			continue
@@ -403,6 +393,12 @@ func (f *Flag[T]) String() string {
 
 func (f *Flag[T]) IsSet() bool {
 	return f.hasBeenSet || f.Const
+}
+
+// IsSetOnlyByInnerFlags distinguishes a partial object assembled by nested flags
+// from an explicitly supplied whole value (including empty objects and null).
+func (f *Flag[T]) IsSetOnlyByInnerFlags() bool {
+	return f.innerSet && f.count == 0 && !f.structured && !f.Const
 }
 
 func (f *Flag[T]) Names() []string {
@@ -628,7 +624,7 @@ func parseCLIArg[
 	case string:
 		parsedValue = value
 	case int64:
-		parsedValue, err = strconv.ParseInt(value, 0, 64)
+		parsedValue, err = parseInteger(value)
 	case float64:
 		parsedValue, err = parseFiniteFloat(value)
 	case bool:
@@ -661,7 +657,7 @@ func parseCLIArg[
 		parsedValue = &v
 	case *int64:
 		var v int64
-		v, err = strconv.ParseInt(value, 0, 64)
+		v, err = parseInteger(value)
 		if err == nil {
 			parsedValue = &v
 		}

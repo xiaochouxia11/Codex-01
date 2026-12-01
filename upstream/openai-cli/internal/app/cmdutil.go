@@ -320,6 +320,9 @@ func showJSON(res gjson.Result, opts ShowJSONOpts, selectTransformer transformer
 	if err := opts.Context.Err(); err != nil {
 		return err
 	}
+	if responseAnswerOnly(opts.Context) {
+		return showOnlyResponseAnswer(res, opts)
+	}
 	// Validate before projections or extraction can conceal an invalid response.
 	if err := validateSpendMutationResponse(res, opts); err != nil {
 		return errors.Join(err, opts.Context.Err())
@@ -476,6 +479,13 @@ func showJSONIterator[T any](source jsonview.Iterator[T], itemsToDisplay int64, 
 		Route:     transformers.Route{Operation: opts.Operation, OutputKind: opts.OutputKind},
 		Limit:     itemsToDisplay,
 	})
+	if responseAnswerOnly(opts.Context) {
+		write := func() error { return showOnlyResponseAnswerStream(iter, opts) }
+		if stdout, ok := opts.Stdout.(*os.File); ok && stdout == os.Stdout {
+			return clioutput.StreamToStdout(func(*os.File) error { return write() })
+		}
+		return write()
+	}
 	if handled, err := showModelsListViewer(source, iter, opts); handled {
 		return err
 	}
@@ -526,9 +536,10 @@ func showJSONIterator[T any](source jsonview.Iterator[T], itemsToDisplay int64, 
 	if !processStdout || stdout != os.Stdout {
 		return writeUnpaged(opts.Stdout)
 	}
-	// Event streams cannot wait for a page of output. Preserve stdout's
-	// signal/error handling while delivering each formatted event.
-	if opts.OutputKind == OutputStreamEvent {
+	// Only terminals need a pager preview. Redirected output and event streams
+	// must deliver each record without waiting for later pages or events, while
+	// preserving stdout's signal/error handling.
+	if !isTerminal(stdout) || opts.OutputKind == OutputStreamEvent {
 		return clioutput.StreamToStdout(func(out *os.File) error { return writeUnpaged(out) })
 	}
 
