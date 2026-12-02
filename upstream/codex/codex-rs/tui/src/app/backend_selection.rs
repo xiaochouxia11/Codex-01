@@ -67,6 +67,7 @@ impl App {
         }
         let thread_id = self.current_displayed_thread_id()?;
         let store = self
+            .threads
             .thread_event_channels
             .get(&thread_id)?
             .store
@@ -172,7 +173,7 @@ impl App {
                 self.chat_widget.thread_name(),
                 (!responsive_cloud_switch).then(|| self.chat_widget.composer_draft_snapshot()),
                 displayed_thread
-                    .and_then(|id| self.agents_overview.draft_cloud_environments.get(&id))
+                    .and_then(|id| self.threads.overview.draft_cloud_environments.get(&id))
                     .filter(|(backend, _)| {
                         settings.target != AppServerTarget::Cloud || *backend == owner
                     })
@@ -298,7 +299,7 @@ impl App {
                     local_settings: &local_settings,
                     config: &config,
                 },
-                Some(choices),
+                crate::app_server_session::ThreadStartChoices::Launch(&choices),
                 /*session_start_source*/ None,
                 /*remote_cwd_override*/ None,
                 /*selected_profile*/ None,
@@ -405,7 +406,8 @@ impl App {
                 && !outgoing_has_queue
                 && self.current_displayed_thread_id() == Some(destination_thread)
                 && self
-                    .agents_overview
+                    .threads
+                    .overview
                     .blank_sessions
                     .remove(&thread_id)
                     .is_some()
@@ -528,7 +530,7 @@ impl App {
         let outgoing = backends.displayed_owner();
         self.saved_openings.abandon();
         self.capture_session_inputs(outgoing).await;
-        for channel in self.thread_event_channels.values_mut() {
+        for channel in self.threads.thread_event_channels.values_mut() {
             channel.backend_id.get_or_insert(outgoing);
         }
         backends.settings.insert(outgoing, self.backend_settings());
@@ -538,7 +540,7 @@ impl App {
         let destination = backends.session_at_mut(destination_slot);
         self.save_active_thread_state().await;
         self.clear_active_thread().await;
-        self.agents_overview.search_matches.clear();
+        self.threads.overview.search_matches.clear();
         self.agents_overview.pending_usage = None;
         self.reset_agents_overview_usage_for_backend_switch();
         self.agents_overview.usage_disabled = false;
@@ -624,6 +626,10 @@ impl App {
             if self.windows_sandbox_blocks_thread_switch()
                 || self.reject_pending_permission_root_switch()
             {
+                return Ok(AppRunControl::Continue);
+            }
+            if self.voice_owner_thread_id().is_some() {
+                self.add_session_picker_error("End the voice call before switching.".into());
                 return Ok(AppRunControl::Continue);
             }
             if let Some(thread_id) = self.current_displayed_thread_id()

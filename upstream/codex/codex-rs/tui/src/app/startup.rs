@@ -40,7 +40,11 @@ fn spawn_startup_thread_start(
         } else {
             None
         };
-        launch_choices.cloud_environment_id = cloud_environment.as_ref().map(|env| env.id.clone());
+        if let Some(env) = &cloud_environment {
+            launch_choices.cloud_environment = Some(
+                codex_app_server_client::EnvironmentSelection::Saved(env.id.clone()),
+            );
+        }
         let result = crate::app_server_session::start_thread_with_request_handle(
             request_handle,
             &local_settings,
@@ -253,7 +257,7 @@ impl App {
         self.startup_protected_input_boundary
             && (self
                 .active_thread_id
-                .and_then(|id| self.thread_event_channels.get(&id))
+                .and_then(|id| self.threads.thread_event_channels.get(&id))
                 .is_some_and(|channel| {
                     // A bounded drain can leave ordinary notifications queued. Only protect
                     // input for pending requests, or when their state cannot be inspected.
@@ -269,7 +273,6 @@ impl App {
     }
 
     /// Wait until visible and queued startup decisions cannot consume a delayed OSC response.
-    #[cfg(any(windows, test))]
     pub(super) fn ready_for_terminal_color_probe(&self, has_pending_app_events: bool) -> bool {
         !has_pending_app_events
             && !self.chat_widget.has_active_view()
@@ -366,6 +369,7 @@ impl App {
             startup_try!(target.ensure_backend(app_server.backend_id()));
         }
         let (app_event_tx, mut app_event_rx) = unbounded_channel();
+        let saved_openings = super::sidebar_loading::Openings::default();
         let app_event_tx = AppEventSender::new(app_event_tx);
         if let Some(message) = project_config_warning(&config) {
             app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
@@ -414,20 +418,26 @@ impl App {
         let startup_config = match startup_draft
             .run_until(tui, async {
                 let request_handle = app_server.request_handle();
+                if app_server_target == AppServerTarget::Cloud {
+                    // Cloud returns settings on thread/start and has no config/read RPC.
+                    return Ok(None);
+                }
                 let read_config = crate::config_update::read_effective_config_with_optional_layers(
                     &request_handle,
                     cwd,
                     /*include_layers*/ fresh_start,
                 );
                 if fresh_start {
-                    read_config.await
+                    read_config.await.map(Some)
                 } else {
-                    tokio::time::timeout(Duration::from_secs(/*secs*/ 2), read_config).await?
+                    tokio::time::timeout(Duration::from_secs(/*secs*/ 2), read_config)
+                        .await?
+                        .map(Some)
                 }
             })
             .await
         {
-            Ok(Ok(config)) => Some(config),
+            Ok(Ok(config)) => config,
             Ok(Err(_)) if !fresh_start => None,
             Ok(Err(err)) => {
                 return shutdown_on_startup_error(app_server, &mut other_backends, err).await;
@@ -456,6 +466,22 @@ impl App {
             &loader_overrides,
             &config.config_layer_stack,
         );
+        if app_server_target == AppServerTarget::Cloud
+            && fresh_start
+            && backend_preference_context.cli_cloud_environment.is_none()
+        {
+            let project = crate::app_server_session::CloudThreadStart::Project(
+                backend_preference_context.local_cwd.as_deref(),
+            );
+            launch_choices.cloud_environment =
+                match startup_draft.run_until(tui, project.resolve()).await {
+                    Ok(environment) => environment,
+                    Err(err) => {
+                        return shutdown_on_startup_error(app_server, &mut other_backends, err)
+                            .await;
+                    }
+                };
+        }
         if matches!(&session_selection, SessionSelection::Fork(_)) {
             // Leave settings without a winning launch choice to the fork destination.
             if launch_choices.model.is_none() {
@@ -520,7 +546,19 @@ impl App {
                 &harness_overrides,
             );
         }
-        let mut model = startup_try!(startup_model(&config, &bootstrap, fresh_start));
+        let cloud = app_server_target == AppServerTarget::Cloud;
+        let mut model = if cloud {
+            launch_choices
+                .model
+                .clone()
+                .or_else(|| bootstrap.default_model.clone())
+        } else {
+            Some(startup_try!(startup_model(
+                &config,
+                &bootstrap,
+                fresh_start
+            )))
+        };
         let available_models = bootstrap.available_models;
         let mut remote_connection =
             crate::status::remote_connection::remote_connection_status_value(
@@ -547,28 +585,29 @@ impl App {
         if let Err(err) = startup_draft.flush_pending_events(tui).await {
             return shutdown_on_startup_error(app_server, &mut other_backends, err).await;
         }
-        let exit_info =
-            if matches!(&session_selection, SessionSelection::Fork(_)) && config.model.is_none() {
-                None
-            } else {
-                let result = handle_model_migration_prompt_if_needed(
-                    tui,
-                    &mut config,
-                    &local_settings,
-                    &mut launch_choices,
-                    model.as_str(),
-                    &app_event_tx,
-                    &available_models,
-                )
-                .await;
-                startup_try!(result)
-            };
+        let exit_info = if cloud
+            || (matches!(&session_selection, SessionSelection::Fork(_)) && config.model.is_none())
+        {
+            None
+        } else {
+            let result = handle_model_migration_prompt_if_needed(
+                tui,
+                &mut config,
+                &local_settings,
+                &mut launch_choices,
+                model.as_deref().unwrap_or_default(),
+                &app_event_tx,
+                &available_models,
+            )
+            .await;
+            startup_try!(result)
+        };
         if let Some(exit_info) = exit_info {
             shutdown_startup_sessions(std::iter::once(app_server).chain(other_backends)).await;
             return Ok(exit_info);
         }
-        if let Some(updated_model) = config.model.clone() {
-            model = updated_model;
+        if !cloud && config.model.is_some() {
+            model = config.model.clone();
         }
         let mut source_overrides = harness_overrides.clone();
         source_overrides.cwd = None;
@@ -581,6 +620,7 @@ impl App {
                 .cloud_config_bundle(cloud_config_bundle.clone()),
         ));
         let dynamic_tool_status_updates = tokio::sync::broadcast::channel(/*capacity*/ 64).0;
+        let initial_generation = uuid::Uuid::new_v4();
         if matches!(
             &app_server_target,
             AppServerTarget::LocalDaemon { .. } | AppServerTarget::Embedded
@@ -591,7 +631,9 @@ impl App {
             .start_dynamic_tool_mcp(
                 config.clone(),
                 local_settings.workspace_enabled(&config),
-                app_event_tx.clone(),
+                saved_openings
+                    .tx
+                    .for_connection(app_server.backend_id(), initial_generation),
                 dynamic_tool_status_updates.clone(),
             )
             .await
@@ -613,8 +655,8 @@ impl App {
         let initial_plan_type = bootstrap.plan_type;
         let session_telemetry = SessionTelemetry::new(
             ThreadId::new(),
-            model.as_str(),
-            model.as_str(),
+            model.as_deref().unwrap_or_default(),
+            model.as_deref().unwrap_or_default(),
             /*account_id*/ None,
             bootstrap.account_email.clone(),
             auth_mode,
@@ -717,7 +759,7 @@ impl App {
                     is_first_run,
                     status_account_display: status_account_display.clone(),
                     initial_plan_type,
-                    model: Some(model.clone()),
+                    model: model.clone(),
                     startup_tooltip_override,
                     status_line_invalid_items_warned: status_line_invalid_items_warned.clone(),
                     terminal_title_invalid_items_warned: terminal_title_invalid_items_warned
@@ -1083,6 +1125,10 @@ See the Codex keymap documentation for supported actions and examples."
             session_telemetry: session_telemetry.clone(),
             terminal_size_tags: tui.terminal_size_tags.clone(),
             app_event_tx,
+            backend_event_generations: HashMap::from([(
+                app_server.backend_id(),
+                initial_generation,
+            )]),
             chat_widget,
             workspace_command_runner: Some(workspace_command_runner),
             backend_preference_context,
@@ -1099,7 +1145,6 @@ See the Codex keymap documentation for supported actions and examples."
             runtime_approval_policy_override: None,
             runtime_approvals_reviewer_override: None,
             runtime_permission_profile_override: None,
-            pending_server_profiles: HashMap::new(),
             file_search,
             enhanced_keys_supported,
             keymap: runtime_keymap,
@@ -1107,7 +1152,6 @@ See the Codex keymap documentation for supported actions and examples."
             routed_key_activation: None,
             transcript_cells: Vec::new(),
             native_history: Default::default(),
-            turn_tips: Default::default(),
             transcript_view: Default::default(),
             conversation_frame: Default::default(),
             overlay: None,
@@ -1148,17 +1192,9 @@ See the Codex keymap documentation for supported actions and examples."
                     || startup_defaults.prompt_windows_sandbox,
                 ..Default::default()
             },
-            thread_event_channels: HashMap::new(),
-            pending_realtime_speech_replay: HashMap::new(),
-            pending_realtime_transcript_replay: HashMap::new(),
-            realtime_replay_order: VecDeque::new(),
+            threads: Default::default(),
             background_voice: None,
-            background_voice_error: None,
-            temporary_structured_requests: HashMap::new(),
             cloud_title_shutdown: Default::default(),
-            pending_thread_titles: HashMap::new(),
-            thread_event_listener_tasks: HashMap::new(),
-            agent_navigation: AgentNavigationState::default(),
             backend_registry: super::backend_registry::BackendRegistry::new(
                 std::iter::once(&app_server)
                     .chain(&other_backends)
@@ -1169,26 +1205,20 @@ See the Codex keymap documentation for supported actions and examples."
                     .collect(),
             ),
             agents_overview,
-            side_threads: HashMap::new(),
-            saved_openings: Default::default(),
-            sidebars: HashMap::new(),
+            saved_openings,
             model_preview_load: None,
-            side_companions: HashMap::new(),
             zoomed_thread: None,
             exact_sidebar_width: None,
             divider_drag: None,
             pane_resize: None,
             passive_link_drag: None,
             sidebar_press: None,
-            abandoned_side_threads: HashSet::new(),
             active_thread_id: None,
             primary_thread_id: None,
             last_subagent_backfill_attempt: None,
             primary_session_configured: None,
             pending_primary_events: VecDeque::new(),
-            pending_app_server_requests: PendingAppServerRequests::default(),
             dynamic_tool_status_updates,
-            dynamic_tool_tasks: HashMap::new(),
             pending_startup_thread_start,
             pending_server_version_notice: if pending_startup_thread_start {
                 initial_server_version_notice
@@ -1356,9 +1386,7 @@ See the Codex keymap documentation for supported actions and examples."
             );
         }
 
-        #[cfg(windows)]
         let mut terminal_color_probe_pending = true;
-        #[cfg(windows)]
         if app.ready_for_terminal_color_probe(!app_event_rx.is_empty()) {
             tui.probe_default_colors_after_protected_startup();
             terminal_color_probe_pending = false;
@@ -1475,7 +1503,8 @@ See the Codex keymap documentation for supported actions and examples."
                         && backends.is_listening(displayed_owner)
                 });
                 let environment_name = cloud_draft.map(|id| {
-                    app.agents_overview
+                    app.threads
+                        .overview
                         .draft_cloud_environments
                         .get(&id)
                         .filter(|(owner, _)| *owner == displayed_owner)
@@ -1513,7 +1542,8 @@ See the Codex keymap documentation for supported actions and examples."
                     app.reconnect.cloud_resume = None;
                 }
                 // Process archive completions before the picker can list or mutate those threads.
-                if app.pending_open_resume_picker && app.agents_overview.pending_archives.is_empty()
+                if app.pending_open_resume_picker
+                    && app.threads.overview.pending_archives.is_empty()
                 {
                     app.pending_open_resume_picker = false;
                     match Box::pin(app.open_resume_picker_for_backends(tui, &mut backends)).await {
@@ -1678,6 +1708,7 @@ See the Codex keymap documentation for supported actions and examples."
                         AppRunControl::Continue
                     }
                     Some(event) = app.saved_openings.next_event(&mut app_event_rx) => {
+                        let Some(event) = app.accept_backend_completion(event) else { continue };
                         if let AppEvent::ArchiveFinished { backend_id, thread_id, result: Ok(()) } = &event
                             && *backend_id != displayed_owner
                             && let Some(slot) = backends.slot(*backend_id)
@@ -1702,13 +1733,13 @@ See the Codex keymap documentation for supported actions and examples."
                                     app.chat_widget.show_selection_view(super::cloud_environments::loading_view());
                                     cloud_environment_picker = Some(Box::pin(async move {
                                         let environments = handle.list_saved_environments().await.map_err(|error| error.to_string());
-                                        super::cloud_environments::cloud_environment_picker(environments, source)
+                                        super::cloud_environments::cloud_environment_picker(environments, displayed_owner.thread(source))
                                     }));
                                 }
                                 continue;
                             }
                             AppEvent::StartCloudConversation { source, saved_environment }
-                                if cloud_draft == Some(*source) =>
+                                if cloud_draft.map(|id| displayed_owner.thread(id)) == Some(*source) =>
                             {
                                 Some((displayed_owner, NewBackendSession::ChangeCloudEnvironment(saved_environment.clone())))
                             }
@@ -1753,13 +1784,21 @@ See the Codex keymap documentation for supported actions and examples."
                                 parked_side_completions.entry(*backend_id).or_default().push(event);
                                 continue;
                             }
-                            AppEvent::SavedSideChatsLoaded { backend_id, .. }
+                            AppEvent::DynamicToolThreadStarted { backend_id: Some(backend_id), .. }
+                            | AppEvent::TaskToolsAvailable { backend_id, .. }
+                            | AppEvent::UserVerificationFinished { backend_id, .. }
+                            | AppEvent::ThreadTitleStarted { backend_id, .. }
+                            | AppEvent::GeneratedThreadTitle { backend_id, .. }
+                            | AppEvent::RecapStarted { backend_id, .. }
+                            | AppEvent::RecapGenerated { backend_id, .. }
+                            | AppEvent::SavedSideChatsLoaded { backend_id, .. }
                             | AppEvent::SidebarDocumentResolved { backend_id, .. }
                             | AppEvent::SidebarDocumentLoaded { backend_id, .. }
                             | AppEvent::SidebarFilesLoaded { backend_id, .. }
                             | AppEvent::SideChatArchived { backend_id, .. }
                             | AppEvent::StartupThreadStarted { backend_id, .. } => {
-                                backends.slot(*backend_id).unwrap_or(displayed_session)
+                                let Some(slot) = backends.slot(*backend_id) else { continue };
+                                slot
                             }
                             _ => displayed_session,
                         };
@@ -1786,7 +1825,7 @@ See the Codex keymap documentation for supported actions and examples."
                         }
                     }
                     active = async {
-                        if let Some(channel) = app.active_thread_id.and_then(|id| app.thread_event_channels.get_mut(&id)) {
+                        if let Some(channel) = app.active_thread_id.and_then(|id| app.threads.thread_event_channels.get_mut(&id)) {
                             channel.receiver.recv().await
                         } else {
                             None
@@ -1844,6 +1883,7 @@ See the Codex keymap documentation for supported actions and examples."
                             Some(event) if owner != displayed_owner || !app.reconnect.offline => {
                                 if matches!(&event.event, codex_app_server_client::AppServerEvent::Disconnected { .. }) {
                                     app.backend_registry.disconnect(owner);
+                                    app.cancel_dynamic_tools_for_backend(owner);
                                     app.cancel_agents_overview_refresh(owner);
                                 }
                                 if let Some(slot) = backends.slot(owner) {
@@ -1854,6 +1894,7 @@ See the Codex keymap documentation for supported actions and examples."
                             Some(_) => {}
                             None => {
                                 app.backend_registry.disconnect(owner);
+                                app.cancel_dynamic_tools_for_backend(owner);
                                 app.cancel_agents_overview_refresh(owner);
                                 app.reset_agents_overview_discovery(owner);
                                 if owner == displayed_owner {
@@ -2029,7 +2070,6 @@ See the Codex keymap documentation for supported actions and examples."
                                 &mut pending_startup_submission,
                             );
                         }
-                        #[cfg(windows)]
                         if terminal_color_probe_pending
                             && app.ready_for_terminal_color_probe(!app_event_rx.is_empty())
                         {
@@ -2043,6 +2083,7 @@ See the Codex keymap documentation for supported actions and examples."
         };
         // Let the pending terminal poll unwind while the app server shuts down.
         tui.pause_events();
+        app.chat_widget.cancel_image_paste();
         app.reconnect.cloud_resume = None;
         // Skip pending inference on exit. Give the fallback writes a bounded chance
         // to finish before closing the connections they use.
@@ -2051,9 +2092,9 @@ See the Codex keymap documentation for supported actions and examples."
                 .await
                 .is_err()
         {
-            tracing::debug!("timed out saving pending Cloud titles during shutdown");
+            tracing::debug!("timed out waiting for pending background writes during shutdown");
         }
-        for cancellation in app.pending_thread_titles.values() {
+        for cancellation in app.threads.pending_thread_titles.values() {
             cancellation.cancel();
         }
         app.chat_widget.picker_usage_mut().flush().await;

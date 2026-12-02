@@ -502,6 +502,7 @@ pub(crate) enum ForkPersistence {
     CopiedDeferred,
     Referenced {
         history_base: Option<HistoryPosition>,
+        last_inherited_turn_id: Option<String>,
         inherited_item_count: usize,
         inherited_history_visibility: InheritedHistoryVisibility,
     },
@@ -1472,6 +1473,23 @@ async fn thread_title_from_thread_store(
     (!title.is_empty() && thread.preview.trim() != title).then(|| title.to_string())
 }
 
+#[instrument(
+    name = "tool_contributor.prepare_for_step",
+    level = "info",
+    skip_all,
+    fields(contributor = contributor.trace_name())
+)]
+async fn prepare_tool_contributor_for_step(
+    contributor: &dyn codex_extension_api::ToolContributor,
+    input: codex_extension_api::StepPreparationInput<'_>,
+    cancellation_token: &CancellationToken,
+) -> Result<(), codex_async_utils::CancelErr> {
+    contributor
+        .prepare_for_step(input)
+        .or_cancel(cancellation_token)
+        .await
+}
+
 impl Session {
     pub(crate) async fn app_server_client_metadata(&self) -> AppServerClientMetadata {
         let state = self.state.lock().await;
@@ -1983,6 +2001,10 @@ impl Session {
                         rollout_items.push(thread_settings_applied);
                     }
                     ForkPersistence::Copied | ForkPersistence::CopiedDeferred => {
+                        // A review's usage belongs only to the thread that requested it.
+                        rollout_items.retain(|item| {
+                            !matches!(item.event_msg(), Some(EventMsg::RawResponseCompleted(event)) if event.guardian.is_some())
+                        });
                         // Keep the copied prefix and effective child settings in one append so a
                         // cold resume cannot observe inherited settings as the latest value.
                         rollout_items.push(thread_settings_applied);
@@ -2989,7 +3011,11 @@ impl Session {
             let host_outcome = reporter.is_some().then(|| outcome.clone());
             self.services
                 .agent_control
-                .turn_finished(outcome, &self.services.rollout_thread_trace)
+                .turn_finished(
+                    outcome,
+                    turn_context.multi_agent_version,
+                    &self.services.rollout_thread_trace,
+                )
                 .await;
             host_outcome
         } else {
@@ -4908,8 +4934,9 @@ impl Session {
                 })
                 .collect::<Vec<_>>();
             for contributor in self.services.extensions.tool_contributors() {
-                contributor
-                    .prepare_for_step(codex_extension_api::StepPreparationInput {
+                prepare_tool_contributor_for_step(
+                    contributor.as_ref(),
+                    codex_extension_api::StepPreparationInput {
                         turn_id: &turn_context.sub_id,
                         ready_selected_capability_roots: &accessed_roots,
                         executor_capability_discovery: skill_discovery,
@@ -4919,9 +4946,10 @@ impl Session {
                         thread_store: &self.services.thread_extension_data,
                         turn_store: turn_context.extension_data.as_ref(),
                         step_store: &extension_data,
-                    })
-                    .or_cancel(cancellation_token)
-                    .await?;
+                    },
+                    cancellation_token,
+                )
+                .await?;
             }
             drop(catalogs);
             extension_data.insert(selected_plugins);
@@ -5207,13 +5235,6 @@ impl Session {
                     let mut world_state_baseline = world_state_baseline;
                     if let Some(previous) = state.history.world_state_baseline() {
                         world_state_baseline.retain_input_context(previous);
-                    }
-                    let context = world_state_baseline
-                        .restore_input_context(state.history.annotated_items(), &mut items);
-                    if !context.is_empty() {
-                        items = compact::insert_initial_context_before_last_real_user_or_summary(
-                            items, context,
-                        );
                     }
                     CompactedHistoryReplacement {
                         items,
@@ -5828,12 +5849,14 @@ impl Session {
         let turn_context = step_context.turn.as_ref();
         let history = self.clone_history().await;
         let input_goal_ids = crate::context::UserGoalUpdate::message_ids(history.raw_items());
-        let retained_client_items = crate::compact_remote_v2::retained_client_items(
+        let mut retained_client_items = crate::compact_remote_v2::retained_client_items(
             history.annotated_items(),
             &history.file_audio_durations,
             ResponseItemEnvelope::is_always_retained,
             Some(&turn_context.config.features),
         );
+        crate::context::world_state::ActiveInputContext::from_history(&history)
+            .retain(history.annotated_items(), &mut retained_client_items);
         // Resolve the roster before allocating a new context window.
         let rendered = world_state.render_full_with_host_roster().await;
         let (window_number, window_ids) = self.state.lock().await.start_new_context_window();
@@ -6037,6 +6060,7 @@ impl Session {
                 sampling_settings,
                 response_id,
                 incomplete.token_usage.as_ref(),
+                /*incomplete_error*/ true,
             )
             .await;
         }
@@ -6087,13 +6111,20 @@ impl Session {
             turn_context,
             EventMsg::RawResponseCompleted(RawResponseCompletedEvent {
                 response_id: response_id.to_string(),
+                guardian: None,
                 token_usage: usage.cloned(),
                 usage_metadata: usage_metadata.cloned(),
             }),
         )
         .await;
-        self.record_response_token_usage(turn_context, sampling_settings, response_id, usage)
-            .await;
+        self.record_response_token_usage(
+            turn_context,
+            sampling_settings,
+            response_id,
+            usage,
+            /*incomplete_error*/ false,
+        )
+        .await;
     }
 
     pub(crate) async fn record_response_token_usage(
@@ -6102,6 +6133,7 @@ impl Session {
         sampling_settings: Option<&ResolvedStepSettings>,
         response_id: &str,
         usage: Option<&TokenUsage>,
+        incomplete_error: bool,
     ) {
         let Some(usage) = usage else {
             return;
@@ -6114,8 +6146,46 @@ impl Session {
             sampling_settings.map(|settings| settings.model_info.slug.as_str()),
             usage,
         );
+        if let Some(model) = &record.model {
+            self.forward_guardian_usage(turn_context, model, response_id, usage, incomplete_error)
+                .await;
+        }
         self.persist_rollout_items(&[RolloutItem::TokenUsageRecord(record)])
             .await;
+    }
+
+    pub(crate) async fn forward_guardian_usage(
+        &self,
+        turn_context: &TurnContext,
+        model: &str,
+        response_id: &str,
+        usage: &TokenUsage,
+        incomplete_error: bool,
+    ) {
+        if let Some(parent) = self
+            .services
+            .thread_extension_data
+            .get::<crate::guardian_review::GuardianParent>()
+            && let Some(parent_turn_id) = turn_context.turn_metadata_state.parent_turn_id()
+            && let Some(session) = parent.0.upgrade()
+        {
+            let attribution = codex_protocol::protocol::GuardianResponseAttribution {
+                parent_turn_id,
+                model: model.to_owned(),
+                incomplete_error,
+            };
+            let item = crate::guardian_review::guardian_usage_item(
+                attribution,
+                response_id.to_owned(),
+                usage.clone(),
+            );
+            // Let the parent finish the write without delaying the review verdict.
+            if let Some(write) = session.track_code_mode_message() {
+                session.start_review_write(vec![item], write, /*settings*/ None);
+            } else {
+                session.persist_rollout_items(&[item]).await;
+            }
+        }
     }
 
     pub(crate) async fn record_token_usage_info(
