@@ -3,7 +3,7 @@
 
 require "async"
 
-require_relative "../../lib/openai"
+require "openai"
 
 module OpenAI
   module Examples
@@ -272,6 +272,10 @@ module OpenAI
         if workflow == "preview"
           output.puts("Responses WebSocket preview: #{result.fetch(:outcome)}.")
         else
+          unless result.values.all? { |response| !response.output_text.to_s.strip.empty? }
+            raise "Responses WebSocket completed without text output."
+          end
+
           output.puts("Responses WebSocket workflow completed.")
         end
       end
@@ -283,7 +287,7 @@ if $PROGRAM_NAME == __FILE__
   begin
     OpenAI::Examples::ResponsesWebSocketWorkflows.run(
       client: OpenAI::Client.new,
-      model: ENV.fetch("OPENAI_RESPONSES_MODEL", "gpt-5.2"),
+      model: ENV.fetch("OPENAI_RESPONSES_MODEL", "gpt-6.2-sol"),
       workflow: ARGV.fetch(0, "multiplex"),
       timeout: Float(ENV.fetch("OPENAI_RESPONSES_TIMEOUT", "60"))
     )

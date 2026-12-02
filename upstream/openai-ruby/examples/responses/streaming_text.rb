@@ -2,13 +2,13 @@
 # frozen_string_literal: true
 # typed: strong
 
-require_relative "../../lib/openai"
+require "openai"
 
 client = OpenAI::Client.new
 
 stream = client.responses.stream(
   input: "Write a haiku about OpenAI.",
-  model: "gpt-4o-2024-08-06"
+  model: "gpt-6.2-sol"
 )
 
 streamed_text = String.new
@@ -22,4 +22,6 @@ abort("The response stream completed without yielding text") if streamed_text.st
 puts
 
 # Get all of the text that was streamed with .get_output_text
+abort("Final output differs from streamed text") unless stream.get_output_text == streamed_text
+
 puts("Character count: #{stream.get_output_text.length}")

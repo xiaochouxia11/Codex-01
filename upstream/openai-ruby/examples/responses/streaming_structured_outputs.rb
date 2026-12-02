@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-require_relative "../../lib/openai"
+require "openai"
 
 # Defining structured output models.
 class Step < OpenAI::BaseModel
@@ -18,7 +18,7 @@ client = OpenAI::Client.new
 
 stream = client.responses.stream(
   input: "solve 8x + 31 = 2",
-  model: "gpt-4o-2024-08-06",
+  model: "gpt-6.2-sol",
   text: MathResponse
 )
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-require_relative "../../lib/openai"
+require "openai"
 
 # This example demonstrates how to resume a streaming response.
 
@@ -13,7 +13,7 @@ begin
   # Request 1: Create a new streaming response with background=true
   puts("Creating a new streaming response...")
   stream = client.responses.stream(
-    model: "o4-mini",
+    model: "gpt-6.2-sol",
     input: "Tell me a short story about a robot learning to paint.",
     instructions: "You are a creative storyteller.",
     background: true
@@ -63,16 +63,16 @@ begin
   )
 
   resumed_events = []
+  resumed_completed = false
   resumed_stream.each do |event|
     resumed_events << event
     puts("Event from resumed stream: #{event.type} (seq: #{event.sequence_number})")
-    # Stop when we get the completed event or collect enough events.
+    # Drain to completion so an interrupted response cannot appear successful.
     if event.is_a?(OpenAI::Models::Responses::ResponseCompletedEvent)
+      resumed_completed = true
       puts("Response completed!")
       break
     end
-
-    break if resumed_events.length >= 10
   end
 
   puts("Collected #{resumed_events.length} additional events")
@@ -86,6 +86,8 @@ begin
   unless first_resumed_event.sequence_number > last_sequence_number
     abort("The resumed stream repeated an event from the initial stream")
   end
+
+  abort("The resumed stream ended before completion") unless resumed_completed
 
   puts("First resumed event sequence: #{first_resumed_event.sequence_number}")
   puts("Verified it is greater than the last usable initial sequence: #{last_sequence_number}")
@@ -107,7 +109,7 @@ begin
   puts("Creating a background streaming response with structured output...")
   stream = client.responses.stream(
     input: "solve 8x + 31 = 2",
-    model: "gpt-4o-2024-08-06",
+    model: "gpt-6.2-sol",
     text: MathResponse,
     background: true
   )
