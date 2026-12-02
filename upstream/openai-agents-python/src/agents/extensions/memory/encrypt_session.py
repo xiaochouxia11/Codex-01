@@ -107,10 +107,18 @@ def _is_encrypted_envelope(item: object) -> TypeGuard[EncryptedEnvelope]:
     return (
         isinstance(item, dict)
         and item.get("__enc__") == 1
-        and "payload" in item
+        and isinstance(item.get("payload"), str)
         and "kid" in item
         and "v" in item
     )
+
+
+def _token_bytes(payload: str) -> bytes:
+    try:
+        return payload.encode("utf-8")
+    except UnicodeEncodeError:
+        pass
+    raise InvalidToken
 
 
 class EncryptedSession(SessionABC):
@@ -237,7 +245,8 @@ class EncryptedSession(SessionABC):
         cipher = self.cipher
 
         def is_expired(item: TResponseInputItem) -> bool:
-            if not _is_encrypted_envelope(item):
+            # Preserve the string timestamp check's ASCII-only pruning boundary.
+            if not _is_encrypted_envelope(item) or not item["payload"].isascii():
                 return False
             try:
                 return cipher.extract_timestamp(item["payload"]) < expired_before
@@ -327,10 +336,10 @@ class EncryptedSession(SessionABC):
             return None
 
         try:
-            token = item["payload"].encode("utf-8")
+            token = _token_bytes(item["payload"])
             plaintext = self.cipher.decrypt(token, ttl=self.ttl)
             return cast(TResponseInputItem, _from_json_bytes(plaintext))
-        except (InvalidToken, KeyError):
+        except (InvalidToken, KeyError, UnicodeDecodeError, json.JSONDecodeError):
             return None
 
     def _unwrap_valid_items(
@@ -450,7 +459,7 @@ class EncryptedSession(SessionABC):
         def authenticate(item: TResponseInputItem) -> None:
             if _is_encrypted_envelope(item):
                 # Verify without TTL so authenticated expired items still drain.
-                self.cipher.extract_timestamp(item["payload"].encode("utf-8"))
+                self.cipher.extract_timestamp(_token_bytes(item["payload"]))
 
         while True:
             if (
