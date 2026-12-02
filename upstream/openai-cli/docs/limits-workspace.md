@@ -91,9 +91,11 @@ Existing administration commands remain available for scripts.
 # Existing scriptable commands use integer cents.
 openai admin spend-limit update --currency USD --interval month --threshold-amount 12550
 openai admin spend-alerts list --max-items -1
-openai projects rate-limits list-rate-limits --project-id proj_example
+openai projects rate-limits list --project-id proj_example
 openai admin usage costs --help
 ```
+
+The direct rate-limit commands also accept their original names, `list-rate-limits` and `update-rate-limit`.
 
 ## Supported changes
 
@@ -131,7 +133,7 @@ The public API reference leaves support for ordinary daily-token updates unconfi
 For a project that supports these updates, use the tokens-per-day flag.
 
 ```sh
-openai projects rate-limits update-rate-limit \
+openai projects rate-limits update \
   --project-id proj_example --rate-limit-id rl_example \
   --max-tokens-per-1-day 100000
 ```
@@ -165,8 +167,9 @@ Ambiguous or unfamiliar replacement configuration remains available for inspecti
 The form refuses edits that could discard that configuration.
 
 The workspace never automatically retries a mutation.
-Scriptable API commands retain their existing retry behavior.
-A command preview does not reproduce workspace preflight checks or retry suppression.
+Direct API commands skip the workspace preflight checks.
+Interactive destructive commands ask for confirmation and send one request.
+Scripts retain their existing retry behavior.
 An uncertain save locks further writes in that workspace session.
 Inspect the resource before reopening the workspace or repeating the action.
 A refresh alone cannot prove that an uncertain alert creation failed.

@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.59.0](https://github.com/openai/openai-cli/compare/v1.58.5...v1.59.0) (2026-12-02)
+
+
+### Features
+
+* **api:** add health alert rules and notification retrieval ([#852](https://github.com/openai/openai-cli/issues/852)) ([16a6be3](https://github.com/openai/openai-cli/commit/16a6be314589bae132475ff2bd6930bc3a9b64e5))
+* Add `openai costs report` to total historical costs by project and currency, with CSV export. ([#410](https://github.com/openai/openai-cli/pull/410))
+* Add `list` and `update` aliases for project rate limits and show readable units in detailed text. ([#418](https://github.com/openai/openai-cli/pull/418))
+
+
+### Bug Fixes
+
+* **ci:** validate CodeQL merges against live target refs ([#655](https://github.com/openai/openai-cli/issues/655)) ([e40dd98](https://github.com/openai/openai-cli/commit/e40dd98f24e75da4f661a47efeaab901fd7c44fb))
+* Verify that a newly saved download still exists after cleanup before reporting success. ([#860](https://github.com/openai/openai-cli/pull/860))
+
+## [1.58.5](https://github.com/openai/openai-cli/compare/v1.58.4...v1.58.5) (2026-12-01)
+
+
+### Bug Fixes
+
+* **cli:** make tables the default for new list commands ([#851](https://github.com/openai/openai-cli/issues/851)) ([9fd6b9f](https://github.com/openai/openai-cli/commit/9fd6b9ff1d894094b8c301d55ce2d58b50046fa6))
+
+## [1.58.4](https://github.com/openai/openai-cli/compare/v1.58.3...v1.58.4) (2026-12-01)
+
+
+### Bug Fixes
+
+* **api:** document saved prompt deprecation in command help ([#840](https://github.com/openai/openai-cli/issues/840)) ([c41f41a](https://github.com/openai/openai-cli/commit/c41f41a166b58e720b537c8c524bde2e371f3e0d))
+
+
+### Chores
+
+* **deps:** update openai-go to v3.109.0 ([#848](https://github.com/openai/openai-cli/issues/848)) ([bd2e118](https://github.com/openai/openai-cli/commit/bd2e118823483aeb1b275579d777627969055b54))
+
 ## [1.58.3](https://github.com/openai/openai-cli/compare/v1.58.2...v1.58.3) (2026-11-30)
 
 

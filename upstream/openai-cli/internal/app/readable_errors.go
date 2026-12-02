@@ -252,12 +252,24 @@ func readableAPIErrorMessageTo(root *cli.Command, failure error, apierr *openai.
 		message = readableAPIAuthenticationMessage(root, failure, apierr, surface, output...)
 	case http.StatusForbidden:
 		message = "The API denied access to this resource.\nCheck your key's permissions and its project access."
+		var contextual *commandError
+		if errors.As(failure, &contextual) && isCostReportCommand(contextual.command) {
+			message = "The API denied access to organization costs.\nCheck that your admin credential can read costs for the selected organization."
+		}
 		if permission := readableAPIAccessPermissionMessage(root, failure, apierr); permission != "" {
 			message = permission
 		}
 	case http.StatusNotFound:
 		message = "The requested resource is unavailable.\nCheck the resource or model ID and your key's access to it."
-		if guidance := readableSpendNotFoundMessage(root, failure); guidance != "" {
+		command := commandErrorContext(root, failure)
+		resource := localcommands.ResourceName(command)
+		if command.Name == "retrieve" && (resource == "responses" || resource == "beta:responses") {
+			path := strings.TrimPrefix(command.FullName(), command.Root().Name+" ")
+			help := clihelp.DisplayInvocation(root) + " help --all " + path
+			message = "The API could not retrieve the stored Response.\n" +
+				"Check the Response ID from the create result. Use the same project and API address.\n" +
+				"To see the lookup options, run " + clihelp.SuggestedCommandPath(command, output, help)
+		} else if guidance := readableSpendNotFoundMessage(root, failure); guidance != "" {
 			message = guidance
 		}
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:

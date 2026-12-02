@@ -36,6 +36,20 @@ func TestMainCompletionValuesProtocols(t *testing.T) {
 			{"command alias", []string{"audio:transcriptions", "create", "--format", "j"}, []string{"json", "jsonl"}},
 			{"shortcut", []string{"transcribe", "--format-error", "t"}, []string{"text"}},
 			{"codex formats", []string{"codex", "--format", ""}, []string{"auto", "text", "json"}},
+			{"cost report formats", []string{"costs", "report", "--format", ""}, []string{"auto", "text", "json"}},
+			{"cost report error formats", []string{"costs", "report", "--format-error=j"}, []string{"json", "jsonl"}},
+			{"cost report grouping", []string{"costs", "report", "--group-by", ""}, []string{"project"}},
+			{"cost report export", []string{"costs", "report", "--export", ""}, []string{"csv"}},
+			{"project setup formats", []string{"projects", "setup", "--format", ""}, []string{"auto", "text", "json", "jsonl", "pretty", "raw", "yaml"}},
+			{"admin setup formats", []string{"admin", "projects", "setup", "--format", "j"}, []string{"json", "jsonl"}},
+			{"nested setup role", []string{"admin", "organization", "projects", "setup", "--role", ""}, []string{"member", "owner"}},
+			{"compatibility setup role", []string{"admin:organization:projects", "setup", "--role", "o"}, []string{"owner"}},
+			{"usage report formats", []string{"admin", "usage", "report", "--format", ""}, []string{"auto", "text", "json"}},
+			{"usage report grouping", []string{"admin", "usage", "report", "--group-by", ""}, []string{"project", "user", "api-key", "model"}},
+			{"usage report activities", []string{"admin", "usage", "report", "--activity", ""}, []string{"all", "audio-speeches", "audio-transcriptions", "code-interpreter-sessions", "completions", "decisions", "embeddings", "file-search-calls", "images", "moderations", "vector-stores", "web-search-calls"}},
+			{"nested usage report export", []string{"admin", "organization", "usage", "report", "--export", ""}, []string{"csv"}},
+			{"compatibility usage report formats", []string{"admin:organization:usage", "report", "--format", "j"}, []string{"json"}},
+			{"audit formats", []string{"admin", "audit", "--format", ""}, []string{"auto", "text", "json"}},
 			{"tokenizer editor formats", []string{"tokenizer", "--format", ""}, []string{"auto", "text"}},
 			{"tokenizer count formats", []string{"tokenizer", "count", "--format", ""}, []string{"auto", "text", "json"}},
 			{"tokenizer inspect formats", []string{"tokenizer", "inspect", "--format", ""}, []string{"auto", "text", "json"}},
@@ -72,6 +86,79 @@ func TestMainCompletionValuesProtocols(t *testing.T) {
 				got := runMainDispatchWithEnv(t, style, []string{"OPENAI_CLI_COMPLETION_STATIC_VALUES=1"}, mainCompletionArgs(style, tc.args...)...)
 				if got != (mainDispatchResult{stdout: want}) {
 					t.Fatalf("completion got %+v; want stdout %q and status 0", got, want)
+				}
+			})
+		}
+	}
+}
+
+func TestMainFilePurposeCompletionDescriptions(t *testing.T) {
+	type purpose struct{ value, description string }
+	batchInput := purpose{"batch", "Batch API input"}
+	batchOutput := purpose{"batch_output", "Batch API output"}
+	allPurposes := []purpose{
+		{"assistants", "Assistants API input"},
+		{"assistants_output", "Assistants API output"},
+		batchInput, batchOutput,
+		{"evals", "Evaluation datasets"},
+		{"fine-tune", "Fine-tuning data"},
+		{"fine-tune-results", "Fine-tuning results"},
+		{"user_data", "General-purpose file"},
+		{"vision", "Vision fine-tuning images"},
+	}
+	env := []string{
+		"OPENAI_CLI_COMPLETION_STATIC_VALUES=1",
+		"OPENAI_CLI_COMPLETION_DESCRIPTIONS=1",
+		"OPENAI_BASE_URL=invalid-completion-url",
+	}
+	for _, style := range []string{"bash", "zsh", "fish", "pwsh"} {
+		for _, tc := range []struct {
+			args     []string
+			purposes []purpose
+		}{
+			{[]string{"files", "list", "--purpose", ""}, allPurposes},
+			{[]string{"files", "list", "--purpose=b"}, []purpose{batchInput, batchOutput}},
+			{[]string{"files", "create", "--purpose", "b"}, []purpose{batchInput}},
+			{[]string{"files", "upload", "sample.jsonl", "--purpose=b"}, []purpose{batchInput}},
+		} {
+			t.Run(style+"/"+strings.Join(tc.args, " "), func(t *testing.T) {
+				var want strings.Builder
+				for _, p := range tc.purposes {
+					if style != "bash" && strings.HasPrefix(tc.args[len(tc.args)-1], "--purpose=") {
+						want.WriteString("--purpose=")
+					}
+					want.WriteString(p.value)
+					switch style {
+					case "zsh":
+						want.WriteString(":" + p.description)
+					case "fish", "pwsh":
+						want.WriteString("\t" + p.description)
+					}
+					want.WriteByte('\n')
+				}
+				got := runMainDispatchWithEnv(t, style, env, mainCompletionArgs(style, tc.args...)...)
+				if got != (mainDispatchResult{stdout: want.String()}) {
+					t.Fatalf("completion got %+v; want stdout %q and exit 0", got, want.String())
+				}
+			})
+		}
+	}
+}
+
+func TestMainAdminCompletionDescriptions(t *testing.T) {
+	const hint = "Admin API key required"
+	env := []string{"OPENAI_CLI_COMPLETION_DESCRIPTIONS=1", "OPENAI_BASE_URL=invalid-completion-url"}
+	for _, style := range []string{"zsh", "fish", "pwsh"} {
+		separator := "\t"
+		if style == "zsh" {
+			separator = ":"
+		}
+		for _, path := range []string{"admin organization projects", "projects"} {
+			t.Run(style+"/"+path, func(t *testing.T) {
+				args := append(strings.Fields(path), "lis")
+				got := runMainDispatchWithEnv(t, style, env, mainCompletionArgs(style, args...)...)
+				if got.code != 0 || got.stderr != "" || !strings.HasPrefix(got.stdout, "list"+separator+hint) {
+					t.Fatalf("completion for %s lacks the Admin requirement: %+v", path, got)
 				}
 			})
 		}

@@ -48,13 +48,30 @@ func GetDefaultRequestOptions(cmd *cli.Command) []option.RequestOption {
 	if cmd.Metadata[listPagerMetadata] == true {
 		opts = append(opts, option.WithMiddleware(registeredListRequest))
 	}
-	if admin.IsCredentialWrite(cmd) {
+	if isDestructiveCommand(cmd) && interactiveDestruction(cmd) {
+		opts = append(opts, requestconfig.ConfirmedMutationOptions(cmd, admin.IsCredentialWrite(cmd))...)
+		opts = append(opts, option.WithMiddleware(confirmDestructiveRequest(cmd)))
+	} else if admin.IsCredentialWrite(cmd) {
 		opts = append(opts, requestconfig.SingleAttemptOptions(cmd)...)
 	}
 	return append(opts, agentsRequestOptions(cmd)...)
 }
 
 func isTerminal(w io.Writer) bool { return terminal.IsWriterTerminal(w) }
+
+// commandTerminals reports whether an invocation can interact with a person.
+func commandTerminals(root *cli.Command) bool {
+	input, output := root.Reader, root.Writer
+	if input == nil {
+		input = os.Stdin
+	}
+	if output == nil {
+		output = os.Stdout
+	}
+	// Generated commands buffer ErrWriter. Prompts use the actual stderr destination.
+	file, ok := input.(*os.File)
+	return ok && term.IsTerminal(file.Fd()) && isTerminal(output) && isTerminal(os.Stderr)
+}
 
 // WriteBinaryResponse writes a binary response to stdout or a file.
 //
@@ -320,6 +337,12 @@ func showJSON(res gjson.Result, opts ShowJSONOpts, selectTransformer transformer
 	if err := opts.Context.Err(); err != nil {
 		return err
 	}
+	if saver := images.ResponseSaving(opts.Context); saver != nil {
+		saver.SaveOutput(opts.Context, res)
+		if err := opts.Context.Err(); err != nil {
+			return err
+		}
+	}
 	if responseAnswerOnly(opts.Context) {
 		return showOnlyResponseAnswer(res, opts)
 	}
@@ -328,6 +351,9 @@ func showJSON(res gjson.Result, opts ShowJSONOpts, selectTransformer transformer
 		return errors.Join(err, opts.Context.Err())
 	}
 	if err := opts.Context.Err(); err != nil {
+		return err
+	}
+	if handled, err := showDestructiveResult(res, opts); handled {
 		return err
 	}
 	if handled, err := webhooks.ShowResult(res, webhooks.ResultOptions{ReadableOptions: readableOutputOptions(opts), WriteHint: writeWebhookHint}); handled {
@@ -429,7 +455,8 @@ type hasRawJSON interface {
 // ShowJSONIterator displays an iterator of values to the user. Use itemsToDisplay = -1 for no limit.
 func ShowJSONIterator[T any](iter jsonview.Iterator[T], itemsToDisplay int64, opts ShowJSONOpts) error {
 	if list := registeredListState(opts.Context); list != nil && opts.OutputKind != OutputStreamEvent {
-		source := checkListPagination(iter, list, nil)
+		history, _ := opts.Context.Value(listCursorKey{list}).(*listCursorHistory)
+		source := checkListPagination(iter, list, history)
 		if list.yield != nil {
 			return collectListIterator(list, source, itemsToDisplay, opts)
 		}
@@ -451,6 +478,9 @@ func ShowJSONIterator[T any](iter jsonview.Iterator[T], itemsToDisplay int64, op
 func showJSONIterator[T any](source jsonview.Iterator[T], itemsToDisplay int64, opts ShowJSONOpts, selectTransformer transformerSelector) (resultErr error) {
 	opts.setDefaults()
 	stopModelsListLoading(opts)
+	if handled, err := showCertificateDeactivation(source, itemsToDisplay, opts); handled {
+		return err
+	}
 	if isSavedImageRoute(opts, OutputStreamEvent) {
 		if handled, err := images.ShowSavedStream(opts.Context, source, quietOutput(opts.Context)); handled {
 			return err
@@ -473,9 +503,20 @@ func showJSONIterator[T any](source jsonview.Iterator[T], itemsToDisplay int64, 
 	if handled, err := showModelsListSelection(source, itemsToDisplay, opts); handled {
 		return err
 	}
+	render := selectOutputTransformer(opts, selectTransformer)
+	if saver := images.ResponseSaving(opts.Context); saver != nil {
+		next := render
+		render = func(ctx context.Context, event gjson.Result) (gjson.Result, error) {
+			saver.ObserveEvent(ctx, event)
+			if err := ctx.Err(); err != nil {
+				return gjson.Result{}, err
+			}
+			return next(ctx, event)
+		}
+	}
 	iter := clioutput.NewIterator(source, clioutput.IteratorOptions{
 		Context:   opts.Context,
-		Transform: selectOutputTransformer(opts, selectTransformer),
+		Transform: render,
 		Route:     transformers.Route{Operation: opts.Operation, OutputKind: opts.OutputKind},
 		Limit:     itemsToDisplay,
 	})
