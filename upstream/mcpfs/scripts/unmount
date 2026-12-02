@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if (( $# != 1 )); then echo 'usage: unmount MOUNTPOINT' >&2; exit 2; fi
+exec fusermount3 -u -- "$1"

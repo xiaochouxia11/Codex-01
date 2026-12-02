@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if (( $# < 2 )); then
+  echo 'usage: mount SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]' >&2
+  echo '       mount MOUNTPOINT --server NAME URI [OPTIONS...] [--server NAME URI ...]' >&2
+  exit 2
+fi
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+if [[ $2 == --server ]]; then
+  mkdir -p -- "$1"
+else
+  mkdir -p -- "$2"
+fi
+exec cargo run --manifest-path "$root/Cargo.toml" --locked -p mcpfs-fusefs -- mount "$@"
