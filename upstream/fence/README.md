@@ -75,7 +75,7 @@ On Ubuntu 26.04, the system manager can hold several listeners for the same sock
 
 When the Ubuntu ACPI event socket is present, Fence verifies its two owners, `systemd` and `acpid`. Both block modes deny the workflow access to the socket. Audit preserves access. A change to either owner fails verification.
 
-On supported runners, Fence accepts normal Ubuntu UUID service activation (for example, by `az version`) in audit and block modes. Incomplete socket observations or unexpected owners still fail the job. For startup inventory failures, [troubleshooting](docs/troubleshooting.md) explains the fixed listener, rule, binding and owner labels Fence can report.
+On supported runners, Fence accepts normal Ubuntu UUID service activation (for example, by `az version`) in audit and block modes. Fence checks socket access in batches to reduce the work on busy runners. Incomplete checks or unexpected owners still fail the job. The [troubleshooting guide](docs/troubleshooting.md#incomplete-socket-inventory) explains how to distinguish a timeout from a failed ownership check at startup or during the job.
 
 ## GitHub Artifacts And Pages 📦
 
@@ -148,11 +148,12 @@ See [Network reports](docs/how-it-works.md#network-reports) for an example.
 
 Fence makes it harder for later workflow steps to send data to unexpected destinations or undo the runner's network restrictions. It is not a full sandbox.
 
-- **Supported runners:** GitHub-hosted x64 jobs using `ubuntu-24.04`, `ubuntu-26.04`, or `ubuntu-latest`. Fence checks the runner's security controls instead of rejecting routine image updates.
+- **Supported runners** are GitHub-hosted x64 jobs using `ubuntu-24.04`, `ubuntu-26.04`, or `ubuntu-latest` on reviewed Azure and AWS hosts. An Ubuntu label does not identify the cloud. If Fence cannot identify the platform, including on GCP, it stops before readiness.
 - **Snap service:** Fence can start while Ubuntu's Snap daemon is active. It checks that systemd still owns each reviewed listener and verifies the identity of the service sharing it.
-- **Built-in connections:** GitHub Actions, job reporting, and the hosted runner still need a small set of GitHub and Azure connections.
+- **DNS** uses one fixed resolver for the detected cloud. Block and audit both check that it can resolve a required GitHub Actions name. Fence never tries another cloud's resolver or adopts a DNS server from the job. The VM's own short hostname can resolve locally to loopback without opening network access.
 - **UDP:** Block mode stops outgoing packets when their allowance ends, even from the same source port. Audit mode reports those packets without blocking them. Replies to allowed requests still work.
-- **Azure platform:** Azure Instance Metadata Service remains reachable at `169.254.169.254:80`. In block mode, only root-owned host sockets can reach Azure WireServer. Neither service needs an allowlist entry.
+- **Azure** needs two platform services. In block mode, only root-owned host sockets can reach WireServer. Azure instance metadata remains reachable at `169.254.169.254:80`.
+- **AWS** has no Azure service permissions. Block mode denies EC2 instance metadata to host and forwarded traffic, even under an overlapping allowlist entry. Audit records attempted access without blocking it.
 - **Artifacts:** `allow_github_artifacts: true` allows limited access to storage used by GitHub Actions.
 - **Docker:** Fence disables Docker without changing its DNS settings. If you keep Docker available, later steps can bypass Fence.
 - **Release pinning:** Copy the full commit SHA from the [verified release notes](https://github.com/openai/fence/releases/latest), not from `main` or a version tag.
