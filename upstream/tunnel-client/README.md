@@ -189,6 +189,8 @@ If your shell does not load them automatically, follow
 For Docker, Kubernetes, or VM deployments, see
 [`docs/deployment/overview.md`](docs/deployment/overview.md).
 
+Release maintainers update the Formula and [stable release catalog](#stable-release-catalog) together.
+
 To generate the shareable guide output locally:
 
 ```bash
@@ -433,6 +435,30 @@ scanner:
 That command proves the checkout's three baseline documents match
 `compliance/sbom-baseline-manifest.json` and parse as SPDX 2.3. It does not
 prove that any release archive contains those bytes.
+
+### Stable release catalog
+
+The [release catalog](tunnel_client_releases.yaml) records GitHub's designated
+latest stable version and the UTC publication time of every stable version.
+
+1. Run `make release-source-version VERSION=1.2.3` and commit the generated
+   `pending_stable` entry with the source version and matching assertions.
+   `make release-tag VERSION=1.2.3` checks the stamp and prints the tag to
+   use. Tag the reviewed public commit. The workflow rejects moved tags and
+   checks the staged version and published history before building assets.
+2. Once the **Release** job publishes the stable GitHub Release, run
+   `make sync-release-catalog`, then `make verify-release-catalog`. These
+   commands use `gh` to read GitHub's latest release and every page of release
+   history. The generated YAML replaces the pending entry with GitHub's
+   `published_at`. Land it with the stable Formula handoff.
+3. The final **Verify published stable release catalog** job reads public
+   `master` and checks the tag and dates against GitHub. If the catalog
+   handoff is still in review, the job fails. When the change reaches
+   `master`, choose **Re-run failed jobs** on the tag run to finish the check.
+
+Development and RC tags preserve stable history and skip the final job.
+See the [release guide](docs/development.md#releases) for release notes,
+artifacts, and the development-version reset.
 
 ### Validate a downloaded release
 
@@ -779,8 +805,10 @@ plugin installed by `tunnel-client codex plugin install`.
   (or `CONTROL_PLANE_CLIENT_CERT` / `CONTROL_PLANE_CLIENT_KEY`). When those are
   configured with the default `https://api.openai.com` host, the client
   automatically uses `https://mtls.api.openai.com` for control-plane calls.
-- On startup, it fetches tunnel metadata for operator visibility:
-  - `GET /v1/tunnels/{tunnel_id}`
+- On startup, `GET /v1/tunnels/{tunnel_id}` provides release guidance.
+  Recommended upgrades log a warning and required upgrades log an error. To
+  stop before polling on a required upgrade, enable the
+  [startup upgrade policy](docs/configuration.md#startup-upgrade-policy).
 - The `tunnel-client process started` log confirms process startup. Check
   `/readyz` for readiness and `/health/control-plane` for observed polling.
   Optional all-404 OAuth metadata discovery logs at INFO and reports
@@ -812,10 +840,16 @@ plugin installed by `tunnel-client codex plugin install`.
   replicas only when they use the same tunnel ID and control-plane runtime API
   key; the startup-only digest is a comparison aid, not convergence
   enforcement.
-- For sidecar deployments whose local MCP listener may bind after
-  `tunnel-client` starts, the optional `MCP_STARTUP_WAIT_TIMEOUT` gate delays
-  the first control-plane poll and OAuth discovery until the main MCP listener
-  is reachable.
+- For sidecar or Docker Swarm deployments whose MCP hostname or listener may
+  become available after `tunnel-client` starts, the optional
+  `MCP_STARTUP_WAIT_TIMEOUT` gate delays the first control-plane poll and
+  OAuth discovery while the main MCP probe retries DNS not-found, connection
+  refusal, a missing Unix socket, or HTTP `429`/`5xx`. The gate releases when
+  the probe settles, including on expiry. Expiry leaves readiness non-ready
+  and does not exit the process; restart the client after the server becomes
+  available if that window has expired. See [startup listener
+  wait](docs/configuration.md#mcp-server) for polling gates and the unchanged
+  default behavior.
 - For OAuth auth-server handling, `authorization_servers[0]` from PRMD is the
   only source of truth and metadata fetch target.
 - OAuth discovery trusts the configured MCP origin by default. Before upgrading

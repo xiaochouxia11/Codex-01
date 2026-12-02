@@ -310,11 +310,12 @@ func isProxyIdleDisconnectError(err error) bool {
 		errors.Is(err, io.ErrUnexpectedEOF)
 }
 
-// TunnelMetadata captures the minimal tunnel metadata needed for boot logging.
+// TunnelMetadata is the tunnel-service response to the startup metadata request.
 type TunnelMetadata struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	ID            string                              `json:"id"`
+	Name          string                              `json:"name"`
+	Description   string                              `json:"description"`
+	ClientRelease *controlplane.ClientReleaseGuidance `json:"client_release,omitempty"`
 }
 
 type APIStatusError struct {

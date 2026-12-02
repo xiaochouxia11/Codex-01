@@ -281,6 +281,22 @@ tunnel ID for stdio bindings, including during restarts. See
 Treat tunnel IDs, request IDs, and shard tokens as opaque strings. Do not parse
 them or infer routing from their contents.
 
+## Startup release metadata
+
+The startup response to `GET /v1/tunnels/{tunnel_id}` may omit
+`client_release`. When present, `client_release.latest_stable` identifies the
+latest stable tunnel-client release. The optional `client_release.current`
+identifies the release matching the version reported by this client, when
+known. Each release has a `version` string and a `released_at` timestamp in
+RFC 3339 UTC format.
+
+The optional `client_release.upgrade` hint can be `recommended` or `required`.
+The service sends `required` for known releases older than its minimum supported
+version, currently `0.0.20`. On each startup, the client logs a warning for
+`recommended` and an error for `required`. Both allow polling by default.
+Operators can [enable exit on a required upgrade](configuration.md#startup-upgrade-policy).
+Missing or unfamiliar hints leave startup behavior unchanged.
+
 ## Managed Cloudflare runtime fetch
 
 When managed bundled-`cloudflared` mode is explicitly enabled and no static

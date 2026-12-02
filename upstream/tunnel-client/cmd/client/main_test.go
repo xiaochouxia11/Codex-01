@@ -650,12 +650,14 @@ func TestAppManagedCloudflaredFetchesRuntimeAndBecomesReady(t *testing.T) {
 	require.NoError(t, os.WriteFile(cloudflaredPath, []byte(wrapper), 0o700))
 
 	tunnelID := types.TunnelID("tunnel_0123456789abcdef0123456789abcdef")
+	metadataCanceled := make(chan struct{})
 	runtimeRequest := make(chan struct{}, 1)
 	controlPlane := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/tunnels/" + url.PathEscape(tunnelID.String()):
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"` + tunnelID.String() + `","name":"test tunnel","description":"test fixture"}`))
+			// Make the opt-in upgrade check spend its entire request allowance.
+			<-r.Context().Done()
+			close(metadataCanceled)
 		case "/v1/tunnels/" + url.PathEscape(tunnelID.String()) + "/cloudflare/runtime":
 			if r.Header.Get("Authorization") != "Bearer test-api-key" {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -690,6 +692,7 @@ func TestAppManagedCloudflaredFetchesRuntimeAndBecomesReady(t *testing.T) {
 			TunnelID:              tunnelID,
 			APIKey:                "test-api-key",
 			MaxInFlightRequests:   1,
+			ExitOnRequiredUpgrade: true,
 			PollTimeout:           100 * time.Millisecond,
 			PollDeadlineGuardrail: 100 * time.Millisecond,
 		},
@@ -721,7 +724,9 @@ func TestAppManagedCloudflaredFetchesRuntimeAndBecomesReady(t *testing.T) {
 		isolatedAppMetrics(),
 		isolatedAppCodex(t),
 	)...)
-	require.Equal(t, 25*time.Second+200*time.Millisecond, fxApp.StartTimeout())
+	const requestBudget = 200 * time.Millisecond
+	// The upgrade check and managed-token fetch each get a request budget.
+	require.Equal(t, fx.DefaultTimeout+2*requestBudget+cfg.Cloudflared.ReadyTimeout, fxApp.StartTimeout())
 
 	startCtx, startCancel := context.WithTimeout(context.Background(), fxApp.StartTimeout())
 	startErr := make(chan error, 1)
@@ -747,6 +752,11 @@ func TestAppManagedCloudflaredFetchesRuntimeAndBecomesReady(t *testing.T) {
 		_ = fxApp.Stop(stopCtx)
 	})
 
+	select {
+	case <-metadataCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup metadata request was not canceled")
+	}
 	select {
 	case <-runtimeRequest:
 	case <-time.After(5 * time.Second):

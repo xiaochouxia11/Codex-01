@@ -1,8 +1,8 @@
 # openai/tunnel-client 同步记录
 
 - 上游：https://github.com/openai/tunnel-client
-- 上游提交：038031a21e1c4b24a60f53aaefa3d413ec866c1f
-- 上游 tree：b189413c6a17c557b517be06b6c40124e897b011
+- 上游提交：a6b1820911559da47f763c0b5e3651eb63702288
+- 上游 tree：69f2a4784744d59015300dab7378281ac844b433
 - 目录：upstream/tunnel-client/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。

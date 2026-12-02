@@ -584,6 +584,39 @@ endpoints must still match the selected residency.
     and `X-Tunnel-MCP-Server-Info`) are managed by the client and cannot be
     overridden by extra headers.
 
+### Startup upgrade policy
+
+All three tunnel-client binaries continue polling by default when the control
+plane recommends or requires an upgrade. To exit with status 1 before the first
+poll when the service explicitly reports `required`, pass
+`--control-plane.exit-on-required-upgrade` to `run`, set
+`CONTROL_PLANE_EXIT_ON_REQUIRED_UPGRADE=true`, or add this to the YAML profile:
+
+```yaml
+control_plane:
+  exit_on_required_upgrade: true
+```
+
+A recommendation still permits startup. The opt-in check waits up to two
+seconds, or the control-plane HTTP timeout if shorter. If the request times
+out, fails, or returns no recognized hint, the client continues polling.
+Cloudflare readiness and managed-token retrieval keep their own timeouts. An explicit
+`--control-plane.exit-on-required-upgrade=false` overrides the profile and
+environment for that run.
+
+The client logs a warning for `recommended` and an error for `required`.
+Each recognized startup hint increments the Prometheus counter
+`tunnel_client_upgrade_guidance_total`, with `upgrade` set to the hint and
+`action` set to `continue` or `exit`. When a client exits before a Prometheus
+scrape, its error log and process exit status record the decision.
+
+The full client's local admin UI shows an **Upgrade recommended** or
+**Upgrade required** banner on Overview when the service supplies that hint.
+It shows the installed and latest stable versions, their release dates when
+available, and a link to the public release. Overview hides the banner when
+there is no recognized hint. The health and readiness indicators continue to
+report the running client's status independently.
+
 ## Request ID forwarding
 
 `--forward-request-id` selects which outbound HTTP surfaces receive the
@@ -784,10 +817,10 @@ routing, streaming, OAuth discovery, and common setup pitfalls, see
   - Default: `0s` (disabled)
   - When positive for an HTTP-streamable `main` MCP binding, tunnel-client
     delays its first control-plane poll and OAuth discovery until the
-    MCP initialization probe completes. It retries pre-connect `connection
-    refused`, missing Unix-socket errors, and HTTP `429`/`5xx` during this
-    window. Authentication-required responses such as `401 Unauthorized`
-    complete the probe without retrying.
+    MCP initialization probe completes. It retries pre-connect DNS not-found
+    (`no such host`), `connection refused`, missing Unix-socket errors, and
+    HTTP `429`/`5xx` during this window. Authentication-required responses such
+    as `401 Unauthorized` complete the probe without retrying.
   - Without this optional listener wait, HTTP `429`/`5xx` initialization
     responses retry in the background with backoff capped at 30 seconds.
     Readiness stays pending until the probe settles; other default probe
@@ -796,7 +829,12 @@ routing, streaming, OAuth discovery, and common setup pitfalls, see
     requires successful startup catalog completion when it is unscoped or its
     scope includes `harpoon`. Initialization retries never replay tunneled MCP
     commands. See [Supervising startup](health.md#supervising-startup) for the
-    relationship between this wait, readiness, and polling.
+    relationship between this wait, readiness, and polling. Initialization
+    retries for DNS not-found require this positive wait; other DNS failures
+    remain terminal to the probe.
+    Expiry does not exit the process or restart the one-time probe. Restart
+    tunnel-client after correcting a hostname or bringing the server online
+    if the wait has already expired.
 - **Max concurrent requests**
   - Flag: `--mcp.max-concurrent-requests`
   - Env: `MCP_MAX_CONCURRENT_REQUESTS`
