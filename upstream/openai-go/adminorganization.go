@@ -3,8 +3,8 @@
 package openai
 
 import (
-	"github.com/openai/openai-go/v3/internal/requestconfig"
-	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v4/internal/requestconfig"
+	"github.com/openai/openai-go/v4/option"
 )
 
 // AdminOrganizationService contains methods and other services that help with
@@ -31,6 +31,7 @@ type AdminOrganizationService struct {
 	Certificates              AdminOrganizationCertificateService
 	Projects                  AdminOrganizationProjectService
 	ExternalKeys              AdminOrganizationExternalKeyService
+	Health                    AdminOrganizationHealthService
 }
 
 // NewAdminOrganizationService generates a new service that applies the given
@@ -54,5 +55,6 @@ func NewAdminOrganizationService(opts ...option.RequestOption) (r AdminOrganizat
 	r.Certificates = NewAdminOrganizationCertificateService(opts...)
 	r.Projects = NewAdminOrganizationProjectService(opts...)
 	r.ExternalKeys = NewAdminOrganizationExternalKeyService(opts...)
+	r.Health = NewAdminOrganizationHealthService(opts...)
 	return
 }

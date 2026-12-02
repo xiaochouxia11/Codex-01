@@ -1,15 +1,24 @@
+// Continue a Responses conversation over a WebSocket.
+//
+// Usage (from this directory; requires Go 1.26 or later):
+// Set OPENAI_API_KEY with Responses WebSocket access.
+//
+//	go run .
+//
+// See README.md for setup, expected output, and live tests.
 package main
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"time"
 
 	"github.com/openai/openai-go/examples/internal/errutil"
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/option"
-	"github.com/openai/openai-go/v3/responses"
+	"github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/option"
+	"github.com/openai/openai-go/v4/responses"
 )
 
 func main() {
@@ -65,6 +74,7 @@ func runWithClient(client openai.Client) error {
 	if response.Status != responses.ResponseStatusCompleted {
 		return errors.New("continuation did not complete")
 	}
+	fmt.Println(response.OutputText())
 	log.Printf("Continuation finished with status %s", errutil.Status(string(response.Status)))
 	return nil
 }

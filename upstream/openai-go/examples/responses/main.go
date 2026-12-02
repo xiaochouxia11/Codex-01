@@ -1,16 +1,27 @@
+// Generate text with the Responses API.
+//
+// Usage (from this directory; requires Go 1.26 or later):
+// Set OPENAI_API_KEY.
+//
+//	go run .
+//
+// See README.md for setup, expected output, and live tests.
 package main
 
 import (
 	"context"
+	"fmt"
+	"time"
 
 	"github.com/openai/openai-go/examples/internal/errutil"
-	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/responses"
+	"github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/responses"
 )
 
 func main() {
 	client := openai.NewClient()
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
 
 	question := "Write me a haiku about computers"
 
@@ -23,5 +34,5 @@ func main() {
 		panic(errutil.Message(err))
 	}
 
-	println(resp.OutputText())
+	fmt.Println(resp.OutputText())
 }
