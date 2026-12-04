@@ -678,7 +678,7 @@ jobs:
           command -v expect
           expect -v
           go test ./internal/autocomplete -count=1 -timeout=2m -v -json \
-            -run '^TestBashColonCompletionReadline$/^(ordinary|escaped|single_quoted|double_quoted|partially_quoted|open_single_quote|open_double_quote|before_closing_quote|colon_not_a_word_break|multiple_quoted_colons|partially_escaped_colons|first_colon_escaped)$' \
+            -run '^TestBashColonCompletionReadline$/^(ordinary|escaped|single_quoted|double_quoted|partially_quoted|open_single_quote|open_double_quote|before_closing_quote|colon_not_a_word_break|multiple_quoted_colons|partially_escaped_colons|first_colon_escaped|JSON_filename_punctuation|JSON_finish_menu)$' \
             | tee "$RUNNER_TEMP/bash-prefix-tests.jsonl"
       - name: Verify selected compatibility test execution
         shell: bash
@@ -737,6 +737,8 @@ jobs:
           if os.environ["RUNNER_OS"] == "Linux":
               fish_suggestion_cases = {
                   'TestFishFileCompletionPreservesAssignments': [
+                      'openai_responses_create_--metadata_\'{"a":"@first.txt","b":"@assets/log',
+                      'openai_responses_create_--metadata_\'{"a":"@first.txt","b":"@assets/log"}\'',
                       'openai_--file_assets/lo',
                       'openai_responses_create_--request-file_-',
                       'openai_responses_create_--request-file=-',
@@ -1681,17 +1683,17 @@ jobs:
                   "TestBashColonCompletionReadline",
                   ["ordinary", "escaped", "single_quoted", "double_quoted", "partially_quoted",
                    "open_single_quote", "open_double_quote", "before_closing_quote", "colon_not_a_word_break",
-                   "multiple_quoted_colons", "partially_escaped_colons", "first_colon_escaped"],
+                   "multiple_quoted_colons", "partially_escaped_colons", "first_colon_escaped", "JSON_filename_punctuation", "JSON_finish_menu"],
               )
           if os.environ.get("CHECK_NATIVE_COMMANDS") == "true":
               inventory = json.loads(Path("scripts/native-command-tests.json").read_text())
               portable = inventory["portable"]
-              if len(portable) != 33 or sum(len(children) for children in portable.values()) != 306:
-                  raise SystemExit("native command inventory must contain 33 roots and 306 children")
+              if len(portable) != 33 or sum(len(children) for children in portable.values()) != 315:
+                  raise SystemExit("native command inventory must contain 33 roots and 315 children")
               selected = set()
               for root, children in portable.items():
                   selected.update(required_cases(root, children))
-              if len(selected) != 339:
+              if len(selected) != 348:
                   raise SystemExit("native command inventory contains duplicate names")
               if os.environ["RUNNER_OS"] == "Windows":
                   aliases = inventory["windows_aliases"]
@@ -1699,7 +1701,7 @@ jobs:
                       raise SystemExit("Windows task inventory must contain one root and eight children")
                   for root, children in aliases.items():
                       selected.update(required_cases(root, children))
-                  if len(selected) != 348:
+                  if len(selected) != 357:
                       raise SystemExit("Windows task inventory contains duplicate names")
               suites["native-command-tests.jsonl"] = selected
               strict_packages["native-command-tests.jsonl"] = "github.com/openai/openai-cli/cmd/openai"

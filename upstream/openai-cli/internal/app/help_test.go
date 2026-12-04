@@ -217,6 +217,7 @@ func TestConfigureHelpPreservesImageGuidance(t *testing.T) {
 		"generate":         {"interactive terminal", "picker reopens", "Ctrl+C exits", "~/Downloads/gpt-images/", "--format json", "without --name or --output-dir", "depend on the model"},
 		"edit":             {"Replace photo.png", "Keeps your original", "~/Downloads/gpt-images/", "existing folder", "--format json", "depend on the model"},
 		"create-variation": {"retired and no longer available", "GPT Image model", "Replace photo.png", "legacy variations contract"},
+		"history":          {"current connection and project", "30 days", "original files"},
 		"preview":          {"PNG, JPEG and WebP", "No API call or key", "original is unchanged", "Resize, then run", "preferences do not affect", "Replace photo.png", "Pipes, CI", "64 MiB", "16 megapixels", "--format auto or text only", "cannot use --transform or --raw-output"},
 		"models":           {"exact model names", "individually", "No images are generated", "15 seconds", "no retries", "--offline", "without an API key", "CLI's SDK", "newly released", "permissions or quota", "partial results", "exit nonzero"},
 	}
@@ -240,8 +241,12 @@ func TestConfigureHelpPreservesImageGuidance(t *testing.T) {
 				t.Errorf("%s help lost %q: %s", command.Name, want, content.Description)
 			}
 		}
-		if command.Name != "models" && len(content.Examples) != 1 {
-			t.Errorf("%s help needs one example, got %d", command.Name, len(content.Examples))
+		wantExamples := 1
+		if command.Name == "edit" {
+			wantExamples = 2 // Local file and uploaded reference.
+		}
+		if got := len(content.Examples); command.Name != "models" && got != wantExamples {
+			t.Errorf("%s help has %d examples, want %d", command.Name, got, wantExamples)
 		}
 	}
 	for _, name := range []string{"on", "off"} {

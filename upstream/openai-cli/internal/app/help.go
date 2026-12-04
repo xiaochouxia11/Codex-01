@@ -125,6 +125,8 @@ func configureImageHelpContent(root *cli.Command) {
 	if images == nil {
 		return
 	}
+	const editInputs = "Supply a prompt. Choose --image for local files or --reference for a file ID, HTTPS URL, or JSON reference. " +
+		"Piped JSON/YAML accepts image for local files or images for references."
 	const formats = "This local command supports --format auto or text only."
 	const selection = "It cannot use --transform or --raw-output."
 	const localOutput = formats + "\n" + selection
@@ -146,14 +148,18 @@ func configureImageHelpContent(root *cli.Command) {
 			Examples: []clihelp.Example{{Description: "Generate and save an image:", Command: `images generate --prompt "A tiny cat" --name cat`}},
 		},
 		"edit": {
+			InputNote: editInputs,
 			CompactNote: "Edits save to ~/Downloads/gpt-images/ and preserve your source image. " +
-				"For API data without saving, use --format json without --name or --output-dir.",
+				"For API data without saving, use --format json without --name or --output-dir.\n\n" + editInputs,
 			Description: "Replace photo.png with your image's path and the prompt with your changes.\n" +
 				"Keeps your original. Saves to ~/Downloads/gpt-images/.\n" +
 				"Use --output-dir to choose an existing folder.\n" +
 				"For API data without saving, use --format json without --name or --output-dir.\n" +
 				"Size and quality choices depend on the model.",
-			Examples: []clihelp.Example{{Description: "Edit and save an image:", Command: `images edit --image "photo.png" --prompt "Make the sky purple" --name purple-sky`}},
+			Examples: []clihelp.Example{
+				{Description: "Edit and save an image:", Command: `images edit --image "photo.png" --prompt "Make the sky purple" --name purple-sky`},
+				{Description: "Edit an uploaded image:", Command: `images edit --reference file-demo --prompt "Make the sky purple"`},
+			},
 		},
 		"create-variation": {
 			InputNote:   "Use images edit to create a new variation.",
@@ -162,6 +168,11 @@ func configureImageHelpContent(root *cli.Command) {
 				"Replace photo.png with your image's path. Edits save to ~/Downloads/gpt-images/.\n" +
 				"The options below describe the legacy variations contract.",
 			Examples: []clihelp.Example{{Description: "Create a variation with images edit:", Command: `images edit --image "photo.png" --prompt "Create a variation of this image" --name variation`}},
+		},
+		"history": {
+			Description: "List saved generations and edits for the current connection and project. " +
+				"Private local history keeps result metadata for 30 days. Use latest for the newest result, or use a full ID. Clearing history keeps the original files.",
+			Examples: []clihelp.Example{{Description: "List saved image results:", Command: "images history"}},
 		},
 		"preview": {
 			CompactNote: "Preview a local PNG, JPEG, or WebP in a supported terminal. The preview limit is 64 MiB and 16 megapixels.",
@@ -371,6 +382,11 @@ func describePaginationFlags(command *cli.Command) {
 
 func configureHelpGroups(root *cli.Command) {
 	batchCommands := root.Command("batches")
+	if videos := root.Command("videos"); videos != nil {
+		if list := videos.Command("list"); list != nil {
+			list.Usage = "List project videos (legacy endpoint). " + legacyVideosRetirementNotice
+		}
+	}
 	if models := root.Command("models"); models != nil {
 		if list := models.Command("list"); list != nil {
 			setCompleteHelpContent(list, clihelp.Content{

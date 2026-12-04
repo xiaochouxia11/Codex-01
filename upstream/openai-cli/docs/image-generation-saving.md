@@ -91,6 +91,40 @@ final image, and `--max-items` cannot truncate a saving stream. For API events,
 use an explicit data format and `--stream true`. An incomplete stream fails
 without claiming that an image was saved.
 
+## Saved result history
+
+Press Ctrl+Y in Images Studio to open the current project's local history.
+Choose a result with the arrows. Enter shows its settings, sources, usage, and output path.
+Press R to restore settings without submitting. E stages the selected result for editing.
+G restores one result to the gallery. A restores all. X clears the gallery.
+C asks before clearing history. Delete removes the selected image from the active gallery when the gallery has focus.
+These actions keep the original image files.
+
+Pin a result with P. Select another and press V to compare them.
+Use + and - to zoom the center of either view. Escape returns to history.
+
+```sh
+openai images history
+openai images history path latest
+openai images history show latest
+openai images history recipe latest --language python
+openai images history export latest 2 > second.png
+openai images history clear --yes
+```
+
+Use a full record ID instead of `latest` to select a specific result. Variants start at 1.
+Use `openai images history --pager` to read the list in your terminal pager.
+Recipe exports support JSON, curl, Python, and Node.js.
+Image export verifies the saved checksum before writing bytes to stdout.
+JSON output without saving creates no history record.
+
+History stores private metadata for 30 days under the CLI configuration directory.
+It records prompts, request settings, local source paths, saved paths, checksums, and available token counts.
+Metadata expires when you next use history or save images. Original files stay in their chosen directory.
+Set `OPENAI_IMAGE_HISTORY=off` to disable new records.
+Select the same endpoint, organization, and project to see the same history.
+Without an explicit project, the current API key also selects the local scope.
+
 ## Editing and variations
 
 OpenAI retired the `images create-variation` endpoint. The CLI shows an edit command before uploading an image.
@@ -99,6 +133,7 @@ To create a variation, use `images edit` with a GPT Image model and a prompt:
 
 ```sh
 openai images edit --image photo.png --prompt "Make the sky purple"
+openai images edit --image photo.png --prompt "Trace the outline" --output-format svg --name outline
 openai images edit --image first.png --image second.png --mask mask.png --prompt "Add a purple sky"
 openai images edit --image photo.png --prompt "Make the sky purple" --name result --count 2
 openai images edit --image photo.png --prompt "Make the sky purple" --stream true
@@ -111,10 +146,33 @@ and explicit-format opt-outs as generation. Source images
 and masks are uploaded without being rewritten; saved results are new files.
 Editing names come from the prompt.
 
-Saving edits uses the generation preset above without `moderation`, which the
-edit endpoint does not accept. Explicit models and nulls keep
+Eligible projects can save one SVG from PNG, JPEG, or WebP input with a supported model.
+Use a local image or an existing image reference. Omit streaming, partial images, and output compression.
+If your project has SVG model selection enabled, set `--svg.model` to your author model ID.
+
+Local-file edits use multipart uploads. The CLI omits the moderation setting for multipart edits.
+The [JSON edit API](https://developers.openai.com/api/reference/resources/images/methods/edit) accepts `moderation`.
+Use a JSON request file or stdin for the complete JSON edit body, including optional mask or markup references.
+
+```sh
+openai images edit --reference file-example --prompt "Make the sky purple"
+```
+
+Use an HTTPS URL or a file ID. Repeat `--reference` for additional sources in order.
+Reference objects such as `'{"file_id":"file-example"}'` also work.
+Explicit models and nulls keep
 the existing request semantics. In multipart requests, explicit null fields
 retain their existing empty form-part encoding rather than acquiring defaults.
+
+In Images Studio, press F4 to open the local attachment editor. Open the private launch page in current desktop Chrome or Edge.
+Choose, paste, or drop PNG, JPEG, or WebP images.
+Select the first image to add marks with the pen, text, shapes, or eraser.
+Use **Use attachments** to keep your selection and return to Studio.
+Use a GPT Image 2.5 or 2.6 model to submit an annotation.
+Studio keeps the annotation if you switch models. Remove it to submit a source-only edit on an older model.
+The editor stores new input copies and PNG markup in your private `openai/image-attachments` cache directory.
+Ctrl+G submits the edit after you review the prompt and settings.
+Escape in Studio cancels the attachment editor.
 
 Streamed edits save only the final image. `--partial-images 1`, `2` or `3`
 enables streaming and displays progress previews where supported.

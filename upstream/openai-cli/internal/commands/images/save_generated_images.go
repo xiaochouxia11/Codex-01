@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/openai/openai-cli/internal/clihelp"
@@ -12,6 +14,7 @@ import (
 	"github.com/openai/openai-cli/internal/imageoutput"
 	"github.com/openai/openai-cli/internal/modeldefaults"
 	clioutput "github.com/openai/openai-cli/internal/output"
+	cliterminal "github.com/openai/openai-cli/internal/terminal"
 	"github.com/openai/openai-go/v3/option"
 	"github.com/tidwall/gjson"
 	"github.com/urfave/cli/v3"
@@ -25,7 +28,7 @@ const imageGenerationQuickHelp = `{{$bin := or (index .Root.Metadata "help-invoc
   {{suggest . (printf "%s images generate --prompt \"A tiny orange robot\"" $bin)}}
 
 Run without flags to choose settings
-in an interactive terminal. Ctrl+C exits.
+in an interactive terminal. Ctrl+Y opens history. Ctrl+C exits.
 Saves to ~/Downloads/gpt-images/.
 
 COMMON OPTIONS
@@ -54,15 +57,18 @@ For API data without saving, use --format json without --name or --output-dir.
 `
 
 type imageOutputPlan struct {
-	directory, name string
-	options         []option.RequestOption
-	defaults        map[string]any
-	inline          string
-	diagnostics     io.Writer
-	partialImages   int64
-	stopLoading     func()
-	loadingPrompt   string
-	loadingStage    func(clioutput.LoadingStage)
+	history          *imageHistoryCapture
+	historyWarnings  bool
+	directory, name  string
+	receiptDirectory string
+	options          []option.RequestOption
+	defaults         map[string]any
+	inline           string
+	diagnostics      io.Writer
+	partialImages    int64
+	stopLoading      func()
+	loadingPrompt    string
+	loadingStage     func(clioutput.LoadingStage)
 }
 
 // A private classification carries locally authored guidance through the shared
@@ -98,8 +104,9 @@ func prepareImageSaving(ctx context.Context, command *cli.Command, body gjson.Re
 	if err := validateImageGenerationSettings(body); err != nil {
 		return nil, false, imageSavingFailure(err.Error(), err)
 	}
-	if usesOpenAIImagesAPI(command) {
-		if err := validateOpenAIImageFormat(command.Name, body); err != nil {
+	openAI := usesOpenAIImagesAPI(command)
+	if openAI {
+		if err := validateOpenAIImageFormat(body); err != nil {
 			return nil, false, imageSavingFailure(err.Error(), err)
 		}
 	}
@@ -162,8 +169,12 @@ func prepareImageSaving(ctx context.Context, command *cli.Command, body gjson.Re
 		return nil, false, imageSavingFailure("Could not use this image filename. Try a shorter --name or another --output-dir.", err)
 	}
 	plan := &imageOutputPlan{directory: directory, name: name, defaults: make(map[string]any), partialImages: partials}
+	if requested := command.String("output-dir"); command.Name == "edit" && requested != "" && !filepath.IsAbs(requested) {
+		plan.receiptDirectory = requested
+	}
 	// File, stdin, and other direct request contents are not display text.
 	plan.loadingPrompt, _ = ctx.Value(imagePickerLoadingPromptKey{}).(string)
+	plan.history = newImageHistoryCapture(command, body)
 	set := func(field string, value any) {
 		plan.defaults[field] = value
 		plan.options = append(plan.options, option.WithJSONSet(field, value))
@@ -183,6 +194,7 @@ func prepareImageSaving(ctx context.Context, command *cli.Command, body gjson.Re
 	}
 	if !model.Exists() && !body.Get("response_format").Exists() {
 		set("model", defaultSavedImageModel)
+		svgEdit := openAI && command.Name == "edit" && body.Get("output_format").String() == "svg"
 		for _, preset := range []struct {
 			field string
 			value any
@@ -191,6 +203,9 @@ func prepareImageSaving(ctx context.Context, command *cli.Command, body gjson.Re
 			{"background", "auto"}, {"moderation", "auto"}, {"partial_images", 0}, {"stream", false},
 		} {
 			if preset.field == "moderation" && command.Name == "edit" {
+				continue
+			}
+			if svgEdit && (preset.field == "stream" || preset.field == "partial_images") {
 				continue
 			}
 			if !body.Get(preset.field).Exists() {
@@ -213,6 +228,16 @@ func (p *imageOutputPlan) save(ctx context.Context, response []byte, out io.Writ
 		p.setLoadingStage(clioutput.LoadingSaved)
 	}
 	p.stopLoadingFeedback()
+	if len(saved) > 0 {
+		if err := p.history.save(ctx, p.defaults, saved, response); err != nil && p.historyWarnings && p.diagnostics != nil && ctx.Err() == nil {
+			const warning = "Saved image files. Their local history record could not be written."
+			if workspace, _ := ctx.Value(imagePickerWorkspaceKey{}).(*imagePickerWorkspace); workspace != nil {
+				workspace.send(imagePickerWorkspaceRows{[]string{warning}})
+			} else {
+				fmt.Fprintln(p.diagnostics, warning)
+			}
+		}
+	}
 	previewOutput := out
 	out = clioutput.Writer{Context: context.WithoutCancel(ctx), Sink: out}
 	if saveErr != nil {
@@ -238,7 +263,11 @@ func (p *imageOutputPlan) save(ctx context.Context, response []byte, out io.Writ
 	for _, file := range saved {
 		// Quoting keeps paths useful without allowing terminal control injection.
 		// Still report completed paths if cancellation occurred on a later image.
-		if _, err := fmt.Fprintf(out, "Saved image: %q\n", file.Path); err != nil {
+		path := strconv.Quote(file.Path)
+		if p.receiptDirectory != "" && cliterminal.IsWriterTerminal(previewOutput) {
+			path = imageReceiptPath(ctx, p.receiptDirectory, file.Path)
+		}
+		if _, err := fmt.Fprintf(out, "Saved image: %s\n", path); err != nil {
 			message := "Images were saved, but their paths could not be printed. Check the output folder before generating again."
 			if saveErr != nil {
 				message = fmt.Sprintf("Saved %d image(s), but could not save the entire response or print all saved paths. Check the output folder before generating again.", len(saved))

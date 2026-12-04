@@ -200,7 +200,7 @@ func (m *imagePicker) studioActions(width int) string {
 		// The value editor owns the keyboard until the user accepts or cancels.
 		return ""
 	}
-	generate, command := "Generate", "View command"
+	generate, command := m.settings.actionLabel(), "View command"
 	disabled := m.generating || m.folder.busy == "submit" || m.folder.busy == "select"
 	label := func(text string, index int) string {
 		if disabled {
@@ -263,7 +263,11 @@ func (m *imagePicker) studioHints(g imageStudioGeometry, multiple, scrollable bo
 	default:
 		keys = append(keys, [2]string{"Tab", "Pane"}, [2]string{"↑↓", "Move"}, [2]string{"Enter", "Select"}, [2]string{"Esc", "Back"})
 	}
-	return m.workspaceKeys(append(keys, exit), g.frameWidth-8)
+	keys = append(keys, exit)
+	if !m.generating && (m.focus == "images" || m.focus == "prompt") {
+		keys = append(keys, [2]string{"Ctrl+Y", "History"})
+	}
+	return m.workspaceKeys(keys, g.frameWidth-8)
 }
 
 func (m *imagePicker) studioKey(key string, g imageStudioGeometry) (bool, tea.Cmd) {
