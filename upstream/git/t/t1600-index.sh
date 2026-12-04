@@ -161,7 +161,7 @@ test_expect_success 'index.maxPathLen rejects out-of-range values' '
 make_large_tree () {
 	{
 		printf "100644 " &&
-		test-tool genzeros "$1" | tr "\000" a &&
+		test-tool genbytes a "$1" &&
 		printf "\0" &&
 		test-tool genzeros "$(test_oid rawsz)"
 	} >"tree-$1" &&
@@ -184,8 +184,8 @@ test_expect_success EXPENSIVE,SIZE_T_IS_64BIT,LONG_IS_64BIT \
 		git mktree >tree
 	) &&
 	overlong_tree=$(cat overlong/tree) &&
-	echo "fatal: index entry path is too long" \
-		"(4294967298 bytes)" >expect-overlong
+	echo "fatal: too-long filename in tree entry" \
+		"(4294967294 bytes)" >expect-overlong
 '
 
 test_expect_success EXPENSIVE,SIZE_T_IS_64BIT,LONG_IS_64BIT \
