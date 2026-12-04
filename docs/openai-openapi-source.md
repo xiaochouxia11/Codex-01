@@ -1,8 +1,8 @@
 # openai/openai-openapi 同步记录
 
 - 上游：https://github.com/openai/openai-openapi
-- 上游提交：d3b6c987db260fc710b0266d97b82ec409d4dd67
-- 上游 tree：8161b136cf9e136c0ddd7be9a3d4f10b90e6c7f4
+- 上游提交：11c1e5d921f658e4f2b31e769b01cf043df9cf57
+- 上游 tree：dff70045b3eb482684da6b3cf30dcdd06bd9167f
 - 目录：upstream/openai-openapi/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
