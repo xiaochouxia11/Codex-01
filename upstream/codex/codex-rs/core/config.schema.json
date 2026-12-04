@@ -949,6 +949,9 @@
             "code_mode_prewarm": {
               "type": "boolean"
             },
+            "code_mode_schema_composition": {
+              "type": "boolean"
+            },
             "code_mode_tool_description_first": {
               "type": "boolean"
             },
@@ -1283,6 +1286,12 @@
               "type": "boolean"
             },
             "personality": {
+              "type": "boolean"
+            },
+            "pets": {
+              "type": "boolean"
+            },
+            "pets_creation": {
               "type": "boolean"
             },
             "plugin_discovery_prefetch": {
@@ -8442,6 +8451,9 @@
         "code_mode_prewarm": {
           "type": "boolean"
         },
+        "code_mode_schema_composition": {
+          "type": "boolean"
+        },
         "code_mode_tool_description_first": {
           "type": "boolean"
         },
@@ -8776,6 +8788,12 @@
           "type": "boolean"
         },
         "personality": {
+          "type": "boolean"
+        },
+        "pets": {
+          "type": "boolean"
+        },
+        "pets_creation": {
           "type": "boolean"
         },
         "plugin_discovery_prefetch": {
