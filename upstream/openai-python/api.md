@@ -1360,11 +1360,11 @@ Types:
 ```python
 from openai.types.admin.organization import (
     CostQuantityUnit,
+    UsageCostsResponse,
     UsageAudioSpeechesResponse,
     UsageAudioTranscriptionsResponse,
     UsageCodeInterpreterSessionsResponse,
     UsageCompletionsResponse,
-    UsageCostsResponse,
     UsageDecisionsResponse,
     UsageEmbeddingsResponse,
     UsageFileSearchCallsResponse,
@@ -1661,7 +1661,7 @@ Methods:
 Types:
 
 ```python
-from openai.types.admin.organization import Project, ProjectResidency
+from openai.types.admin.organization import Project, ProjectAPIKeySpendLimit, ProjectResidency
 ```
 
 Methods:
