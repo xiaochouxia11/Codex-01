@@ -64,6 +64,9 @@ try {
   for (const required of [
     "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "assets/icon.svg",
     "scripts/engineering.py", "scripts/requirements.txt",
+    "scripts/board.py", "scripts/circuit.py", "scripts/assembly_fit.py",
+    "references/product-workflow.md", "references/board-design.md", "references/circuit-authoring.md",
+    "references/fit.md", "references/procurement.md",
     "fixtures/drone-module/requirements.json", "fixtures/sensor-plate/requirements.json",
     "scripts/verify_mechanical.py", "scripts/compare_geometry.py", "references/custom-part.md", "references/drone-brief.md",
     "references/brief-template.md", "references/compatibility.md", "references/session-guide.md",
@@ -87,7 +90,10 @@ try {
     assert(!/\/Users\/|\/home\/[^/\s]+\//.test(content), `Personal path in package: ${file}`);
     assert(!/openai(?:-corpws|\.enterprise)?\.slack\.com|mail\.google\.com\/mail\//.test(content),
       `Private research link in package: ${file}`);
-    if (file.endsWith(".md") && !file.endsWith("/README.md")) {
+    // These design documents link to generated parts. The handoff verifies their
+    // local links after export, when the assembly and referenced parts exist.
+    const deliveryDoc = /^fixtures\/[^/]+\/(?:boards|handoff)\.md$/.test(path.relative(plugin, file));
+    if (file.endsWith(".md") && !file.endsWith("/README.md") && !deliveryDoc) {
       for (const match of content.matchAll(/\[[^\]]*\]\(([^)]+)\)/g)) {
         const target = match[1].split("#")[0];
         if (!target || /^[a-z][a-z0-9+.-]*:/i.test(target)) continue;
@@ -149,7 +155,9 @@ try {
     "print(f'Running {count} Physical Engineering tests', flush=True)",
     "result = unittest.TextTestRunner(verbosity=2).run(suite)",
     "sys.exit(0 if result.wasSuccessful() else 1)",
-  ].join("\n"), suite], { stdio: "inherit" });
+  ].join("\n"), suite], {
+    stdio: "inherit", timeout: (env.PE_TEST_FILM === "1" ? 95 : 55) * 60 * 1000,
+  });
   console.log("Physical Engineering master suite passed.");
 } catch (error) {
   console.error(`ERROR ${error.message}`);

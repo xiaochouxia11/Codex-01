@@ -4,7 +4,22 @@
 
 Three Codex skills help you create a design, check exported geometry against saved requirements, and deliver editable source with rebuild instructions. Studies preserve requirement revisions, failed measurements and output hashes. Text-to-CAD supplies the CAD execution and viewing tools; this plugin supplies the engineering workflow and independent checks.
 
-The plugin runs without the demo, its recording tools or this repository's test files. The [drone demo](../../docs/media/physical-engineering/README.md) is one worked example. Start a different project with the `mechanical-part` profile, your own requirements and editable model source.
+The plugin runs without the demo, its recording tools or this repository's test files. For a new assembly, start with your own brief and an empty directory. The [slot gauge walkthrough](references/new-assembly.md) shows every file and command for a small design with two printed parts and a measured gap. For a single solid, use the `mechanical-part` profile.
+
+## Design a product with electronics
+
+For a first run, [make a two-layer indicator board from an empty directory](references/new-board/README.md). Open the schematic before and after wiring. Watch three open connections fall to zero as you add copper. Inspect the populated STEP, BOM, placement file and fabrication ZIP. The example uses stock KiCad 9.0.2 libraries on macOS.
+
+Follow the [end-to-end workflow](references/product-workflow.md) to author the structure, [wire and route a native circuit](references/circuit-authoring.md), [check the board and export fabrication files](references/board-design.md), [measure collisions and moving clearances](references/fit.md), and [trace parts into a purchasing workbook and draft quote request](references/procurement.md). Native electronics work needs a separate KiCad installation. A mechanical-only build needs no KiCad or vendor account.
+
+```text
+Use $engineer-subsystem to design this product from my brief in an empty
+project. Save the CAD stages, native schematic, placement and routed board.
+Show one signal and its exact pins. Check the populated board against the
+housing and keep each failed revision. Rebuild the prints and assembly,
+trace a component into the purchasing workbook and prepare a quote request.
+Stop before sharing files or placing an order.
+```
 
 ## Supported designs
 
@@ -12,6 +27,10 @@ The plugin runs without the demo, its recording tools or this repository's test 
 | --- | --- | --- |
 | `mechanical-part` | A custom single-solid mechanical part: a plate, mount, spacer or other shape expressed in build123d. Includes a sensor plate starter. | Declared dimensions, envelope, volume/mass, Z-axis through bores and box keepouts; STEP/STL consistency. Source, CAD, measurements, BOM and rebuild command. |
 | `drone-module` | The bundled two-part battery tray and removable electronics bridge. | Specialized interface, clearance, support, insertion, planar-wall and interference checks; also a dimensioned PDF with automated content readback. |
+
+For a **multi-part product**, start with [an editable assembly design](references/assembly-designs.md). One build creates the named STEP and GLB assembly, individual components and prints, a board guide, a formatted Excel BOM, an interactive viewer and a rebuildable handoff. The included sensor enclosure exercises this workflow with a different board, enclosure, hardware and verification rules.
+
+For the **complete tiny whoop aircraft**, use [Whoop 65](references/whoop-65.md). The `whoop-demo` command builds its frame, snap dock, canopy, fitted electronics and propulsion, local interactive viewer, Excel BOM and rebuild receipt in one pass.
 
 The generic profile checks declared properties, not arbitrary engineering intent. A bounding dimension is not a minimum wall thickness; a mass estimate is not a strength calculation. Requirements outside the available measurement methods remain unresolved. Multi-part assemblies need an appropriate specialized checker; the drone's checks do not apply automatically to a new assembly.
 
@@ -32,6 +51,21 @@ codex plugin list --marketplace community-plugins --json
 Start a fresh Codex session after installation. To install a GitHub candidate, use the repository's documented marketplace flow with its actual immutable revision and sparse paths `.agents/plugins` and `plugins/physical-engineering`. A local source copy is not evidence that Codex loaded an installed plugin.
 
 Text-to-CAD is a separate dependency. Its [0.10.3 installation guide](https://github.com/earthtojake/text-to-cad/blob/v0.10.3/docs/install.md) covers installation, restart and telemetry. Review the installer's dry run before using `--only codex --no-telemetry`: it can replace an existing CAD plugin or change its active server. The helper below uses a separate pinned runtime and study-specific state without replacing that installation.
+
+## Start your own assembly
+
+Ask Codex to work from the actual interfaces and acceptance criteria. For example,
+
+```text
+Use $engineer-subsystem to design a two-piece gauge in an empty project.
+The jaws are 8 × 20 × 4 mm and the gap must be 4.0 ± 0.1 mm. Make each
+jaw independently printable. Show the measured STEP gap, link the prints
+from the BOM, and rebuild the assembly from the handoff in a fresh directory.
+```
+
+The [assembly guide](references/assembly-designs.md) covers runtime setup, authoring and verification. `assembly-init` copies a complete example when you want a starting model. `whoop-demo` reproduces the supplied aircraft with purchased board envelopes.
+
+Use `scripts/circuit.py` for supported edits to a native KiCad project and `scripts/board.py` for verification and export. Keep routing decisions and source revisions in the project. The optional PCBA Engineering plugin can provide an additional assembly review.
 
 ## Start your own part
 
@@ -102,6 +136,8 @@ The supported drone variants are battery A/B (100 × 35 × 25 / 100 × 40 × 25 
 See the [example brief](references/drone-brief.md), [session guide](references/session-guide.md), [demo video](../../docs/media/physical-engineering/README.md) and [recording runbook](../../docs/physical-engineering-demo-runbook.md). Companion media and render dependencies are outside the installable package.
 
 ## Data flow and scope
+
+Native electronics commands run a separately installed KiCad CLI. Saved zone refill can also run a matching KiCad Python interpreter. Use trusted executables, projects and libraries. The commands copy project files into a working directory and save local reports. Review the whole handoff before sharing it, especially native files, logs, source paths and any supplier evidence you included. The quote tool prepares a local request. Sending files and purchasing require separate authorization.
 
 The package declares Read and Write for selected local study, runtime and handoff directories. It executes Python model source and Text-to-CAD commands. Review source received from others before execution; this is not a sandbox for untrusted scripts. Setup downloads pinned public Python dependencies. CAD executes locally and serves its viewer on loopback, with study-specific state and upstream telemetry disabled through `CAD_TELEMETRY=0` and `DO_NOT_TRACK=1`.
 

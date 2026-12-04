@@ -1,12 +1,35 @@
 ---
 name: verify-engineering-design
-description: Measure a study's CAD exports against its saved requirements, preserving failed or unknown results and the source, checker and artifact provenance.
+description: Measure CAD and populated board fit, inspect collisions, check native KiCad exports, reconcile placements and purchase quantities, and verify source rebuilds. Preserve failed and unknown results.
 ---
 
 # Verify an engineering design
 
-Use the installed plugin's `scripts/engineering.py verify STUDY`. Resume first;
-confirm the profile, selected geometry and active requirement revision.
+## Multi-part assembly
+
+Set `PE_PLUGIN` to the absolute installed root, two directories above this skill directory. Follow the [assembly guide](../../references/assembly-designs.md) for one-time runtime setup. From the workspace containing the delivery, use its actual directory name in place of `first-take`.
+
+The rebuild executes the shell and Python code in the delivery. Review externally supplied code before running it. File hashes check consistency and do not establish trust.
+
+```sh
+python3 "$PE_PLUGIN/scripts/engineering.py" assembly-verify "$PWD/first-take"
+sh "$PWD/first-take/rebuild.sh" "$PWD/rehearsal"
+```
+
+The first command checks the inventory, remeasures exported geometry, reopens the BOM and checks local delivery links. The second rebuilds the reviewed source in a fresh directory and compares the result. Report which interfaces the recipe actually checked and which still need testing.
+
+For [installed fit](../../references/fit.md), retain the failed STEP pair, transform and overlap solids. A gap can still be too small after interference reaches zero. Recheck the original threshold. For moving parts, include the swept volume and specified play.
+
+For electronics, independently run the [native checks](../../references/board-design.md) on the proposed revision. Inspect missing STEP models, origins, units, layer stack, actual connectivity, exclusions and fabrication files. Reconcile each fitted reference with the [purchasing and placement records](../../references/procurement.md). The mechanical rebuild preserves supplied board files. Run KiCad again to establish electrical and layout results.
+
+## Single part or two-part module
+
+Set `PE_STUDY` to the study directory. Resume first and confirm the profile, selected geometry and active requirement revision.
+
+```sh
+python3 "$PE_PLUGIN/scripts/engineering.py" resume "$PE_STUDY"
+python3 "$PE_PLUGIN/scripts/engineering.py" verify "$PE_STUDY"
+```
 
 The installed checker stays separate from editable model source. Keep its
 hashes and acceptance limits. Measurements must come from actual exported

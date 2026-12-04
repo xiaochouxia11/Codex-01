@@ -22,6 +22,49 @@ reproduction with independent CAD state. That automated reproduction uses the
 prepared test runtime. It does not establish a fresh dependency installation or
 prove that an installed Codex session loaded the skills and CAD tools.
 
+## Assembly, electronics and purchasing regressions
+
+Every run measures the three archived board and frame pairs. It must find
+six intersections, reject the first clearance revision and accept the final
+one at the original 0.5 mm limit. Separate tests exercise an unrelated rotating
+part, nested placements, new print poses, altered evidence, supplier quantities
+and older handoff reports. The original supplier files provide independent
+expected values for 26 placements and 11 order lines.
+
+The first Node run in the plugin workflow mounts a checksum-pinned KiCad 9.0.2
+image read-only. It initializes the stock symbol table in isolated settings.
+Use the following environment with the same master command for local release
+qualification. Point the second variable at KiCad's own Python with `pcbnew`.
+
+```sh
+export PE_KICAD_CLI="/absolute/path/to/kicad-cli"
+export PE_KICAD_PYTHON="/absolute/path/to/kicad/python3"
+PE_TEST_FILM=1 npm run test:physical-engineering
+```
+
+Native tests run real wiring, routing, zone refill, ERC, DRC, schematic parity,
+board export and a supplier-file comparison. They include a separate two-layer
+accelerometer board. The [blank-board walkthrough](../../plugins/physical-engineering/references/new-board/README.md)
+creates a third design from stock libraries, wires all three nets, routes each
+connection and checks the populated STEP and fabrication outputs.
+A missing native tool produces an explicit skip on ordinary
+hosts. The offline command doubles exercise failure handling.
+
+`PE_TEST_FILM=1` also runs the reviewed, digest-pinned design source from the
+published kit. With both native tools above, it opens five schematic signals
+and one routed connection in a disposable project, restores them, refills the
+zones and exports that edited revision. It compares the populated board to
+the published solid and the installed component, measures frame clearance,
+builds the workbook and reproduces the delivery in a second directory.
+Without KiCad it uses the
+published board inputs. The kit is test data and never ships in the plugin.
+No test submits files, checks live stock, obtains a new price or tests hardware.
+
+The Python deadline is 55 minutes per run, or 95 with the full design rebuild.
+The plugin job budgets for all three sequential runs and dependency audits.
+
+The complete assembly suite builds the Whoop 65 from a copied package and reproduces it after removing that copy. A second lifecycle starts with an editable sensor enclosure, changes its identity, includes a board attachment and rebuilds from the delivery. A third executes the blank-workspace gauge walkthrough directly from the installed instructions. Rebuilds remeasure the baseline and compare named, placed solids in the assembly and component STEP files. Negative cases cover an unreadable baseline with a refreshed checksum, an equal-volume moved bore, shifted PCB geometry, incorrect counts and stock quantities, incorrect print poses, exchanged coupons, altered workbook cells and missing local links. Opening the workbook or browsing the folder in Finder must leave verification usable.
+
 Python tests under `unit/`, `integration/` and `security/` need package
 `__init__.py` files so unittest discovery includes them. Keep every automated
 test connected to this master command. Tests use disposable study/CAD state,
@@ -104,6 +147,13 @@ Separate acceptance gates:
 - Actual viewer/PDF visual review where those outputs are claimed.
 - Optional demo: independent facilitator exercise, recording and playback review.
 - Required maintainer review, CLA and release checks.
+
+For the assembly viewer, open both generated `viewer.html` files offline at
+1440 × 900, 390 × 844, 320 × 568 and 844 × 390. Check all four views, orbit
+and zoom. The title, download links, model viewport and controls must occupy
+separate space even when the title or buttons wrap. Check that Parts list and
+STEP resolve to files beside the viewer. Inspect the screenshots as well as
+the controls. A working button alone does not establish a readable layout.
 
 Do not treat a skip, subprocess mock, cached receipt or geometry-only test as
 proof of these gates.

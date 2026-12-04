@@ -3,6 +3,13 @@
 Original Physical Engineering scripts, fixtures, skills, icon and documentation
 are licensed under Apache-2.0; see LICENSE.
 
+## KiCad
+
+Native electronics commands use a separately installed [KiCad](https://www.kicad.org/)
+CLI and optionally its Python bindings. KiCad and its component libraries have
+their own licenses. The plugin does not distribute them. Check licensing for
+the symbols, footprints and models you include in a design handoff.
+
 ## Text-to-CAD
 
 This package integrates with separately installed Text-to-CAD 0.10.3:

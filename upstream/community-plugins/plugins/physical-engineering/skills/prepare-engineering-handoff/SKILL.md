@@ -1,24 +1,40 @@
 ---
 name: prepare-engineering-handoff
-description: Regenerate a study's checked CAD, source, measurements and BOM, then rebuild the delivered package in a separate destination and compare the results.
+description: Package a multi-part assembly or CAD study with source, measurements and BOM, then rebuild the handoff in a fresh directory and compare results.
 ---
 
 # Prepare an engineering handoff
 
-Use the installed plugin's `scripts/engineering.py` and the selected study.
+## Multi-part assembly
+
+Set `PE_PLUGIN` to the absolute installed root, two directories above this skill directory. Follow the [assembly guide](../../references/assembly-designs.md) for one-time runtime setup. From the workspace, use the user's authored recipe and fresh delivery directories.
+
+For an electronics build, follow the [product handoff](../../references/product-workflow.md). Keep the native project, verified [fabrication exports](../../references/board-design.md), installed pose and remaining tests together. Add the [procurement breakdown](../../references/procurement.md) before building. Recheck quantities for the requested lot and link the exact revision to any supplier evidence. Stop at the draft request unless the user authorizes sending the selected files. Obtain separate authorization for an order.
+
+```sh
+python3 "$PE_PLUGIN/scripts/engineering.py" assembly-build "$PWD/my-design" "$PWD/first-take"
+python3 "$PE_PLUGIN/scripts/engineering.py" assembly-verify "$PWD/first-take"
+sh "$PWD/first-take/rebuild.sh" "$PWD/rehearsal"
+```
+
+Present the regenerated viewer, board files when supplied, formatted workbook and measured results. Link each native board revision to its source and any ECAD checks actually run. If the user asks for the supplied aircraft, the [Whoop 65 guide](../../references/whoop-65.md) gives the reference command.
+
+## Single part or two-part module
+
+Set `PE_STUDY` to the selected study directory.
 Read [compatibility](../../references/compatibility.md) for the profile's scope.
 
-1. Resume and confirm active requirements and the selected run. Retain failed
+1. Run `python3 "$PE_PLUGIN/scripts/engineering.py" resume "$PE_STUDY"` and confirm active requirements and the selected run. Retain failed
    evidence; failed/unknown required checks block handoff.
-2. Run `handoff STUDY`. It rebuilds source and rechecks actual STEP/STL exports
+2. Run `python3 "$PE_PLUGIN/scripts/engineering.py" handoff "$PE_STUDY"`. It rebuilds source and rechecks actual STEP/STL exports
    before packaging requirements, measurements, BOM and rebuild instructions.
    The drone profile also generates and checks its dimensioned PDF and assembly
    notes. The generic profile does not promise an engineering drawing.
 3. Inspect the delivered geometry and any PDF. Trace each changed requirement to
    its measurement and exact file. Report solid-density mass separately from
    purchased components and unresolved physical requirements.
-4. Execute `sh HANDOFF/reproduce.sh NEW_DESTINATION` with `PE_RUNTIME` set, or
-   use `reproduce HANDOFF DEST`. Use a separate runtime too when qualifying a
+4. Execute `sh "$PE_STUDY/handoff/reproduce.sh" "$PWD/rebuilt-study"` with `PE_RUNTIME` set.
+   Use a separate runtime too when qualifying a
    cold installation. Inspect received executable source before running it;
    hashes detect changed files but do not establish trust in the author.
 5. Compare the new measurements within recorded tolerances and retain the

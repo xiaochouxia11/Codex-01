@@ -749,7 +749,9 @@ def setup(value):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        'For editable KiCad circuits see circuit.py --help. '
+        'For native board checks and manufacturing exports see board.py --help.'))
     commands = parser.add_subparsers(dest='command', required=True)
     for name in ('setup', 'init', 'resume', 'change', 'build', 'verify', 'handoff', 'reproduce'):
         sub = commands.add_parser(name)
@@ -768,9 +770,51 @@ def main(argv=None):
             sub.add_argument('--battery', choices=('A', 'B'))
             sub.add_argument('--frame-pitch-x', type=int, choices=(100, 110))
             sub.add_argument('--reason', required=True)
+    starter = commands.add_parser('assembly-init', help='Copy an editable assembly design into a new directory')
+    starter.add_argument('directory')
+    starter.add_argument('--from', dest='template', choices=('sensor-enclosure', 'whoop-65'), default='sensor-enclosure')
+    fit = commands.add_parser('assembly-fit', help='Measure two STEP exports in their installed poses and save the interference geometry')
+    fit.add_argument('fixed')
+    fit.add_argument('moving')
+    fit.add_argument('directory')
+    fit.add_argument('--min-mm', type=float, required=True)
+    fit.add_argument('--translate-mm', type=float, nargs=3, default=[0, 0, 0])
+    fit.add_argument('--rotate-deg', type=float, nargs=3, default=[0, 0, 0])
+    fit.add_argument('--sweep-radius-mm', type=float)
+    fit.add_argument('--radial-play-mm', type=float, default=0)
+    fit.add_argument('--axial-play-mm', type=float, default=0)
+    fit.add_argument('--runtime', default=os.environ.get('PE_RUNTIME') or
+                     str(Path.home() / '.cache' / 'physical-engineering' / 'runtime'))
+    for name, help_text in (('assembly-build', 'Build and measure an assembly from its editable recipe'),
+                            ('assembly-verify', 'Recheck the CAD, parts, viewer and BOM in an assembly handoff'),
+                            ('whoop-demo', 'Build the bundled complete Whoop 65 assembly')):
+        sub = commands.add_parser(name, help=help_text)
+        if name == 'assembly-build':
+            sub.add_argument('recipe', help='Directory containing assembly.json')
+        sub.add_argument('directory')
+        sub.add_argument('--runtime', default=os.environ.get('PE_RUNTIME') or
+                         str(Path.home() / '.cache' / 'physical-engineering' / 'runtime'))
+        if name != 'assembly-verify':
+            sub.add_argument('--baseline', help='Compare with a previous delivery from the same design and source')
     args = parser.parse_args(argv)
     try:
-        if args.command == 'setup':
+        if args.command.startswith('assembly-') or args.command == 'whoop-demo':
+            import assembly
+            root = study_root(args.directory)
+            if args.command == 'assembly-init':
+                result = assembly.initialize(PACKAGE / 'fixtures' / args.template, root)
+            elif args.command == 'assembly-fit':
+                settings = {key: getattr(args, key) for key in ('min_mm', 'translate_mm', 'rotate_deg',
+                            'sweep_radius_mm', 'radial_play_mm', 'axial_play_mm')}
+                result = assembly.fit(Path(args.fixed).expanduser().resolve(), Path(args.moving).expanduser().resolve(),
+                                      root, runtime_path(args.runtime), settings)
+            elif args.command == 'assembly-verify':
+                result = assembly.verify(root, runtime_path(args.runtime))
+            else:
+                recipe = PACKAGE / 'fixtures/whoop-65' if args.command == 'whoop-demo' else study_root(args.recipe)
+                baseline = study_root(args.baseline) if args.baseline else None
+                result = assembly.build(recipe, root, runtime_path(args.runtime), baseline)
+        elif args.command == 'setup':
             result = setup(args.runtime)
         elif args.command == 'reproduce':
             result = reproduce(study_root(args.bundle), study_root(args.destination), runtime_path(args.runtime))
@@ -797,7 +841,7 @@ def main(argv=None):
                         result = {'status': manifest['status'], 'run': str(run), 'error': manifest['error']}
         print(json.dumps(result, indent=2))
         return 0 if result.get('status') not in ('fail', 'unknown') else 2
-    except (Refused, OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+    except (Refused, OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(json.dumps({'status': 'refused', 'reason': str(exc)}), file=sys.stderr)
         return 1
 

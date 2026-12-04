@@ -2,7 +2,8 @@
 
 | Component | Support contract |
 | --- | --- |
-| Physical Engineering | 0.2.0-preview.1 |
+| Physical Engineering | 0.4.0-preview.1 |
+| Native electronics | Optional KiCad installation. See the [board workflow](board-design.md) for command and version requirements. |
 | CAD dependency | Text-to-CAD `cad` and `cad-server` 0.10.3 |
 | Inspected upstream source | `4d42cb0bd9a61b46254bc8cf9bd9ae1f45c3295b` |
 | Python | 3.14 |
@@ -17,6 +18,8 @@ and fixed measurement methods. Its sensor plate is a starter, not a restriction
 to one design. The [custom-part guide](custom-part.md) lists supported checks.
 `drone-module` is a specialized two-part example with a narrower set of accepted
 requirement changes. Both use the same revision, run, export and handoff lifecycle.
+
+The [multi-part workflow](assembly-designs.md) supports editable design recipes with reusable CAD export, independent measurement, BOM, viewer and handoff tools. The sensor enclosure uses declared assembly interfaces. The [Whoop 65 reference](whoop-65.md) uses additional aircraft-specific measurements for its selected hardware. Digital evidence covers modeled interfaces. Physical prototype and electrical tests are separate.
 
 Required release evidence is a cold package start, actual CAD lifecycle tests
 for both profiles, failed-geometry and stale/tampered-input cases, delivered
@@ -38,11 +41,13 @@ optional repository companion material. They are not runtime dependencies or
 release prerequisites for unrelated designs. Media names its actual source
 revision; do not present an old recording as a test of a newer package.
 
-The included video uses the drone implementation from 0.1.0-preview.2. The
-0.2.0-preview.1 release adds a general part profile and shared workflow changes;
-its tests establish that behavior separately. The same drone model and demo
-sequence remain available. No demonstration establishes physical manufacture,
-retention, structural/electrical performance or flight qualification.
+The original module film uses 0.1.0-preview.2. The later Lantern 65 recording
+has its own pinned project, tools and supplier snapshot. For a new project
+follow the [current workflow](product-workflow.md). The native regression
+restores selected wires and tracks and exports the edited design. An entire
+placement or routing solve needs its own design work in KiCad or another
+compatible tool. No demonstration establishes physical manufacture, retention,
+structural or electrical performance, or flight qualification.
 
 ## Distribution
 

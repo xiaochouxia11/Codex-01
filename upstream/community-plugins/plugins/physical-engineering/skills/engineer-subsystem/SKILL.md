@@ -1,14 +1,43 @@
 ---
 name: engineer-subsystem
-description: Turn a mechanical design brief into a saved CAD study, author or revise its model, and preserve requirements and failed measurements through Text-to-CAD.
+description: Design mechanical parts and complete assemblies from a brief. Author native KiCad circuits and layouts, test populated board fit, revise printable parts and trace a sourced BOM to fabrication files.
 ---
 
 # Engineer a subsystem
 
-Use this workflow for a new mechanical part or the bundled drone assembly.
+## Design a complete assembly
+
+Set `PE_PLUGIN` to the absolute installed plugin root, two directories above this skill directory. Work in the user's project directory. Follow the [assembly guide](../../references/assembly-designs.md) to prepare the pinned runtime once.
+
+For a new design, start with an empty recipe directory. Establish the parts, interfaces and acceptance limits with the user. Author the CAD generator, inspection requirements, parts catalog, board notes and handoff described in the guide. Cite manufacturer dimensions, distinguish measurements from assumptions, and include any native board sources with their provenance. Then build into a fresh directory.
+
+```sh
+python3 "$PE_PLUGIN/scripts/engineering.py" assembly-build "$PWD/my-design" "$PWD/first-take"
+python3 "$PE_PLUGIN/scripts/engineering.py" assembly-verify "$PWD/first-take"
+```
+
+For a product with electronics, follow [the integrated workflow](../../references/product-workflow.md). Start from the interfaces, selected components and constraints. Use the [native circuit tools](../../references/circuit-authoring.md) for editable wiring and routing, then [check and export the board](../../references/board-design.md). Inspect the real populated STEP in the installed pose using [assembly-fit](../../references/fit.md). Keep each failed candidate and measure the revision against the original limits. Trace the exact parts into the [purchasing workbook](../../references/procurement.md). Keep quotes local until the user authorizes disclosure.
+
+Open the generated viewer and return the editable CAD, BOM, native sources and measured results. Distinguish a fresh design, a rebuild and a saved router replay. Use the same workflow on an unrelated product without borrowing example dimensions.
+
+Use a reference when the user requests one. The following are independent starting points. The first two copy editable examples. The last builds the supplied [Whoop 65](../../references/whoop-65.md) unchanged.
+
+```sh
+python3 "$PE_PLUGIN/scripts/engineering.py" assembly-init "$PWD/enclosure" --from sensor-enclosure
+python3 "$PE_PLUGIN/scripts/engineering.py" assembly-init "$PWD/aircraft" --from whoop-65
+python3 "$PE_PLUGIN/scripts/engineering.py" whoop-demo "$PWD/Whoop 65"
+```
+
+## Design a single part or the two-part module
+
+Use the following study workflow for a custom mechanical part or the two-part drone module.
 Read [the brief](../../references/brief-template.md) and
-[compatibility](../../references/compatibility.md). Resolve the plugin root two
-directories above this skill; assets must work from the installed package.
+[compatibility](../../references/compatibility.md). Set `PE_PLUGIN` as above, and
+set `PE_STUDY` to the absolute study directory. Export `PE_RUNTIME` for the study commands.
+
+```sh
+export PE_RUNTIME="${PE_RUNTIME:-$HOME/.cache/physical-engineering/runtime}"
+```
 
 ## Establish the study
 
@@ -16,16 +45,16 @@ directories above this skill; assets must work from the installed package.
    limits. Record unresolved requirements. Choose `mechanical-part` for a custom
    single-solid part with supported measurements, or `drone-module` only for the
    two-part example. Do not force a new project into the drone dimensions.
-2. Use `scripts/engineering.py`. Inspect `--help` as needed. New studies need an
-   empty directory. Resume existing studies with `resume STUDY`; `study.json`
+2. Use `python3 "$PE_PLUGIN/scripts/engineering.py" --help`. New studies need an
+   empty directory. Resume existing studies with `python3 "$PE_PLUGIN/scripts/engineering.py" resume "$PE_STUDY"`. `study.json`
    is authoritative and `context.md` is a generated summary.
 3. Check Python 3.14 and `PE_RUNTIME`. If needed, explain the dependency download
-   and use `setup --runtime DIR` in an authorized location. Preserve existing CAD
+   and use `python3 "$PE_PLUGIN/scripts/engineering.py" setup --runtime "$PE_RUNTIME"` in an authorized location. Preserve existing CAD
    installations and respect host permissions.
 4. For a custom part, follow the [model and requirements contract](../../references/custom-part.md),
-   then run `init STUDY --profile mechanical-part --requirements FILE`. Omitting
+   then run `python3 "$PE_PLUGIN/scripts/engineering.py" init "$PE_STUDY" --profile mechanical-part --requirements "$PWD/requirements.json"`. Omitting
    the file provides a sensor plate starter. Save the functional brief and
-   unresolved requirements in `src/brief.md` so handoffs retain them. Use `init STUDY --profile drone-module`
+   unresolved requirements in `src/brief.md` so handoffs retain them. Use `python3 "$PE_PLUGIN/scripts/engineering.py" init "$PE_STUDY" --profile drone-module`
    for the [drone brief](../../references/drone-brief.md).
 
 ## Author and revise
@@ -35,12 +64,12 @@ The generic starter constructs a plate; replace it for another shape. Keep its
 export contract. Use the separately installed Text-to-CAD authoring/viewing
 capabilities for CAD work. Inspect externally supplied Python before execution.
 
-Run `build STUDY`, then use `verify-engineering-design`. Model declarations and
+Run `python3 "$PE_PLUGIN/scripts/engineering.py" build "$PE_STUDY"`, then use `verify-engineering-design`. Model declarations and
 rendered appearance are not acceptance measurements. A property unsupported by
 the checker needs a separate measurement method; retain it as unresolved.
 
-For a custom part, save revised requirements and run
-`change STUDY --requirements FILE --reason TEXT`. For the drone example, use
+For a custom part, save revised requirements, set `REASON` to the reason for the change and run
+`python3 "$PE_PLUGIN/scripts/engineering.py" change "$PE_STUDY" --requirements "$PWD/revised-brief.json" --reason "$REASON"`. For the drone example, use
 `--battery B` or `--frame-pitch-x 110`. Never edit the installed checker or weaken
 acceptance limits to make geometry pass. A changed requirement does not update
 old geometry: verify it first, retain the actual result, then revise and build.
