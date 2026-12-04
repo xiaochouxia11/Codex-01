@@ -136,6 +136,7 @@ import { Health } from './health/health';
 import * as ProjectsAPI from './projects/projects';
 import {
   Project,
+  ProjectAPIKeySpendLimit,
   ProjectCreateParams,
   ProjectListParams,
   ProjectResidency,
@@ -221,11 +222,11 @@ export declare namespace Organization {
   export {
     Usage as Usage,
     type CostQuantityUnit as CostQuantityUnit,
+    type UsageCostsResponse as UsageCostsResponse,
     type UsageAudioSpeechesResponse as UsageAudioSpeechesResponse,
     type UsageAudioTranscriptionsResponse as UsageAudioTranscriptionsResponse,
     type UsageCodeInterpreterSessionsResponse as UsageCodeInterpreterSessionsResponse,
     type UsageCompletionsResponse as UsageCompletionsResponse,
-    type UsageCostsResponse as UsageCostsResponse,
     type UsageDecisionsResponse as UsageDecisionsResponse,
     type UsageEmbeddingsResponse as UsageEmbeddingsResponse,
     type UsageFileSearchCallsResponse as UsageFileSearchCallsResponse,
@@ -362,6 +363,7 @@ export declare namespace Organization {
   export {
     Projects as Projects,
     type Project as Project,
+    type ProjectAPIKeySpendLimit as ProjectAPIKeySpendLimit,
     type ProjectResidency as ProjectResidency,
     type ProjectsPage as ProjectsPage,
     type ProjectCreateParams as ProjectCreateParams,

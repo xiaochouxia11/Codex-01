@@ -80,6 +80,7 @@ export { Organization } from './organization';
 export {
   Projects,
   type Project,
+  type ProjectAPIKeySpendLimit,
   type ProjectResidency,
   type ProjectCreateParams,
   type ProjectUpdateParams,
@@ -113,11 +114,11 @@ export {
 export {
   Usage,
   type CostQuantityUnit,
+  type UsageCostsResponse,
   type UsageAudioSpeechesResponse,
   type UsageAudioTranscriptionsResponse,
   type UsageCodeInterpreterSessionsResponse,
   type UsageCompletionsResponse,
-  type UsageCostsResponse,
   type UsageDecisionsResponse,
   type UsageEmbeddingsResponse,
   type UsageFileSearchCallsResponse,
