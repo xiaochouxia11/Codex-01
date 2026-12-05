@@ -974,6 +974,7 @@ enum DnsResponseDisposition {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum DnsQueryAuthorization {
+    RetryOverTcp,
     Forward(Option<&'static str>),
     Refused(Option<&'static str>),
     RetryableFailure(Option<&'static str>),
@@ -1164,6 +1165,15 @@ impl ObservationRecorder {
                         &self.hostname_policy,
                     )
                 };
+                // Ask the host resolver to retry before attributing or spending an account slot.
+                if requires_runner_provenance
+                    && client.is_some_and(|client| {
+                        client.listener_kind == DnsListenerKind::Host
+                            && client.socket.protocol == SocketProtocol::Udp
+                    })
+                {
+                    return Ok(DnsQueryAuthorization::RetryOverTcp);
+                }
                 let provenance = if requires_runner_provenance {
                     self.results_storage_provenance(client)?
                 } else {
@@ -1216,7 +1226,9 @@ impl ObservationRecorder {
         let Some(client) = client else {
             return Ok(DnsQueryProvenance::AttributionFailed);
         };
-        if client.listener_kind != DnsListenerKind::Host {
+        if client.listener_kind != DnsListenerKind::Host
+            || client.socket.protocol != SocketProtocol::Tcp
+        {
             return Ok(DnsQueryProvenance::Untrusted);
         }
         let Some(worker) = &self.trusted_runner_worker else {
@@ -4808,12 +4820,13 @@ fn query_fixed_upstream_for_prehydration_with_timeout_and_cancellation(
         return Err(PrehydrationQueryError::Transient);
     }
     let deadline = Instant::now() + timeout;
-    let query = canonical_dns_query(hostname, query_type, 0x0100).ok_or_else(|| {
+    let mut query = canonical_dns_query(hostname, query_type, 0x0100).ok_or_else(|| {
         PrehydrationQueryError::Fatal(DnsMediationError::new(
             "dns_block_prehydration_failed",
             "failed to build a fixed DNS-mediated bootstrap query",
         ))
     })?;
+    randomize_upstream_id(&mut query).map_err(|_| PrehydrationQueryError::Transient)?;
     let upstream = UdpSocket::bind("0.0.0.0:0").map_err(|_| PrehydrationQueryError::Transient)?;
     upstream
         .connect(cloud.dns_endpoint())
@@ -4828,53 +4841,16 @@ fn query_connected_upstream_for_prehydration(
     deadline: Instant,
     cancellation: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, PrehydrationQueryError> {
-    let write_timeout = deadline.saturating_duration_since(Instant::now());
-    if write_timeout.is_zero()
-        || cancellation.is_some_and(|cancelled| cancelled.load(Ordering::Acquire))
-    {
-        return Err(PrehydrationQueryError::Transient);
-    }
-    upstream
-        .set_write_timeout(Some(write_timeout))
-        .map_err(|_| PrehydrationQueryError::Transient)?;
-    upstream
-        .send(query)
-        .map_err(|_| PrehydrationQueryError::Transient)?;
-
-    let mut response = [0_u8; MAX_DNS_PACKET_BYTES];
-    let response_length = loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero()
-            || cancellation.is_some_and(|cancelled| cancelled.load(Ordering::Acquire))
-        {
-            return Err(PrehydrationQueryError::Transient);
-        }
-        let read_timeout = if cancellation.is_some() {
-            remaining.min(STARTUP_PREHYDRATION_CANCELLATION_INTERVAL)
+    exchange_upstream_udp(upstream, query, deadline, cancellation).map_err(|error| {
+        if error.kind() == ErrorKind::InvalidData {
+            PrehydrationQueryError::Fatal(DnsMediationError::new(
+                "dns_block_prehydration_failed",
+                "fixed upstream DNS response did not match the bootstrap query",
+            ))
         } else {
-            remaining
-        };
-        upstream
-            .set_read_timeout(Some(read_timeout))
-            .map_err(|_| PrehydrationQueryError::Transient)?;
-        match upstream.recv(&mut response) {
-            Ok(length) => break length,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
-                ) => {}
-            Err(_) => return Err(PrehydrationQueryError::Transient),
+            PrehydrationQueryError::Transient
         }
-    };
-    let response = response[..response_length].to_vec();
-    if !response_matches_upstream_query(&response, query) {
-        return Err(PrehydrationQueryError::Fatal(DnsMediationError::new(
-            "dns_block_prehydration_failed",
-            "fixed upstream DNS response did not match the bootstrap query",
-        )));
-    }
-    Ok(response)
+    })
 }
 
 fn pending_materializations_from_bootstrap_response(
@@ -5653,6 +5629,7 @@ fn serve_udp(
             listener_kind,
             socket: DnsClientSocket {
                 protocol: SocketProtocol::Udp,
+                accepted_inode: None,
                 peer,
                 listener,
             },
@@ -5692,17 +5669,15 @@ fn serve_udp(
                     continue;
                 }
             };
-        let Ok(mut response) = forward_upstream_udp(recorder.cloud.dns_endpoint(), &upstream_query)
-        else {
+        let Ok(mut response) = forward_upstream_udp(
+            recorder.cloud.dns_endpoint(),
+            upstream_query,
+            recorder.scope,
+        ) else {
             recorder.record_upstream_request_failure();
             send_udp_retryable_failure(&socket, bytes, peer);
             continue;
         };
-        if !response_matches_upstream_query(&response, &upstream_query) {
-            recorder.record_upstream_request_failure();
-            send_udp_retryable_failure(&socket, bytes, peer);
-            continue;
-        }
         restore_client_query_id(&mut response, bytes);
         let disposition = parsed_question
             .as_ref()
@@ -5905,6 +5880,9 @@ fn serve_tcp_client(
         return Ok(());
     };
 
+    let accepted_inode = fs::metadata(format!("/proc/self/fd/{}", client.as_raw_fd()))
+        .ok()
+        .map(|metadata| metadata.ino());
     for _ in 0..MAX_DNS_TCP_FRAMES_PER_CLIENT {
         if shutdown.load(Ordering::Acquire) || recorder.shutdown.load(Ordering::Acquire) {
             return Ok(());
@@ -5928,6 +5906,7 @@ fn serve_tcp_client(
             listener_kind,
             socket: DnsClientSocket {
                 protocol: SocketProtocol::Tcp,
+                accepted_inode,
                 peer,
                 listener: local,
             },
@@ -5979,20 +5958,15 @@ fn serve_tcp_client(
                 continue;
             }
         };
-        let Ok(mut response) = forward_upstream_udp(upstream_address, &upstream_query) else {
+        let Ok(mut response) =
+            forward_upstream_udp(upstream_address, upstream_query, recorder.scope)
+        else {
             recorder.record_upstream_request_failure();
             if !write_tcp_retryable_failure(&mut client, &query, shutdown) {
                 return Ok(());
             }
             continue;
         };
-        if !response_matches_upstream_query(&response, &upstream_query) {
-            recorder.record_upstream_request_failure();
-            if !write_tcp_retryable_failure(&mut client, &query, shutdown) {
-                return Ok(());
-            }
-            continue;
-        }
         restore_client_query_id(&mut response, &query);
         let disposition = parsed_question
             .as_ref()
@@ -6125,15 +6099,66 @@ fn write_tcp_retryable_failure(
     )
 }
 
-fn forward_upstream_udp(upstream_address: &str, query: &[u8]) -> std::io::Result<Vec<u8>> {
+fn randomize_upstream_id(query: &mut [u8]) -> std::io::Result<()> {
+    fs::File::open("/dev/urandom")?.read_exact(&mut query[..2])
+}
+
+fn forward_upstream_udp(
+    upstream_address: &str,
+    mut query: Vec<u8>,
+    scope: DnsEvidenceScope,
+) -> std::io::Result<Vec<u8>> {
+    let deadline = Instant::now() + DNS_FORWARD_TIMEOUT;
+    if scope.is_block() {
+        randomize_upstream_id(&mut query)?;
+    }
     let upstream = UdpSocket::bind("0.0.0.0:0")?;
-    upstream.set_read_timeout(Some(DNS_FORWARD_TIMEOUT))?;
-    upstream.set_write_timeout(Some(DNS_FORWARD_TIMEOUT))?;
     upstream.connect(upstream_address)?;
+    exchange_upstream_udp(&upstream, &query, deadline, None)
+}
+
+fn exchange_upstream_udp(
+    upstream: &UdpSocket,
+    query: &[u8],
+    deadline: Instant,
+    cancellation: Option<&AtomicBool>,
+) -> std::io::Result<Vec<u8>> {
+    let remaining = || {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() || cancellation.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(ErrorKind::TimedOut);
+        }
+        Ok(timeout)
+    };
+    let resolver = upstream.peer_addr()?;
+    upstream.set_write_timeout(Some(remaining()?))?;
     upstream.send(query)?;
+
     let mut response = [0_u8; MAX_DNS_PACKET_BYTES];
-    let response_length = upstream.recv(&mut response)?;
-    Ok(response[..response_length].to_vec())
+    loop {
+        let mut timeout = remaining()?;
+        if cancellation.is_some() {
+            timeout = timeout.min(STARTUP_PREHYDRATION_CANCELLATION_INTERVAL);
+        }
+        upstream.set_read_timeout(Some(timeout))?;
+        // Linux can retain datagrams queued between bind and connect.
+        match upstream.recv_from(&mut response) {
+            Ok((_, sender)) if sender != resolver => continue,
+            Ok((length, _)) => {
+                remaining()?;
+                if !response_matches_upstream_query(&response[..length], query) {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                return Ok(response[..length].to_vec());
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn set_dns_tcp_deadlines(stream: &TcpStream) -> std::io::Result<()> {
@@ -6372,51 +6397,35 @@ fn query_for_upstream(
     if let Some(local) = local_name_dispatch(&recorder.local_name, query, parsed_question, client) {
         return Ok(local);
     }
-    match (recorder.scope, parsed_question) {
-        (DnsEvidenceScope::ProtectedHostAudit, Some((hostname, query_type))) => recorder
-            .forward_query(hostname, *query_type, client)
-            .map(|authorization| match authorization {
-                DnsQueryAuthorization::Forward(classification) => {
-                    DnsQueryDispatch::Forward(query.to_vec(), classification)
-                }
-                DnsQueryAuthorization::Refused(classification)
-                | DnsQueryAuthorization::RetryableFailure(classification) => {
-                    DnsQueryDispatch::Forward(query.to_vec(), classification)
-                }
-            }),
-        (DnsEvidenceScope::ProtectedHostAudit, None) => {
-            Ok(DnsQueryDispatch::Forward(query.to_vec(), None))
+    let Some((hostname, query_type)) = parsed_question else {
+        return Ok(if recorder.scope.is_block() {
+            DnsQueryDispatch::Refused(None)
+        } else {
+            DnsQueryDispatch::Forward(query.to_vec(), None)
+        });
+    };
+    let upstream = if recorder.scope.is_block() {
+        let Some(canonical) = canonical_block_query(hostname, *query_type, query) else {
+            return Ok(DnsQueryDispatch::Refused(None));
+        };
+        canonical
+    } else {
+        query.to_vec()
+    };
+    let authorization = recorder.forward_query(hostname, *query_type, client)?;
+    Ok(match authorization {
+        DnsQueryAuthorization::RetryOverTcp => {
+            // TC and RA, with NOERROR. The TCP request will be checked independently.
+            DnsQueryDispatch::Local(question_only_response(query, 0x0280))
         }
-        (
-            DnsEvidenceScope::SelectedProfileRuntimeTest
-            | DnsEvidenceScope::ProtectedHostBlock
-            | DnsEvidenceScope::ProtectedHostBlockDegraded,
-            Some((hostname, query_type)),
-        ) => {
-            let Some(canonical) = canonical_block_query(hostname, *query_type, query) else {
-                return Ok(DnsQueryDispatch::Refused(None));
-            };
-            recorder
-                .forward_query(hostname, *query_type, client)
-                .map(|authorization| match authorization {
-                    DnsQueryAuthorization::Forward(classification) => {
-                        DnsQueryDispatch::Forward(canonical, classification)
-                    }
-                    DnsQueryAuthorization::Refused(classification) => {
-                        DnsQueryDispatch::Refused(classification)
-                    }
-                    DnsQueryAuthorization::RetryableFailure(classification) => {
-                        DnsQueryDispatch::RetryableFailure(classification)
-                    }
-                })
+        DnsQueryAuthorization::Forward(classification) => {
+            DnsQueryDispatch::Forward(upstream, classification)
         }
-        (
-            DnsEvidenceScope::SelectedProfileRuntimeTest
-            | DnsEvidenceScope::ProtectedHostBlock
-            | DnsEvidenceScope::ProtectedHostBlockDegraded,
-            None,
-        ) => Ok(DnsQueryDispatch::Refused(None)),
-    }
+        DnsQueryAuthorization::Refused(classification) => DnsQueryDispatch::Refused(classification),
+        DnsQueryAuthorization::RetryableFailure(classification) => {
+            DnsQueryDispatch::RetryableFailure(classification)
+        }
+    })
 }
 
 fn record_rejected_query(
@@ -6490,10 +6499,7 @@ fn restore_client_query_id(response: &mut [u8], query: &[u8]) {
 }
 
 fn refused_response(query: &[u8]) -> Option<Vec<u8>> {
-    let mut response = server_failure_response(query)?;
-    let flags = u16::from_be_bytes([response[2], response[3]]);
-    response[2..4].copy_from_slice(&(flags & 0xfff0 | 0x0005).to_be_bytes());
-    Some(response)
+    question_only_response(query, 0x0005)
 }
 
 fn dns_response_for_disposition(
@@ -6536,6 +6542,10 @@ fn dns_response_for_disposition(
 }
 
 fn server_failure_response(query: &[u8]) -> Option<Vec<u8>> {
+    question_only_response(query, 0x0002)
+}
+
+fn question_only_response(query: &[u8], response_flags: u16) -> Option<Vec<u8>> {
     if query.len() < 12 || u16::from_be_bytes([query[4], query[5]]) != 1 {
         return None;
     }
@@ -6557,7 +6567,7 @@ fn server_failure_response(query: &[u8]) -> Option<Vec<u8>> {
     }
     let mut response = query[..question_end].to_vec();
     let flags = u16::from_be_bytes([response[2], response[3]]);
-    response[2..4].copy_from_slice(&(0x8000 | (flags & 0x7900) | 0x0002).to_be_bytes());
+    response[2..4].copy_from_slice(&(0x8000 | (flags & 0x7900) | response_flags).to_be_bytes());
     response[6..12].fill(0);
     Some(response)
 }
@@ -8207,6 +8217,7 @@ mod tests {
             listener_kind: DnsListenerKind::Host,
             socket: DnsClientSocket {
                 protocol: SocketProtocol::Udp,
+                accepted_inode: None,
                 peer: "127.0.0.1:42000".parse().unwrap(),
                 listener: "127.0.0.1:53".parse().unwrap(),
             },
@@ -9288,6 +9299,7 @@ mod tests {
                     ("api.github.com", 11)
                 };
                 let (length, peer) = resolver.recv_from(&mut request).unwrap();
+                assert_eq!(request[..2], (0x1234 + index as u16).to_be_bytes());
                 assert_eq!(
                     parse_dns_question(&request[..length]),
                     Some((hostname.to_owned(), 1)),
@@ -9353,6 +9365,63 @@ mod tests {
         server.join().unwrap().unwrap();
         resolver_thread.join().unwrap();
         let _ = fs::remove_file(report_path);
+    }
+
+    #[test]
+    fn block_forwarding_checks_fresh_upstream_ids_and_questions_and_restores_the_client_id() {
+        let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        resolver
+            .set_read_timeout(Some(DNS_FORWARD_TIMEOUT))
+            .unwrap();
+        let address = resolver.local_addr().unwrap().to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        set_dns_tcp_deadlines(&client).unwrap();
+        let (connection, peer) = listener.accept().unwrap();
+        let (recorder, report) = test_recorder(DnsEvidenceScope::ProtectedHostBlock, None);
+        let worker = thread::spawn(move || {
+            serve_tcp_client(
+                connection,
+                peer,
+                DnsListenerKind::Host,
+                recorder,
+                &address,
+                &AtomicBool::new(false),
+            )
+        });
+
+        let mut request = query("github.com", 1);
+        request[..2].copy_from_slice(&0x1234_u16.to_be_bytes());
+        let mut ids = BTreeSet::new();
+        for index in 0..8 {
+            client
+                .write_all(&(request.len() as u16).to_be_bytes())
+                .unwrap();
+            client.write_all(&request).unwrap();
+            let mut packet = [0_u8; MAX_DNS_PACKET_BYTES];
+            let (length, sender) = resolver.recv_from(&mut packet).unwrap();
+            assert_eq!(packet[2..length], request[2..]);
+            ids.insert([packet[0], packet[1]]);
+            packet[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
+            match index {
+                0 => packet[0] ^= 1,    // Wrong ID.
+                1 => packet[13] = b'x', // Wrong echoed hostname.
+                _ => {}                 // Valid response with no addresses.
+            }
+            resolver.send_to(&packet[..length], sender).unwrap();
+
+            let mut length = [0; 2];
+            client.read_exact(&mut length).unwrap();
+            let mut reply = vec![0; usize::from(u16::from_be_bytes(length))];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(reply[..2], request[..2]);
+            assert_eq!(reply[3] & 0x0f, if index < 2 { 2 } else { 0 });
+        }
+        // Individual 16-bit IDs may collide. A fixed ID must not survive a series of queries.
+        assert!(ids.len() > 1);
+        drop(client);
+        worker.join().unwrap().unwrap();
+        let _ = fs::remove_file(report);
     }
 
     #[test]
@@ -11658,6 +11727,16 @@ mod tests {
             ),
             "runner_authorized_results_storage_cname_derived"
         );
+
+        let (recorder, _) =
+            test_recorder_with_policy(DnsEvidenceScope::ProtectedHostBlock, None, policy);
+        *recorder.cname_authorizations.lock().unwrap() = authorizations;
+        assert_eq!(
+            recorder
+                .forward_query("blob.region.store.core.windows.net", 1, Some(host_client()))
+                .unwrap(),
+            DnsQueryAuthorization::RetryOverTcp
+        );
     }
 
     #[test]
@@ -11745,6 +11824,59 @@ mod tests {
     }
 
     #[test]
+    fn host_udp_requests_tcp_before_any_results_storage_authorization() {
+        let hostname = "productionresultssa8.blob.core.windows.net";
+        let client = host_client();
+        for scope in [
+            DnsEvidenceScope::ProtectedHostBlock,
+            DnsEvidenceScope::ProtectedHostBlockDegraded,
+            DnsEvidenceScope::SelectedProfileRuntimeTest,
+        ] {
+            let (recorder, report_path) = test_recorder(scope, None);
+            for ty in [1, 28] {
+                let mut request = query(hostname, ty);
+                request[..4].copy_from_slice(&[0x12, 0x34, 0x01, 0x00]);
+                let mut expected = request.clone();
+                expected[2..4].copy_from_slice(&0x8380_u16.to_be_bytes());
+                // Do not echo the EDNS record or send the query upstream.
+                request[11] = 1;
+                request.extend_from_slice(&[0, 0, 41, 4, 0, 0, 0, 0, 0, 0, 0]);
+                assert_eq!(
+                    query_for_upstream(
+                        &recorder,
+                        &request,
+                        parse_dns_question(&request).as_ref(),
+                        Some(client)
+                    )
+                    .unwrap(),
+                    DnsQueryDispatch::Local(Some(expected))
+                );
+            }
+            assert_eq!(
+                *recorder.cname_authorizations.lock().unwrap(),
+                CnameAuthorizationState::default()
+            );
+            let state = recorder.state.lock().unwrap();
+            assert_eq!(state.results_storage_authorization_count, 0);
+            assert_eq!(state.results_storage_request_rejections, 0);
+            assert_eq!(state.results_storage_attribution_failures, 0);
+            drop(state);
+            let allowed = query("productionresultssa19.blob.core.windows.net", 1);
+            assert_eq!(
+                query_for_upstream(
+                    &recorder,
+                    &allowed,
+                    parse_dns_question(&allowed).as_ref(),
+                    Some(client)
+                )
+                .unwrap(),
+                DnsQueryDispatch::Forward(allowed, None)
+            );
+            let _ = fs::remove_file(report_path);
+        }
+    }
+
+    #[test]
     fn untrusted_and_unattributed_results_storage_queries_fail_closed() {
         let (recorder, report_path) = test_recorder(DnsEvidenceScope::ProtectedHostBlock, None);
         let request = query("productionresultssa8.blob.core.windows.net", 1);
@@ -11753,6 +11885,7 @@ mod tests {
             listener_kind: DnsListenerKind::Docker,
             socket: DnsClientSocket {
                 protocol: SocketProtocol::Udp,
+                accepted_inode: None,
                 peer: "172.17.0.2:40000".parse().unwrap(),
                 listener: "172.17.0.1:53".parse().unwrap(),
             },
@@ -11799,6 +11932,7 @@ mod tests {
             listener_kind: DnsListenerKind::Docker,
             socket: DnsClientSocket {
                 protocol: SocketProtocol::Udp,
+                accepted_inode: None,
                 peer: "172.17.0.2:40000".parse().unwrap(),
                 listener: "172.17.0.1:53".parse().unwrap(),
             },
@@ -11845,13 +11979,29 @@ mod tests {
         };
         let hostname = "productionresultssa10.blob.core.windows.net";
         let a = query(hostname, 1);
+        let udp = host_client();
+        let mut truncated = a.clone();
+        truncated[2..4].copy_from_slice(&0x8280_u16.to_be_bytes());
+        assert_eq!(
+            query_for_upstream(&recorder, &a, parse_dns_question(&a).as_ref(), Some(udp)).unwrap(),
+            DnsQueryDispatch::Local(Some(truncated))
+        );
+        assert!(
+            recorder
+                .cname_authorizations
+                .lock()
+                .unwrap()
+                .runner_authorized_results_storage
+                .is_empty()
+        );
+
         assert_eq!(
             query_for_upstream(&recorder, &a, parse_dns_question(&a).as_ref(), Some(client))
                 .unwrap(),
             DnsQueryDispatch::Forward(a, None),
         );
 
-        // The second question has the same hostname but no matching client socket.
+        // The AAAA question has the same hostname but no matching client socket.
         client.socket.peer.set_port(socket.peer.port() + 1);
         let aaaa = query(hostname, 28);
         assert_eq!(
@@ -11893,6 +12043,10 @@ mod tests {
         let (recorder, report_path) = test_recorder(DnsEvidenceScope::ProtectedHostAudit, None);
         let request = query("productionresultssa8.blob.core.windows.net", 1);
         let parsed = parse_dns_question(&request);
+        assert_eq!(
+            query_for_upstream(&recorder, &request, parsed.as_ref(), Some(host_client())).unwrap(),
+            DnsQueryDispatch::Forward(request.clone(), Some("outside_policy"))
+        );
         let dispatch = query_for_upstream(&recorder, &request, parsed.as_ref(), None).unwrap();
         assert_eq!(
             dispatch,
@@ -14896,6 +15050,34 @@ mod tests {
         worker.join().unwrap();
 
         assert!(matches!(error, PrehydrationQueryError::Fatal(_)));
+    }
+
+    #[test]
+    fn bootstrap_upstream_socket_ignores_unrelated_datagrams_queued_before_connect() {
+        let resolver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let destination = upstream.local_addr().unwrap();
+        let address = resolver.local_addr().unwrap();
+        let query = canonical_dns_query("github.com", 1, 0x0100).unwrap();
+        let forged = response_with_address("github.com", 1, 60, &[192, 0, 2, 99]);
+        let expected = response_with_address("github.com", 1, 60, &[192, 0, 2, 10]);
+
+        // Both packets match the ID and question. Linux keeps them queued across connect.
+        let wrong_port = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let wrong_ip = UdpSocket::bind(("127.0.0.2", address.port())).unwrap();
+        wrong_port.send_to(&forged, destination).unwrap();
+        wrong_ip.send_to(&forged, destination).unwrap();
+        upstream.connect(address).unwrap();
+        resolver.send_to(&expected, destination).unwrap();
+
+        let response = query_connected_upstream_for_prehydration(
+            &upstream,
+            &query,
+            Instant::now() + DNS_FORWARD_TIMEOUT,
+            None,
+        )
+        .unwrap();
+        assert_eq!(response, expected);
     }
 
     #[test]

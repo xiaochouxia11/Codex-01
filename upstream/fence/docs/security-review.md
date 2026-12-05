@@ -26,7 +26,7 @@ The local TCP DNS listeners previously served connections serially without a cli
 
 ### DNS upstream response binding
 
-The UDP mediator previously accepted the first datagram received on its ephemeral upstream socket without binding the socket to the fixed resolver or checking the transaction identifier. The mediator now connects every UDP upstream socket to the fixed resolver and rejects responses whose identifier does not match the mediator-owned upstream query for either local transport.
+On Linux, connecting a UDP socket can leave earlier datagrams from other senders queued. A local sender could supply an answer with the predictable transaction ID before the resolver replied. Fence now checks each datagram's source IP and port before accepting its ID. Startup probes, prehydration, refresh and live block-mode forwarding also use fresh random IDs.
 
 ### Docker DNS configuration file safety
 
@@ -99,6 +99,8 @@ Fence accepts only one acyclic CNAME chain rooted at the requested hostname. Eve
 The firewall owner processes approved responses in order, rejects stale or expired requests, and applies and verifies all matching address rules before publishing an authorization. Waiting in the queue never extends an authorization's original expiry.
 
 ### Runner-Bound And Explicitly Opted-In Results-Storage Authorization
+
+A UDP source address and port alone cannot prove who sent a DNS request. For restricted storage lookups, Fence asks the host resolver to retry over TCP. Both ownership checks must find the accepted socket's inode and the matching client connection in the established state. This also keeps a buffered request from inheriting the identity of a newer connection that reused the same ports.
 
 GitHub's runner uploads job logs and summaries to signed Azure Blob URLs. An unbounded static numeric account list would be brittle, while a general `*.blob.core.windows.net` rule would authorize unrelated globally registered storage accounts. Fence instead permits five exact reviewed static compatibility roots, routes host DNS directly to its local mediator, pins the unique reviewed `Runner.Worker` identity, and authorizes at most four additional exact `productionresultssa<1-to-5-decimal-digits>.blob.core.windows.net` accounts only when a matching host DNS socket belongs to that pinned process by default. PID reuse, executable replacement, ambiguous ownership, Docker-originated requests, and ordinary workflow-process requests fail closed. The DNS answer remains withheld until TCP `443` access is atomically applied and structurally verified.
 
