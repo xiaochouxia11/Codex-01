@@ -1,8 +1,8 @@
 # openai/tart 同步记录
 
 - 上游：https://github.com/openai/tart
-- 上游提交：2c9bfc44e3afe7c832cf84ddd3abb7945c03317f
-- 上游 tree：33abf56aaef3285689e7357295432800316e146d
+- 上游提交：09acf447b0ba6973f29fea9e53fea9af6b6df342
+- 上游 tree：93fcbac4e30bc0e06951e55f437d7c13201aa004
 - 目录：upstream/tart/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。

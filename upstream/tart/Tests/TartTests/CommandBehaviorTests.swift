@@ -205,6 +205,27 @@ final class CommandBehaviorTests: XCTestCase {
     XCTAssertNoThrow(try Create.parse(["vm", "--linux"]))
   }
 
+  func testSetRejectsInvalidArguments() {
+    XCTAssertThrowsError(try Set.parse(["org/vm", "--cpu", "4"]))
+    XCTAssertThrowsError(try Set.parse(["vm", "--cpu", "0"]))
+    XCTAssertThrowsError(try Set.parse(["vm", "--memory", "0"]))
+    XCTAssertThrowsError(try Set.parse(["vm", "--disk-size", "0"]))
+    XCTAssertThrowsError(try Set.parse(["vm", "--random-mac", "--mac", "00:11:22:33:44:55"]))
+    XCTAssertNoThrow(try Set.parse(["vm", "--cpu", "4"]))
+  }
+
+  func testValidateLocalName() {
+    XCTAssertThrowsError(try validateLocalName("org/vm"))
+    XCTAssertThrowsError(try validateLocalName("ghcr.io/org/vm", argument: "<new-name>"))
+    XCTAssertNoThrow(try validateLocalName("vm"))
+  }
+
+  func testValidateGreaterThanZero() {
+    XCTAssertThrowsError(try validateGreaterThanZero(0 as UInt16?, option: "cpu"))
+    XCTAssertNoThrow(try validateGreaterThanZero(4 as UInt16?, option: "cpu"))
+    XCTAssertNoThrow(try validateGreaterThanZero(nil as UInt16?, option: "cpu"))
+  }
+
   func testStandaloneDeleteDoesNotInitializeContentStore() throws {
     try withTemporaryTartHome {
       let vmDir = try VMStorageLocal().create("standalone")
@@ -435,6 +456,37 @@ final class CommandBehaviorTests: XCTestCase {
       let updatedConfig = try VMConfig(fromURL: vmDir.configURL)
       XCTAssertEqual(updatedConfig.displayRefit, false)
       XCTAssertEqual(updatedConfig.cpuCount, 4)
+    }
+  }
+
+  func testSetDisplayPixelDensityRejectsLinuxVMBeforeSavingConfig() async throws {
+    try await withTemporaryTartHome {
+      let vmDir = try makeStandaloneVM(named: "display-ppi", diskContents: "disk")
+
+      let command = try Set.parseAsRoot(["display-ppi", "--cpu", "4", "--display", "2880x1800px@144"]) as! Set
+
+      do {
+        try await command.run()
+        XCTFail("expected a Linux VM to reject @PPI")
+      } catch let error as ValidationError {
+        XCTAssertEqual(error.message, "--display with @PPI requires a macOS VM and a resolution in pixels, for example 2880x1800px@144")
+      }
+
+      let unchangedConfig = try VMConfig(fromURL: vmDir.configURL)
+      XCTAssertEqual(unchangedConfig.cpuCount, config().cpuCount)
+      XCTAssertEqual(unchangedConfig.display, VMDisplayConfig())
+    }
+  }
+
+  func testSetDisplayWithoutPixelDensityResetsIt() async throws {
+    try await withTemporaryTartHome {
+      let vmDir = try makeStandaloneVM(named: "display-ppi", diskContents: "disk")
+      var vmConfig = try VMConfig(fromURL: vmDir.configURL)
+      vmConfig.display = VMDisplayConfig(width: 2880, height: 1800, unit: .pixel, pixelsPerInch: 144)
+      try vmConfig.save(toURL: vmDir.configURL)
+
+      try await (try Set.parseAsRoot(["display-ppi", "--display", "1920x1200px"]) as! Set).run()
+      XCTAssertNil(try VMConfig(fromURL: vmDir.configURL).display.pixelsPerInch)
     }
   }
 
