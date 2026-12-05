@@ -2707,7 +2707,7 @@ describe("CodexSecurity orchestration", () => {
         ? "register_windows_resume_output"
         : afterRename
           ? "insert_running_scan"
-          : "directory_snapshot_regular_file_count";
+          : "capture_source_scopes";
       const framedArgument = "--fixture-message=出力\0literal\nsecond line";
       const entrypoint = join(pluginRoot, "scripts", "workbench_db.py");
       const controlledScript = guardCreated
@@ -13527,7 +13527,7 @@ if __name__ == "__main__":
   });
   const prices = [
     { model: "gpt-6-astra", provider: "openai", min: 0.000232, max: 0.000429 },
-    { model: "gpt-6-cyber", provider: "openai", min: 0.000464, max: null },
+    { model: "gpt-6-cyber", provider: "openai", min: 0.000464, max: 0.000858 },
     { model: "gpt-5.6-cyber", provider: "openai", min: 0.0003275, max: null },
     {
       model: "openai/gpt-oss-120b-maas",
@@ -13985,7 +13985,7 @@ if __name__ == "__main__":
       const scan = client
         .run(repository, {
           mode: "standard",
-          maxCostUsd: 0.004,
+          maxCostUsd: 0.005,
           signal: AbortSignal.any([controller.signal, deadline]),
           onBudgetApproaching: ({ signal }) => {
             budgetSignal = signal;
@@ -14058,10 +14058,10 @@ if __name__ == "__main__":
     await mkdir(scanDir);
     const approvals = new Map<number, () => void>();
     const firstApproval = new Promise<void>((resolve) =>
-      approvals.set(0.008, resolve),
+      approvals.set(0.01, resolve),
     );
     const secondApproval = new Promise<void>((resolve) =>
-      approvals.set(0.016, resolve),
+      approvals.set(0.02, resolve),
     );
     let measured = 0;
     const requests: number[] = [];
@@ -14110,7 +14110,7 @@ if __name__ == "__main__":
     const guardTimer = setTimeout(() => guard.abort(), 15_000);
     try {
       const result = await client.run(repository, {
-        maxCostUsd: 0.004,
+        maxCostUsd: 0.005,
         signal: guard.signal,
         onBudgetApproaching: ({ maxCostUsd, signal }) => {
           requests.push(maxCostUsd);
@@ -14123,15 +14123,15 @@ if __name__ == "__main__":
       });
       expect(result.cost).toMatchObject({
         inputTokens: 2_600,
-        estimatedUsd: 0.0104,
+        estimatedUsd: 0.013,
       });
       expect(startThread).toHaveBeenCalledTimes(1);
-      expect(requests).toEqual([0.004, 0.008]);
+      expect(requests).toEqual([0.005, 0.01]);
       expect(
         commands
           .filter(([command]) => command === "set-scan-cost-limit")
           .map((args) => args.at(-1)),
-      ).toEqual(["0.008", "0.016"]);
+      ).toEqual(["0.01", "0.02"]);
       expect(commands.some(([command]) => command === "fail-scan")).toBe(false);
       expect(budgetSignal?.aborted).toBe(true);
     } finally {
@@ -14213,7 +14213,7 @@ if __name__ == "__main__":
       const keepAlive = setTimeout(() => {}, 10_000);
       try {
         const scan = client.run(repository, {
-          maxCostUsd: 0.004,
+          maxCostUsd: 0.005,
           signal: AbortSignal.any([
             controller.signal,
             AbortSignal.timeout(5_000),
@@ -14223,9 +14223,9 @@ if __name__ == "__main__":
             budgetSignal = signal;
             requestStarted.resolve();
             if (scenario === "declined") return undefined;
-            if (scenario === "invalid") return 0.004;
+            if (scenario === "invalid") return 0.005;
             if (scenario === "save-failed" || scenario === "saving")
-              return 0.016;
+              return 0.02;
             return lateAnswer.promise;
           },
           onCost,
@@ -14233,7 +14233,7 @@ if __name__ == "__main__":
         });
         if (scenario === "completed")
           await expect(scan).resolves.toMatchObject({
-            cost: { estimatedUsd: 0.0036 },
+            cost: { estimatedUsd: 0.0045 },
           });
         else if (scenario === "canceled")
           await expect(scan).rejects.toMatchObject({
@@ -14244,13 +14244,13 @@ if __name__ == "__main__":
         else
           await expect(scan).rejects.toMatchObject({
             name: ScanCostLimitExceededError.name,
-            maxCostUsd: 0.004,
-            cost: { estimatedUsd: 0.008 },
+            maxCostUsd: 0.005,
+            cost: { estimatedUsd: 0.01 },
           });
-        lateAnswer.resolve(0.016);
+        lateAnswer.resolve(0.02);
         await new Promise((resolve) => setImmediate(resolve));
         expect(requestCount).toBe(1);
-        expect(onCost.mock.lastCall?.[1]).toBe(0.004);
+        expect(onCost.mock.lastCall?.[1]).toBe(0.005);
         expect(budgetSignal?.aborted).toBe(true);
         expect(
           commands.filter(([command]) => command === "set-scan-cost-limit"),
@@ -14338,7 +14338,7 @@ if __name__ == "__main__":
       clearTimeout(keepEventLoopAlive);
     }
     expect(runStreamed).toHaveBeenCalledTimes(1);
-    expect(costs.at(-1)).toBe(0.00488);
+    expect(costs.at(-1)).toBe(0.00625);
     expect(commands[1]).toEqual([
       "get-scan-feedback",
       "--scan-id",
@@ -14360,7 +14360,7 @@ if __name__ == "__main__":
       "fail-scan",
       "--scan-id",
       "scan_example_001",
-      `--message=Scan stopped: short-context budget baseline $0.00488 exceeded the $0.004 limit; estimated cost $0.00488–$0.01156 (standard, context unknown, cache writes unknown); scan output directory: ${scanDir}.`,
+      `--message=Scan stopped: short-context budget baseline $0.00625 exceeded the $0.004 limit; estimated cost $0.00625–$0.014675 (standard, context unknown, cache writes unknown); scan output directory: ${scanDir}.`,
       "--cost-json",
       expect.any(String),
     ]);
@@ -14513,7 +14513,7 @@ if __name__ == "__main__":
       try {
         const result = client.run(repository, {
           mode: "deep",
-          maxCostUsd: 0.004,
+          maxCostUsd: 0.005,
           postScanPrompt: "Do not spend another model turn.",
           onLifecycle,
           onWarning: (warning) => warnings.push(warning),
@@ -14535,9 +14535,9 @@ if __name__ == "__main__":
           expect(recovered.findings.findings).toHaveLength(1);
           expect(recovered.threadId).toBe("scan-thread");
           if (missingWorker) expect(recovered.cost).toBeNull();
-          else expect(recovered.cost?.estimatedUsd).toBe(0.00488);
+          else expect(recovered.cost?.estimatedUsd).toBe(0.00625);
           expect(warnings).toEqual([
-            `Scan stopped: short-context budget baseline $0.00488 exceeded the $0.004 limit; estimated cost $0.00488–$0.01156 (standard, context unknown, cache writes unknown); scan output directory: ${scanDir}.`,
+            `Scan stopped: short-context budget baseline $0.00625 exceeded the $0.005 limit; estimated cost $0.00625–$0.014675 (standard, context unknown, cache writes unknown); scan output directory: ${scanDir}.`,
           ]);
           expect(commands.some((args) => args[0] === "fail-scan")).toBe(false);
           expect(
@@ -14570,7 +14570,7 @@ if __name__ == "__main__":
             outputTokens: 30,
             totalTokens: 1_280,
           },
-          cost: { estimatedUsd: 0.00488 },
+          cost: { estimatedUsd: 0.00625 },
         });
         expect(recovery?.some((value) => value.startsWith("--message="))).toBe(
           true,
@@ -15599,7 +15599,7 @@ if __name__ == "__main__":
         repository,
       ]);
       const scans = history["scans"] as {
-        progress: { coverage: { filesTotal: number } };
+        progress: { coverage: { filesTotal: number | null } };
       }[];
       return scans[0]?.progress.coverage.filesTotal;
     }
@@ -15658,20 +15658,13 @@ if __name__ == "__main__":
           }),
       },
     );
-    const progress: ScanProgress[] = [];
     try {
       process.chdir(caller);
       await expect(
         client.run(repository, {
           target: ["src/a.py", "src/keep.tmp"],
-          onProgress: (update) => {
-            progress.push(update);
-          },
         }),
       ).rejects.toThrow("scoped inventory captured");
-      expect(progress).toContainEqual(
-        expect.objectContaining({ filesTotal: 2 }),
-      );
       expect(await historyTotal()).toBe(2);
     } finally {
       process.chdir(previousDirectory);
@@ -15679,13 +15672,9 @@ if __name__ == "__main__":
     }
   });
 
-  test.each([
-    { registration: 1, parentMarker: true },
-    { registration: 2, parentMarker: true },
-    { registration: 2, parentMarker: false },
-  ])(
-    "saves the selected sandbox inventory count for overlapping paths (registration $registration, parent marker $parentMarker)",
-    async ({ registration, parentMarker }) => {
+  test.each([false, true])(
+    "saves the selected sandbox inventory count for overlapping paths (parent marker %p)",
+    async (parentMarker) => {
       const {
         repository,
         scanDir,
@@ -15695,10 +15684,6 @@ if __name__ == "__main__":
         historyTotal,
         workbench,
       } = await scopedInventoryFixture();
-      if (registration === 1) {
-        for (const file of ["keep.tmp", "skip.tmp", "native-ignore.ts"])
-          await rm(join(repository, "src", file));
-      }
       const progress: ScanProgress[] = [];
       let scanId = "";
       await using client = new TestClient(
@@ -15709,10 +15694,6 @@ if __name__ == "__main__":
             codexWithStream(async () => {
               const env = options.env!;
               scanId = env["CODEX_SECURITY_SCAN_ID"]!;
-              expect(progress[0]).toEqual(
-                scanProgress("threat_model", 0, registration),
-              );
-              expect(await historyTotal()).toBe(registration);
               runSelectedHelper({
                 ...env,
                 CODEX_SECURITY_REPOSITORY:
@@ -15756,7 +15737,7 @@ if __name__ == "__main__":
           },
         }),
       ).rejects.toThrow("sandbox inventory captured");
-      expect(progress.at(-1)?.filesTotal).toBe(parentMarker ? 1 : registration);
+      if (parentMarker) expect(progress.at(-1)?.filesTotal).toBe(1);
       const detail = await runWorkbench(workbench, [
         "get-scan",
         "--scan-id",
@@ -15770,7 +15751,7 @@ if __name__ == "__main__":
   );
 
   test.each(["different scope file", "partial output"])(
-    "retains the registered count for a %s",
+    "keeps the count unknown for a %s",
     async (problem) => {
       const {
         root,
@@ -15787,7 +15768,6 @@ if __name__ == "__main__":
           ...dependencies,
           createCodex: (options) =>
             codexWithStream(async () => {
-              expect(await historyTotal()).toBe(3);
               const env = options.env!;
               const output = join(scanDir, "scoped-source-input.jsonl");
               const receipt = join(scanDir, "scoped-source-input.receipt.json");
@@ -15824,7 +15804,7 @@ if __name__ == "__main__":
       await expect(
         client.run(repository, { target: ["src", "src/keep.tmp"] }),
       ).rejects.toThrow("inventory stopped");
-      expect(await historyTotal()).toBe(3);
+      expect(await historyTotal()).toBeNull();
     },
   );
 
