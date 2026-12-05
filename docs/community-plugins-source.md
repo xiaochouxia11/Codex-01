@@ -1,8 +1,8 @@
 # openai/community-plugins 同步记录
 
 - 上游：https://github.com/openai/community-plugins
-- 上游提交：46087278d9a7da54ea8a7199c48fe349d4292eab
-- 上游 tree：c1db16ab77a8d438fa5fab2147f86cf1ffb064b0
+- 上游提交：77b0b1335c7437759f77de1703d2c5e95d8c91f2
+- 上游 tree：437cca745a101d927ac77b8608da823536421197
 - 目录：upstream/community-plugins/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
