@@ -1,5 +1,20 @@
 # Changelog
 
+## [4.3.0](https://github.com/openai/openai-go/compare/v4.2.0...v4.3.0) (2026-12-05)
+
+
+### Features
+
+* **api:** add memory and history to beta agents ([#1354](https://github.com/openai/openai-go/issues/1354)) ([262c0ac](https://github.com/openai/openai-go/commit/262c0acd7dd98d0cd84c99cb4095993b26c36059))
+
+## [4.2.0](https://github.com/openai/openai-go/compare/v4.1.0...v4.2.0) (2026-12-04)
+
+
+### Features
+
+* **api:** add organization profile and policy management ([#1353](https://github.com/openai/openai-go/issues/1353)) ([6f5f066](https://github.com/openai/openai-go/commit/6f5f066bab07d853ba7e1c1201f36e1f4a7d256f))
+* **api:** add project key status and completion window data ([#1350](https://github.com/openai/openai-go/issues/1350)) ([04b6fa3](https://github.com/openai/openai-go/commit/04b6fa3cab81121a273bf1fdd18d31f9d6ff3768))
+
 ## [4.1.0](https://github.com/openai/openai-go/compare/v4.0.0...v4.1.0) (2026-12-03)
 
 
