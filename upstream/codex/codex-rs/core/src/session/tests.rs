@@ -897,10 +897,10 @@ async fn interrupting_regular_turn_waiting_on_startup_prewarm_emits_turn_aborted
         root_turn_id,
         turn_id,
         reason,
-        error: _,
         started_at,
         completed_at,
         duration_ms,
+        ..
     }) = second.msg
     else {
         panic!("expected turn aborted event");
@@ -4408,6 +4408,7 @@ async fn record_initial_history_forked_hydrates_previous_turn_settings() {
             codex_protocol::protocol::TurnStartedEvent {
                 turn_attribution: None,
                 turn_id: turn_id.clone(),
+                client_turn_id: None,
                 root_turn_id: None,
                 trace_id: None,
                 started_at: None,
@@ -4430,6 +4431,7 @@ async fn record_initial_history_forked_hydrates_previous_turn_settings() {
             codex_protocol::protocol::TurnCompleteEvent {
                 root_turn_id: None,
                 turn_id,
+                client_turn_id: None,
                 last_agent_message: None,
                 error: None,
                 started_at: None,
@@ -6340,6 +6342,7 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
                 TurnCompleteEvent {
                     root_turn_id: None,
                     turn_id,
+                    client_turn_id: None,
                     last_agent_message: None,
                     error: None,
                     started_at: None,
@@ -6699,6 +6702,29 @@ async fn responses_metadata_uses_selected_harness_analytics_client() {
             .await;
         assert_eq!(metadata.analytics_enabled, Some(enabled));
     }
+}
+
+pub(crate) async fn make_session_and_context_with_post_tool_use_hook(
+    matcher: &str,
+) -> (Session, TurnContext) {
+    let (session, mut turn) = make_session_and_context().await;
+    let hooks = session.hooks().reconfigured(HooksConfig {
+        feature_enabled: true,
+        ..HooksConfig::default()
+    });
+    session.services.hooks.store(Arc::new(hooks));
+    let TurnEnvironmentState::Ready(environment) = &mut turn.initial_environments.environments[0]
+    else {
+        panic!("primary environment should be ready");
+    };
+    environment.config_mut().environment_hooks = serde_json::from_value(json!({
+        "PostToolUse": [{
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": "echo"}]
+        }]
+    }))
+    .expect("valid PostToolUse hook");
+    (session, turn)
 }
 
 // todo: use online model info

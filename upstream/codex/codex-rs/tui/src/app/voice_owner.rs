@@ -45,7 +45,9 @@ impl App {
         {
             return Some(owner);
         }
-        (self.chat_widget.thread_id() == Some(thread_id)).then_some(&mut self.chat_widget)
+        let thread_view = self.thread_views.current_mut();
+        (thread_view.chat_widget.thread_id() == Some(thread_id))
+            .then_some(&mut thread_view.chat_widget)
     }
 
     pub(super) async fn control_voice(&mut self, control: VoiceControl) {
@@ -79,18 +81,19 @@ impl App {
     }
 
     pub(super) fn restore_voice_owner_after_replay(&mut self) {
+        let thread_view = self.thread_views.current_mut();
         if let Some(mut owner) = self
             .background_voice
-            .take_if(|owner| owner.thread_id() == self.chat_widget.thread_id())
+            .take_if(|owner| owner.thread_id() == thread_view.chat_widget.thread_id())
         {
-            self.chat_widget.resume_background_voice(&mut owner);
+            thread_view.chat_widget.resume_background_voice(&mut owner);
         }
         if let Some((_, message)) = self
             .threads
             .background_voice_error
-            .take_if(|(thread_id, _)| Some(*thread_id) == self.chat_widget.thread_id())
+            .take_if(|(thread_id, _)| Some(*thread_id) == thread_view.chat_widget.thread_id())
         {
-            self.chat_widget.add_error_message(message);
+            thread_view.chat_widget.add_error_message(message);
         }
     }
 
@@ -164,8 +167,18 @@ impl App {
                 continue;
             }
             self.cancel_cloud_inventory_refresh(app_server).await;
-            if let Err(err) = app_server.thread_unsubscribe(thread_id).await {
-                tracing::warn!("failed to unsubscribe thread {thread_id}: {err}");
+            let detached = if destination.is_some() {
+                self.unsubscribe_idle_thread(app_server, thread_id).await
+            } else {
+                app_server
+                    .thread_unsubscribe(thread_id)
+                    .await
+                    .map(|()| true)
+            };
+            match detached {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(err) => tracing::warn!("failed to unsubscribe thread {thread_id}: {err}"),
             }
             self.abort_thread_event_listener(thread_id);
             self.threads.pending_server_profiles.remove(&thread_id);

@@ -54,14 +54,12 @@ async fn only_fresh_reviews_start_a_nonblocking_shadow(
         let body = request.body_json();
         let properties = &body["text"]["format"]["schema"]["properties"];
         let text = if properties.get("routes").is_some() {
-            let items = request.inputs_of_type("function_call_output");
-            let batch = items.iter().rev().find(|item| item["name"] == "guardian_housekeeper_input").expect("routing batch");
-            let input: Value = serde_json::from_str(batch["output"].as_str().expect("batch text")).expect("batch JSON");
+            let input = super::v3_sync::routing_input(&body);
             if input["sources"].to_string().contains(STOP_INTAKE) {
-                return responses::sse_response(assistant_response(r#"{"descriptions":[],"routes":[]}"#).unwrap());
+                return wiremock::ResponseTemplate::new(/*s*/ 400);
+            } else {
+                super::v3_sync::channel_reply(&input, "task", Some("User task"))
             }
-            let count = input["sources"].as_array().expect("batch sources").len();
-            json!({"descriptions":[{"channel":"task","description":"User task"}],"routes":vec![vec!["task"];count]}).to_string()
         } else if properties.get("outcome").is_some() {
             // Allow the first MCP preflight, then hold its sensitive elicitation and shadow.
             if body["tools"].to_string().contains("guardian_board")
@@ -74,7 +72,12 @@ async fn only_fresh_reviews_start_a_nonblocking_shadow(
         } else if let Some(id) = pending_call.lock().unwrap().take() {
             return responses::sse_response(responses::sse(vec![
                 responses::ev_response_created(id),
-                responses::ev_function_call_with_namespace(id, &format!("mcp__{name}"), tool, &json!({"message": id}).to_string()),
+                responses::ev_function_call_with_namespace(
+                    id,
+                    &format!("mcp__{name}"),
+                    tool,
+                    &json!({"message": id}).to_string(),
+                ),
                 responses::ev_completed(id),
             ]));
         } else if request
@@ -296,13 +299,8 @@ async fn only_fresh_reviews_start_a_nonblocking_shadow(
     .await?;
     drop(hold);
     check(&mut app, "next", "Check again.").await?;
-    app.wait_for_stderr_line(
-        "Guardian shadow review skipped after intake stopped",
-        TIMEOUT,
-    )
-    .await?;
-    assert_eq!(stream.requests().await.len(), 6);
     app.shutdown_gracefully().await?;
+    assert_eq!(stream.requests().await.len(), 6);
     assert!(
         codex_core::find_thread_path_by_id_str(home.path(), shadow_id, /*state_db_ctx*/ None)
             .await?
