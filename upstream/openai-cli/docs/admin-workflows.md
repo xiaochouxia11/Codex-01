@@ -3,6 +3,32 @@
 Run `openai admin --help` to browse organization commands. Use `openai help setup admin` for credential setup.
 Use an organization Admin key with permission for the actions you select.
 
+## Organization commands
+
+These examples use a project named `production` and a group named `engineering`.
+The create, invite, and grant commands apply changes immediately.
+
+```sh
+openai admin org projects list
+openai admin org projects create production --geography eu
+openai org members invite alice@example.com --project production
+openai org groups grant engineering --project production --role member
+openai org keys list --project production
+openai org usage report --since 30d --group-by project
+openai org costs report --since 30d --group-by project
+openai org audit
+```
+
+`--geography eu` requests `EU_STORAGE_PROCESSING`. The API checks organization eligibility.
+Confirm the returned project ID and residency with `openai admin projects retrieve --project-id PROJECT_ID`.
+If creation loses its response, list projects before issuing another create command.
+The access commands match project and group names exactly. Use an ID when multiple names match.
+Values starting with `proj_` select projects by ID. If a project name starts with `proj_`, use its actual ID.
+An invitation grants the organization reader role and the requested project role after acceptance.
+The grant command verifies the requested project role. The `member` and `owner` shortcuts select predefined project roles.
+A leaf command's `--project` selects the target. A global `--project` before `org` sets the request header.
+The audit reports enabled project keys whose owners lost access. It reports incomplete checks separately.
+
 ## Platform tasks and CLI coverage
 
 | Platform task | CLI entry point | What you can verify |
@@ -13,7 +39,7 @@ Use an organization Admin key with permission for the actions you select.
 | Grant a group access | `openai projects setup --group-id` | The exact group and project role assignment. |
 | Inspect project keys | `openai admin projects api-keys list` | Keys visible to the Admin API. Missing usage or owner metadata stays unknown. |
 | Report usage | `openai admin usage report` | Activity measures by project or another supported grouping. |
-| Report costs | `openai costs report` | Billed amounts by project and currency. |
+| Report costs | `openai costs report` | Billed amounts by project or line item, with separate totals for each currency. |
 | Audit organization keys | `openai admin audit` | Keys the API identifies as having inactive owners. The report identifies incomplete checks. |
 
 An administrator cannot accept another person's invitation through these commands.
@@ -74,7 +100,7 @@ openai costs report --since 30d --group-by project
 
 Use `--format json` for structured data or `--export csv` for a spreadsheet.
 For a repeatable comparison, use the same explicit `--from` and exclusive `--to` dates for both reports.
-Usage measures have different units. Cost totals are grouped by project and currency.
+Usage measures have different units. Costs default to project totals. Use `openai costs report --since 30d --group-by line-item` for billing line items.
 See [usage reports](usage-reports.md) and [cost reports](cost-reports.md) for fields and supported groupings.
 
 ## Audit organization keys

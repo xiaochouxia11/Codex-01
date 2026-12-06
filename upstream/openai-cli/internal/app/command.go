@@ -72,8 +72,7 @@ func ConfigureCommand(root *cli.Command) {
 			PrepareRequest:        prepareAdminRead,
 		}))
 	}
-	registerAdminSetup(root)
-	admin.ConfigureCredentials(root)
+	adminPolicy := registerAdminWorkflows(root)
 	admin.ConfigureProjectLifecycle(root)
 	webhooks.Configure(root, webhookCommandOptions())
 	describeAgentsCommands(root)
@@ -93,6 +92,7 @@ func ConfigureCommand(root *cli.Command) {
 	registerLimitsCommands(root)
 	localcommands.ConfigureTasks(root)
 	admin.RegisterOrganizationAudit(root, GetDefaultRequestOptions, prepareAdminRead)
+	admin.RegisterOrgCommands(root, adminPolicy)
 	registerAudioCommands(root)
 	filecommands.Configure(root)
 	configureVectorStoreWorkspace(root)
