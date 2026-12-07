@@ -26,8 +26,8 @@ import (
 	"github.com/openai/openai-go/v3"
 )
 
-// imagePickerOptions configures the interactive image settings.
 type imagePickerOptions struct {
+	connection    imagePickerConnection
 	editScope     string
 	accountModels func() tea.Cmd
 	Prompt        string
@@ -42,12 +42,12 @@ type imagePickerOptions struct {
 	printCommand func(string) error
 }
 
-// imagePickerResult contains arguments for the existing images generate command.
 // The picker itself never makes API requests or writes image files.
 type imagePickerResult struct {
-	Args      []string
-	Canceled  bool
-	PrintOnly bool
+	connection imagePickerConnection
+	Args       []string
+	Canceled   bool
+	PrintOnly  bool
 	// ExitCode preserves external signal status after terminal cleanup.
 	ExitCode   int
 	settings   imagePickerSettings
@@ -280,6 +280,7 @@ type imagePickerSettings struct {
 }
 
 type imagePicker struct {
+	connection        imagePickerConnection
 	accountModels     func() tea.Cmd
 	accountPending    bool
 	accountIDs        []string
@@ -322,6 +323,7 @@ type imagePickerRow struct {
 func newImagePicker(options imagePickerOptions) (*imagePicker, error) {
 	m := &imagePicker{
 		accountModels: options.accountModels,
+		connection:    options.connection,
 		settings:      imagePickerSettings{prompt: options.Prompt, model: defaultSavedImageModel, size: "1024x1024", quality: "auto", background: "auto", format: "png", count: "1"},
 		page:          "settings", focus: "prompt", color: true, dark: cliterminal.DarkBackground(os.Getenv("COLORFGBG")), profile: colorprofile.TrueColor,
 		draft: []rune(options.Prompt), cursor: len([]rune(options.Prompt)),
@@ -762,9 +764,11 @@ func (m *imagePicker) activate(row imagePickerRow) tea.Cmd {
 	case "more":
 		m.page, m.selected = "more", 0
 	case "generate", "print":
-		if row.id == "print" && cliterminal.ShellQuoter(m.shell) == nil {
-			m.setNote(imagePickerUnsupportedShell, imageWarning)
-			return nil
+		if row.id == "print" {
+			if why := m.connection.unavailable(m.shell); why != "" {
+				m.setNote(why, imageWarning)
+				return nil
+			}
 		}
 		if m.validPrompt() {
 			return m.submitWithFolder(row.id == "print")

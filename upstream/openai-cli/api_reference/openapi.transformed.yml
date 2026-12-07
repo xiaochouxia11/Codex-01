@@ -44951,6 +44951,8 @@ components:
         properties:
           access_programs:
             $ref: '#/components/schemas/AccessProgramsParam'
+          image:
+            $ref: '#/components/schemas/ImageOptionsParam'
           prompt_cache_options:
             $ref: '#/components/schemas/ResponsePromptCacheOptionsParam'
           service_tier:
@@ -62182,9 +62184,6 @@ components:
             x-stainless-const: true
         truncation:
           $ref: '#/components/schemas/RealtimeTruncation'
-        prompt:
-          deprecated: true
-          $ref: '#/components/schemas/Prompt'
       required:
       - type
     RealtimeSessionCreateResponse:
@@ -63957,6 +63956,8 @@ components:
       - $ref: '#/components/schemas/ResponseProperties'
       - type: object
         properties:
+          image:
+            $ref: '#/components/schemas/ResolvedImageOptions'
           service_tier:
             $ref: '#/components/schemas/ServiceTierResponses'
           truncation:
@@ -66255,9 +66256,6 @@ components:
           $ref: '#/components/schemas/ToolsArray'
         tool_choice:
           $ref: '#/components/schemas/ToolChoiceParam'
-        prompt:
-          deprecated: true
-          $ref: '#/components/schemas/Prompt'
     ResponseQueuedEvent:
       type: object
       title: ResponseQueuedEvent
@@ -79722,6 +79720,21 @@ components:
       type: object
       required: []
       description: Domain-specific access programs to use for this request.
+    ImageContextCompression:
+      type: string
+      enum:
+      - auto
+      - enabled
+      - disabled
+    ImageOptionsParam:
+      properties:
+        context_compression:
+          $ref: '#/components/schemas/ImageContextCompression'
+          description: Controls image context optimization. Defaults to `auto`, which uses the model, transport, and input to select a policy. Use `enabled` to require compression support or `disabled` to turn it off.
+      additionalProperties: false
+      type: object
+      required: []
+      description: Request level image options.
     ResponsePromptCacheOptionsParam:
       properties:
         ttl:
@@ -79778,6 +79791,19 @@ components:
       type: object
       required:
       - type
+    ResolvedImageContextCompressionEnum:
+      type: string
+      enum:
+      - enabled
+      - disabled
+    ResolvedImageOptions:
+      properties:
+        context_compression:
+          $ref: '#/components/schemas/ResolvedImageContextCompressionEnum'
+          description: Effective image context optimization policy.
+      type: object
+      required:
+      - context_compression
     AccessProgramsBody:
       properties:
         cyber:
@@ -81600,6 +81626,9 @@ components:
               A system (or developer) message inserted into the model's context.
               When used along with `previous_response_id`, the instructions from a previous response will not be carried over to the next response. This makes it simple to swap out system (or developer) messages in new responses.
           - type: 'null'
+        image:
+          $ref: '#/components/schemas/ImageOptionsParam'
+          description: Request level image options.
         prompt_cache_key:
           anyOf:
           - type: string
@@ -81663,6 +81692,8 @@ components:
       - $ref: '#/components/schemas/CustomToolCallOutput'
     CompactResource:
       properties:
+        image:
+          $ref: '#/components/schemas/ResolvedImageOptions'
         id:
           type: string
           description: The unique identifier for the compacted response.
@@ -102682,9 +102713,6 @@ components:
           $ref: '#/components/schemas/BetaToolsArray'
         tool_choice:
           $ref: '#/components/schemas/BetaToolChoiceParam'
-        prompt:
-          deprecated: true
-          $ref: '#/components/schemas/BetaPrompt'
     BetaPrompt:
       anyOf:
       - type: object
