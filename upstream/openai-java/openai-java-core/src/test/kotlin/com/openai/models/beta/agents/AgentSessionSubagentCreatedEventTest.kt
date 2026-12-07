@@ -25,14 +25,29 @@ internal class AgentSessionSubagentCreatedEventTest {
                         .parentAgentId("parent_agent_id")
                         .sessionId("session_id")
                         .status(Subagent.Status.ACTIVE)
+                        .usage(
+                            TokenUsage.builder()
+                                .inputTokens(0L)
+                                .inputTokensDetails(
+                                    TokenUsage.InputTokensDetails.builder().cachedTokens(0L).build()
+                                )
+                                .outputTokens(0L)
+                                .outputTokensDetails(
+                                    TokenUsage.OutputTokensDetails.builder()
+                                        .reasoningTokens(0L)
+                                        .build()
+                                )
+                                .totalTokens(0L)
+                                .build()
+                        )
                         .build()
                 )
                 .obfuscation("obfuscation")
                 .build()
 
-        assertThat(agentSessionSubagentCreatedEvent.eventId()).isEqualTo("event_id")
+        assertThat(agentSessionSubagentCreatedEvent.eventId()).contains("event_id")
         assertThat(agentSessionSubagentCreatedEvent.subagent())
-            .isEqualTo(
+            .contains(
                 Subagent.builder()
                     .id("id")
                     .closedAt(0L)
@@ -43,6 +58,19 @@ internal class AgentSessionSubagentCreatedEventTest {
                     .parentAgentId("parent_agent_id")
                     .sessionId("session_id")
                     .status(Subagent.Status.ACTIVE)
+                    .usage(
+                        TokenUsage.builder()
+                            .inputTokens(0L)
+                            .inputTokensDetails(
+                                TokenUsage.InputTokensDetails.builder().cachedTokens(0L).build()
+                            )
+                            .outputTokens(0L)
+                            .outputTokensDetails(
+                                TokenUsage.OutputTokensDetails.builder().reasoningTokens(0L).build()
+                            )
+                            .totalTokens(0L)
+                            .build()
+                    )
                     .build()
             )
         assertThat(agentSessionSubagentCreatedEvent.obfuscation()).contains("obfuscation")

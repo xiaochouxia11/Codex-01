@@ -28,7 +28,7 @@ internal class ImageServiceAsyncTest {
             imageServiceAsync.createVariation(
                 ImageCreateVariationParams.builder()
                     .image("Example data".byteInputStream())
-                    .model(ImageModel.GPT_IMAGE_1_5)
+                    .model(ImageModel.GPT_IMAGE_2)
                     .n(1L)
                     .responseFormat(ImageCreateVariationParams.ResponseFormat.URL)
                     .size(ImageCreateVariationParams.Size._1024X1024)
@@ -63,6 +63,7 @@ internal class ImageServiceAsyncTest {
                     .markup("Example data".byteInputStream())
                     .mask("Example data".byteInputStream())
                     .model(ImageModel.GPT_IMAGE_2_6_FLARE)
+                    .moderation(ImageEditParams.Moderation.AUTO)
                     .n(1L)
                     .outputCompression(100L)
                     .outputFormat(ImageEditParams.OutputFormat.PNG)
