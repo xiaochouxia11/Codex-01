@@ -26,6 +26,9 @@ impl App {
     }
 
     pub(super) fn overlay_owns_input(&self) -> bool {
+        if self.dot_overlay_has_input_view() {
+            return false;
+        }
         self.overlay.is_some()
     }
 
@@ -335,6 +338,9 @@ impl App {
         use crate::keymap::KeymapContext;
         use crate::keymap::KeymapContextSet;
 
+        if self.dot_overlay_has_input_view() {
+            return self.chat_widget.keymap_contexts();
+        }
         if let Some(overlay) = &self.overlay {
             let contexts = match overlay.input_transcript() {
                 Some(view) if view.is_search_editing() => {
@@ -641,10 +647,19 @@ impl App {
                 && (modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT)
                 && let Some(thread_id) = self.current_displayed_thread_id()
             {
-                if self.chat_widget.is_archived_view()
-                    && let Err(error) = app_server.thread_unarchive(thread_id).await
-                    && !crate::app_server_session::is_active_writer_error(&error)
-                {
+                if !self.chat_widget.is_archived_view() {
+                    archived_thread::resume_displayed_thread(self, tui, app_server, thread_id)
+                        .await;
+                    return;
+                }
+                if let Err(error) = app_server.thread_unarchive(thread_id).await {
+                    if app_server.thread_params_mode() != crate::ThreadParamsMode::Cloud
+                        && crate::app_server_session::is_active_writer_error(&error)
+                    {
+                        archived_thread::resume_displayed_thread(self, tui, app_server, thread_id)
+                            .await;
+                        return;
+                    }
                     // Another client may have restored it before its notification arrived.
                     let already_unarchived = error.chain().any(|cause| {
                         cause.to_string().contains(&format!(
@@ -656,11 +671,11 @@ impl App {
                         .is_ok();
                     if !already_unarchived {
                         self.chat_widget
-                            .add_error_message(format!("Failed to unarchive thread: {error}"));
+                            .add_error_message(format!("Failed to unarchive thread: {error:#}"));
                         return;
                     }
                 }
-                archived_thread::resume_displayed_thread(self, tui, app_server, thread_id).await;
+                archived_thread::resume_after_unarchive(self, tui, app_server, thread_id).await;
                 return;
             }
         }

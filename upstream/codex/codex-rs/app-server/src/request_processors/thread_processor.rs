@@ -616,6 +616,7 @@ impl ThreadRequestProcessor {
         initial_config_warnings: Vec<ConfigWarningNotification>,
         sample_responses: Arc<crate::thread_sample::SampleResponseRegistry>,
     ) -> Self {
+        crate::turn_metadata::TurnCache::start(config.sqlite_config(), &thread_store);
         Self {
             auth_manager,
             thread_manager,
@@ -6764,6 +6765,7 @@ fn stored_turn_to_api_turn(
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Turn {
         id: turn.turn_id,
+        client_turn_id: turn.client_turn_id,
         root_turn_id: turn.root_turn_id,
         items,
         items_view,

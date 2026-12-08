@@ -945,7 +945,7 @@ impl AppServerSession {
         matches!(&self.request_handle, AppServerRequestHandle::InProcess(_))
     }
 
-    pub(crate) async fn model_preview_permissions(
+    pub(crate) async fn live_thread_permissions(
         &self,
         source: ThreadId,
     ) -> Result<Option<codex_app_server_client::ThreadPermissions>> {
@@ -5675,6 +5675,7 @@ mod tests {
                 name: None,
                 turns: vec![Turn {
                     id: "turn-1".to_string(),
+                    client_turn_id: None,
                     root_turn_id: None,
                     items_view: codex_app_server_protocol::TurnItemsView::Full,
                     items: vec![

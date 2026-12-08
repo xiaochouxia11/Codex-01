@@ -305,6 +305,7 @@ fn thread_links_navigate_and_missing_threads_preserve_the_draft() -> Result<()> 
                     "grandchild",
                     "grandchild v1",
                     "archived",
+                    "archived search result",
                     "archived child",
                     "archived tree",
                     "archived tree v2",
@@ -437,14 +438,39 @@ fn thread_links_navigate_and_missing_threads_preserve_the_draft() -> Result<()> 
             while events.try_recv().is_ok() {}
         }
 
-        app.open_url_in_browser(format!("codex://threads/{target}"));
-        let event = events.try_recv()?;
-        assert_matches!(&event, AppEvent::OpenThreadLink { thread_id } if *thread_id == target);
+        if scenario == "child" {
+            // Restore a Tab-queued follow-up when the link passes through its parent.
+            app.app_server_backend_id = Some(app_server.backend_id());
+            app.app_event_tx = AppEventSender::for_app(app.app_event_tx.app_event_tx.clone());
+            let action = crate::bottom_pane::QueuedInputAction::Plain;
+            app.chat_widget.queue_user_message_with_options("For parent".into(), action, Vec::new());
+            let input = app.chat_widget.capture_thread_input_state().unwrap();
+            app.agents_overview.input_states.insert(root, input);
+        }
+        let event = if scenario == "archived search result" {
+            // Search sees the archive while the displayed writer snapshot still lacks its history.
+            let session = test_thread_session(target, app.config.cwd.to_path_buf());
+            app.enqueue_primary_thread_session(session, Vec::new()).await?;
+            archived_thread::show_read_only_thread(&mut app, target, crate::chatwidget::ReadOnlyThread::ExternalWriter);
+            app.backend_registry.observe(app_server.backend_id(), target);
+            app.threads.overview.archived_threads.insert(target);
+            AppEvent::SelectAgentsOverviewThread { thread_id: target }
+        } else {
+            app.open_url_in_browser(format!("codex://threads/{target}"));
+            let event = events.try_recv()?;
+            assert_matches!(&event, AppEvent::OpenThreadLink { thread_id } if *thread_id == target);
+            event
+        };
         Box::pin(app.handle_event(&mut tui, &mut app_server, event)).await?;
         assert_eq!(
             (app.primary_thread_id, app.active_thread_id()),
             (Some(root), Some(target))
         );
+        if scenario == "child" {
+            let input = app.snapshot_for_replay(root).await.unwrap().input_state.unwrap();
+            assert!(input.has_unsent_input());
+            assert!(!input.has_unconfirmed_messages());
+        }
         if scenario.starts_with("grandchild") {
             let intermediate = intermediate.expect("grandchild has an intermediate parent");
             assert_eq!(
@@ -511,6 +537,10 @@ fn thread_links_navigate_and_missing_threads_preserve_the_draft() -> Result<()> 
             );
             Box::pin(app.select_agent_thread(&mut tui, &mut app_server, target)).await?;
         }
+        if scenario == "archived search result" {
+            let snapshot = app.snapshot_for_replay(target).await.unwrap();
+            assert!(serde_json::to_string(&snapshot.turns)?.contains("Linked conversation"));
+        }
         if scenario.starts_with("archived") {
             assert!(app.chat_widget.is_archived_view());
             insta::allow_duplicates! {
@@ -537,6 +567,13 @@ fn thread_links_navigate_and_missing_threads_preserve_the_draft() -> Result<()> 
             Box::pin(app.handle_key_event(&mut tui, &mut app_server, KeyCode::Char('u').into()))
                 .await;
             assert!(!app.chat_widget.is_archived_view());
+            if scenario == "archived search result" {
+                // Both caches missed the restore. Enter must still find the live conversation.
+                app.threads.overview.archived_threads.insert(target);
+                archived_thread::show_read_only_thread(&mut app, target, crate::chatwidget::ReadOnlyThread::Archived);
+                Box::pin(app.select_agents_overview_thread(&mut tui, &mut app_server, target)).await?;
+                assert!(!app.chat_widget.is_read_only_view());
+            }
             if scenario.starts_with("archived tree") {
                 assert!(
                     Box::pin(app_server.resume_thread(

@@ -534,6 +534,9 @@ pub struct ModelInfo {
     /// Select structured ALL_TOOLS entries; when absent, preserve the runtime feature setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_mode_all_tools_schema: Option<bool>,
+    /// Abbreviate host skill paths when enabled. If absent, use the runtime feature setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compress_skill_paths: Option<bool>,
 }
 
 /// Where model metadata was obtained during local catalog resolution.
@@ -902,6 +905,9 @@ pub struct CollaborationModeMessages {
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
 pub struct AutoReviewMessages {
+    /// When set, synchronous reviews deny at or above this probability (0–10,000 basis points).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_threshold_basis_points: Option<u16>,
     pub policy: Option<CodexCachedStr>,
     pub policy_template: Option<CodexCachedStr>,
     /// Extra developer policy for `node_repl` and `cua_repl` reviews.
@@ -1276,6 +1282,7 @@ mod tests {
             multi_agent_reasoning_effort: None,
             multi_agent_tools_in_code_mode: None,
             code_mode_all_tools_schema: None,
+            compress_skill_paths: None,
         }
     }
     #[test]
@@ -1555,6 +1562,7 @@ mod tests {
         assert_eq!(
             missing_template.auto_review,
             Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: Some("policy".into()),
                 policy_template: None,
                 node_repl_policy: None,
@@ -1565,6 +1573,7 @@ mod tests {
         assert_eq!(
             empty_template.auto_review,
             Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: Some("policy".into()),
                 policy_template: Some("".into()),
                 node_repl_policy: Some("".into()),
@@ -1874,6 +1883,7 @@ mod tests {
                 plan: Some("plan collaboration".into()),
             }),
             auto_review: Some(AutoReviewMessages {
+                deny_threshold_basis_points: None,
                 policy: Some("policy".into()),
                 policy_template: None,
                 node_repl_policy: None,

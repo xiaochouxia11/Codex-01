@@ -75,6 +75,9 @@ mod projectless_tests;
 mod quick_dials_tests;
 #[path = "tests/unavailable_commands_tests.rs"]
 mod unavailable_commands;
+#[path = "tests/view_routing_tests.rs"]
+mod view_routing_tests;
+pub(super) use view_routing_tests::make_routed_test_app;
 
 #[path = "tests/backend_sessions_tests.rs"]
 mod backend_sessions;
@@ -2934,6 +2937,8 @@ fn selected_and_resumed_threads_use_server_capability_for_v1_and_v2_children() -
         .await?;
         app.enqueue_primary_thread_session(root.session, root.turns)
             .await?;
+        app.submit_active_thread_op(&mut app_server, Op::set_thread_name("Review changes".into()))
+            .await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
         for (index, (child_thread_id, multi_agent_version)) in child_thread_ids
             .iter()
@@ -2953,9 +2958,16 @@ fn selected_and_resumed_threads_use_server_capability_for_v1_and_v2_children() -
                 app.threads.agent_navigation.is_parent_owned(child_thread_id),
                 multi_agent_version == MultiAgentVersion::V2
             );
+            let composer = normalize_snapshot_paths(render_bottom_popup(&app.chat_widget, /*width*/ 80));
+            let exit = app
+                .exit_info(ExitReason::UserRequested)
+                .format_exit_messages(/*color_enabled*/ false)
+                .join("\n")
+                .replace(&root_thread_id.to_string(), "ROOT_ID")
+                .replace(&child_thread_id.to_string(), "CHILD_ID");
             assert_app_snapshot!(
                 format!("selected_unloaded_subagent_{multi_agent_version:?}"),
-                normalize_snapshot_paths(render_bottom_popup(&app.chat_widget, /*width*/ 80))
+                format!("{composer}\n\n{exit}")
             );
             let saved_message = format!("Saved work from child-{index}");
             while let Ok(event) = app_event_rx.try_recv() {
@@ -3080,6 +3092,7 @@ fn selected_and_resumed_threads_use_server_capability_for_v1_and_v2_children() -
         )
         .await?;
         while app_event_rx.try_recv().is_ok() {}
+        assert_eq!(app.exit_info(ExitReason::UserRequested).resume_hint, None);
         app.chat_widget
             .restore_user_message_to_composer("direct resume stays view-only".into());
         let draft = app.chat_widget.composer_text_with_pending();
@@ -4021,6 +4034,7 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
 #[tokio::test]
 async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()> {
     let (mut app, mut app_event_rx, mut op_rx) = make_test_app_with_channels().await;
+    app.app_event_tx = AppEventSender::for_app(app.app_event_tx.app_event_tx.clone());
     // Both pane footers should fit the same way on Unix and Windows.
     std::fs::write(
         &app.local_settings.user_config_path,
@@ -10252,6 +10266,7 @@ async fn resizing_empty_transcript_schedules_settled_size_recheck() {
 pub(super) fn test_turn(turn_id: &str, status: TurnStatus, items: Vec<ThreadItemPayload>) -> Turn {
     Turn {
         id: turn_id.to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         items_view: codex_app_server_protocol::TurnItemsView::Full,
         items: items.into_iter().map(ThreadItem::untimed).collect(),
@@ -12076,6 +12091,7 @@ async fn replay_thread_snapshot_replays_turn_history_in_order() {
             turns: vec![
                 Turn {
                     id: "turn-1".to_string(),
+                    client_turn_id: None,
                     root_turn_id: None,
                     items_view: codex_app_server_protocol::TurnItemsView::Full,
                     items: vec![ThreadItem::untimed(ThreadItemPayload::UserMessage {
@@ -12094,6 +12110,7 @@ async fn replay_thread_snapshot_replays_turn_history_in_order() {
                 },
                 Turn {
                     id: "turn-2".to_string(),
+                    client_turn_id: None,
                     root_turn_id: None,
                     items_view: codex_app_server_protocol::TurnItemsView::Full,
                     items: vec![

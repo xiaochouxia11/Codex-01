@@ -200,7 +200,8 @@ impl App {
         self.pending_input_drain.is_none()
             && self.pending_thread_switch_resets == 0
             && (app_event_rx.is_empty()
-                || (!self.backtrack.revert_queued
+                || (!self.chat_widget.has_pending_submission()
+                    && !self.backtrack.revert_queued
                     && !self.config.features.enabled(Feature::TuiMultiBackend)
                     && !self.side_retention_enabled(tui)
                     && self
@@ -364,7 +365,7 @@ impl App {
         }
         let (app_event_tx, mut app_event_rx) = unbounded_channel();
         let saved_openings = super::sidebar_loading::Openings::default();
-        let app_event_tx = AppEventSender::new(app_event_tx);
+        let app_event_tx = AppEventSender::for_app(app_event_tx);
         if let Some(message) = project_config_warning(&config) {
             app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
                 history_cell::StartupWarningsCell::new(vec![message]),
@@ -692,9 +693,7 @@ impl App {
         );
         let mut start_in_agents_overview =
             matches!(&session_selection, SessionSelection::AgentsOverview);
-        let mut read_only_thread = false;
-        let mut provider_error = None;
-        let mut history_notice = None;
+        let mut view = ThreadOpenState::default();
         // Keep post-bootstrap launch choices (e.g. --search) for the initial thread.
         let scoped = initial_permission_config.map(|preset| {
             let mut scoped = Box::new(config.clone());
@@ -825,27 +824,29 @@ impl App {
                     Ok(Ok(resumed)) => Ok(resumed),
                     Ok(Err(err))
                         if !permissions.confirm_preset
-                            && (crate::app_server_session::is_active_writer_error(&err)
-                                || crate::app_server_session::model_provider_error(&err)
-                                    .is_some()) =>
+                            && let Some(restriction) =
+                                ThreadOpenState::from_error(&err, target_session.thread_id)
+                            && (app_server.thread_params_mode()
+                                == crate::ThreadParamsMode::Cloud
+                                || !crate::session_start::is_archived_session_error(
+                                    &err,
+                                    target_session.thread_id,
+                                )) =>
                     {
-                        provider_error = crate::app_server_session::model_provider_error(&err);
-                        read_only_thread = true;
+                        view = restriction;
                         match startup_draft
                             .run_until(
                                 tui,
-                                app_server.read_thread_for_viewing(
+                                crate::boxed_future!(view.read_history(
+                                    &mut app_server,
                                     &config,
                                     &local_settings,
                                     target_session.thread_id,
-                                ),
+                                )),
                             )
                             .await
                         {
-                            Ok(result) => result.map(|(thread, notice)| {
-                                history_notice = notice;
-                                thread
-                            }),
+                            Ok(result) => result,
                             Err(err) => {
                                 return shutdown_on_startup_error(
                                     app_server,
@@ -862,7 +863,7 @@ impl App {
                             .await;
                     }
                 };
-                let resumed = if read_only_thread {
+                let resumed = if !view.is_interactive() {
                     match resumed {
                         Ok(resumed) => Some(resumed),
                         Err(err) => {
@@ -1279,12 +1280,7 @@ See the Codex keymap documentation for supported actions and examples."
             if started.blocks_direct_input {
                 app.mark_primary_thread_parent_owned(thread_id);
             }
-            if let Some(error) = provider_error.clone() {
-                app.chat_widget
-                    .show_provider_error(error, /*rejected_message_id*/ None);
-            } else if read_only_thread {
-                app.chat_widget.show_external_writer_thread();
-            }
+            view.prepare_widget(&mut app.chat_widget);
             match startup_draft
                 .run_until(
                     tui,
@@ -1298,21 +1294,11 @@ See the Codex keymap documentation for supported actions and examples."
                 }
             }
             app.remember_attached_host_project(&app_server);
-            if !read_only_thread && app.scrollback_side_chats_enabled() && resuming_thread {
+            if view.is_interactive() && app.scrollback_side_chats_enabled() && resuming_thread {
                 app.refresh_saved_chats(&app_server, thread_id);
             }
-            if let Some(error) = provider_error {
-                app.chat_widget
-                    .show_provider_error(error, /*rejected_message_id*/ None);
-            } else if read_only_thread {
-                app.ensure_thread_channel(thread_id).mark_external_writer();
-                app.chat_widget.show_external_writer_thread();
-            }
-            if let Some(notice) = history_notice {
-                app.chat_widget
-                    .add_info_message(notice.to_string(), /*hint*/ None);
-            }
-            if !read_only_thread
+            view.apply(&mut app, thread_id);
+            if view.is_interactive()
                 && should_prompt_for_paused_goal_after_startup_resume
                 && let Err(err) = startup_draft
                     .run_until(
@@ -1703,6 +1689,7 @@ See the Codex keymap documentation for supported actions and examples."
                     }
                     Some(event) = app.saved_openings.next_event(&mut app_event_rx) => {
                         let Some(event) = app.accept_backend_completion(event) else { continue };
+                        let Some(event) = app.route_thread_view_event(backends.session_at(displayed_session), event) else { continue };
                         if let AppEvent::ArchiveFinished { backend_id, thread_id, result: Ok(()) } = &event
                             && *backend_id != displayed_owner
                             && let Some(slot) = backends.slot(*backend_id)

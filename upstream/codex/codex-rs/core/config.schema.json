@@ -1156,6 +1156,9 @@
             "guardianv3": {
               "$ref": "#/definitions/FeatureToml_for_GuardianV3ConfigToml"
             },
+            "hide_model_catalog_in_context": {
+              "type": "boolean"
+            },
             "hooks": {
               "type": "boolean"
             },
@@ -1514,6 +1517,9 @@
               "type": "boolean"
             },
             "tui_app_server": {
+              "type": "boolean"
+            },
+            "tui_dots": {
               "type": "boolean"
             },
             "tui_extensions_statusline": {
@@ -3642,6 +3648,10 @@
           "type": "boolean"
         },
         "enabled": {
+          "type": "boolean"
+        },
+        "expose_spawn_agent_environment_ids": {
+          "description": "Adds an optional `environment_ids` argument to `spawn_agent` so the parent can choose which of its execution environments the child inherits. Defaults to false.",
           "type": "boolean"
         },
         "expose_spawn_agent_model_overrides": {
@@ -8705,6 +8715,9 @@
         "guardianv3": {
           "$ref": "#/definitions/FeatureToml_for_GuardianV3ConfigToml"
         },
+        "hide_model_catalog_in_context": {
+          "type": "boolean"
+        },
         "hooks": {
           "type": "boolean"
         },
@@ -9063,6 +9076,9 @@
           "type": "boolean"
         },
         "tui_app_server": {
+          "type": "boolean"
+        },
+        "tui_dots": {
           "type": "boolean"
         },
         "tui_extensions_statusline": {
