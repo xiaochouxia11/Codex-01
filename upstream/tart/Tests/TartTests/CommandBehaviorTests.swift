@@ -178,6 +178,12 @@ final class CommandBehaviorTests: XCTestCase {
     }
   }
 
+  func testRunRejectsSerialWithSerialPath() {
+    XCTAssertThrowsError(try Run.parse(["vm", "--serial", "--serial-path", "/dev/null"])) { error in
+      XCTAssertEqual(Run.message(for: error), "--serial and --serial-path are mutually exclusive")
+    }
+  }
+
   func testNoUSBAccessoriesDoesNotEnableSuspendable() throws {
     try withTemporaryTartHome {
       let vmDir = try VMStorageLocal().create("no-usb-accessories")
@@ -198,6 +204,19 @@ final class CommandBehaviorTests: XCTestCase {
     XCTAssertThrowsError(try Push.parse(["vm", "example.com/org/vm:latest", "--concurrency", "0"]))
     XCTAssertThrowsError(try Push.parse(["vm", "example.com/org/vm:latest", "--chunk-size=-1"]))
     XCTAssertNoThrow(try Push.parse(["vm", "example.com/org/vm:latest", "--chunk-size", "0"]))
+  }
+
+  func testResolveIPWithoutWaitReturnsAfterOneAttempt() async throws {
+    let startedAt = Date()
+    let ip = try await IP.resolveIP(MACAddress(fromString: "00:00:00:00:00:00")!, resolutionStrategy: .dhcp)
+
+    XCTAssertNil(ip)
+    XCTAssertLessThan(Date().timeIntervalSince(startedAt), 1)
+  }
+
+  func testLoginRejectsImproperlyFormattedHostWithoutValidation() {
+    XCTAssertThrowsError(try Login.parse(["--no-validate", "https://ghcr.io"]))
+    XCTAssertNoThrow(try Login.parse(["--no-validate", "ghcr.io"]))
   }
 
   func testCreateRejectsRemoteName() {
@@ -267,6 +286,17 @@ final class CommandBehaviorTests: XCTestCase {
     }
   }
 
+  func testFQNReportsMissingRemoteImage() async throws {
+    try await withTemporaryTartHome {
+      do {
+        try await FQN.parse(["example.com/org/vm:latest"]).run()
+        XCTFail("expected a remote image that isn't cached to be reported as missing")
+      } catch let error as RuntimeError {
+        XCTAssertEqual(error.description, "the specified VM \"example.com/org/vm:latest\" does not exist")
+      }
+    }
+  }
+
   func testClonePruneLimitFromEnvironment() throws {
     let key = "TART_CLONE_PRUNE_LIMIT"
     let previous = ProcessInfo.processInfo.environment[key]
@@ -283,6 +313,11 @@ final class CommandBehaviorTests: XCTestCase {
       XCTAssertThrowsError(try Clone.parse(args).pruneLimitBytes())
       XCTAssertEqual(try Clone.parse(args + ["--prune-limit", "0"]).pruneLimitBytes(), 0)
     }
+  }
+
+  func testPruneRejectsUnsupportedEntries() {
+    XCTAssertThrowsError(try Prune.parse(["--entries", "vm", "--older-than", "7"]))
+    XCTAssertNoThrow(try Prune.parse(["--entries", "vms", "--older-than", "7"]))
   }
 
   func testCloneRejectsExistingDestinationUnlessOverwriteIsRequested() async throws {
@@ -334,6 +369,23 @@ final class CommandBehaviorTests: XCTestCase {
     }
   }
 
+  func testCreateRejectsExistingDestination() async throws {
+    try await withTemporaryTartHome {
+      let destination = try makeStandaloneVM(named: "destination", diskContents: "existing")
+
+      let command = try Create.parseAsRoot(["--linux", "destination"]) as! Create
+
+      do {
+        try await command.run()
+        XCTFail("expected creating over an existing VM to be rejected")
+      } catch let error as ValidationError {
+        XCTAssertEqual(error.message, "VM \"destination\" already exists, use --overwrite to replace it")
+      }
+
+      XCTAssertEqual(try Data(contentsOf: destination.diskURL), Data("existing".utf8))
+    }
+  }
+
   func testRenameRejectsRunningVM() async throws {
     try await withTemporaryTartHome {
       let vmDir = try makeStandaloneVM(named: "vm", diskContents: "vm")
@@ -364,6 +416,30 @@ final class CommandBehaviorTests: XCTestCase {
 
       XCTAssertTrue(try VMStorageLocal().exists("vm"))
       XCTAssertFalse(try VMStorageLocal().exists("renamed"))
+    }
+  }
+
+  func testRejectsEmptyVMName() throws {
+    try withTemporaryTartHome {
+      let source = try makeStandaloneVM(named: "source", diskContents: "source")
+      let other = try makeStandaloneVM(named: "other", diskContents: "other")
+
+      XCTAssertThrowsError(try Create.parse(["--linux", ""]))
+      XCTAssertThrowsError(try Clone.parse(["--overwrite", "source", ""]))
+      XCTAssertThrowsError(try Import.parse(["--overwrite", "source.tvm", ""]))
+      XCTAssertThrowsError(try Rename.parse(["source", ""]))
+      XCTAssertThrowsError(try Set.parse(["", "--cpu", "4"]))
+
+      let storage = try VMStorageLocal()
+      XCTAssertThrowsError(try storage.move("", from: VMDirectory.temporary())) { error in
+        XCTAssertEqual((error as? RuntimeError)?.description, "VM name cannot be empty")
+      }
+      XCTAssertThrowsError(try storage.rename("source", "")) { error in
+        XCTAssertEqual((error as? RuntimeError)?.description, "VM name cannot be empty")
+      }
+
+      XCTAssertEqual(try Data(contentsOf: source.diskURL), Data("source".utf8))
+      XCTAssertEqual(try Data(contentsOf: other.diskURL), Data("other".utf8))
     }
   }
 
