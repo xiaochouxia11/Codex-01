@@ -1,11 +1,17 @@
 ---
 name: prepare-engineering-handoff
-description: Prepare a reproducible CAD and PCB handoff. Rebuild assemblies or studies, check exports, reconcile the BOM and include supplied reports and parts records for review.
+description: Request, receive or return work between CAD, PCB, simulation and test teams. Preserve revisions and open decisions across sessions. Rebuild deliveries, check exports and reconcile the BOM.
 ---
 
 # Prepare an engineering handoff
 
 Identify the recipient, requested decision, revision and variant. Set `PE_PLUGIN` to the installed root, two directories above this skill directory. Keep original sources and failed revisions intact. Package only the files needed and permitted for this recipient.
+
+## Transfer work in progress
+
+Use the [request and return template](../../references/handoffs.md) when another discipline, workstation or session will continue the work. Issue the agreed interface and the evidence needed for a decision. On receipt, check revisions, orientation, limits and dependencies before integrating changes. Return findings, blockers and the next action to the source owner.
+
+For [simulation](../../references/simulation.md), test the instructions in a fresh directory. If the target runtime is unavailable, leave the prepared files, exact next command and unverified steps. Keep evolving notes beside sealed deliveries. Rebuild a delivery only when needed.
 
 ## Preserve the engineering context
 

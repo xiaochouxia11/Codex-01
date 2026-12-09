@@ -13,7 +13,7 @@ The bundled design tools cover CAD and KiCad. [Pip](pip/README.md) shows both in
 | Python CAD | Keep the build123d source, parameters and dependencies. | Generate editable designs, STEP, print meshes and an assembly viewer. Remeasure exports on rebuild. | Edit the source or requirements and build in a fresh directory. |
 | KiCad | Keep the project, libraries and saved board together. | [Wire or route specified connections](circuit-authoring.md), run [native checks and exports](board-design.md) and carry the result into fit and purchasing. Requires KiCad. | Use the schematic and PCB editors for the rest of the design. Save refilled zones and rerun checks. |
 | Altium Designer or another board editor | Bring a [populated STEP](https://www.altium.com/documentation/altium-designer/design-tools-interfacing/mechanical-data-import-export), variant, BOM, placements and native reports. | Measure mechanical fit. Map supplied tables to the [purchasing fields](procurement.md). This package uses files for Designer. | Check rules, connectivity, stack and outputs in the original editor. See [separate Designer preview work](https://github.com/openai/community-plugins/pull/64). |
-| Simulation or a custom calculation | Keep the exact geometry or dataset, mesh or input deck, loads, units, tool version, script and result. | Record the files together and detect later edits. Codex can run a reviewed command when its runtime is available. | Rerun the solver or script after relevant changes. Review assumptions, convergence and acceptance limits. |
+| Simulation or a custom calculation | Keep the exact geometry or dataset, mesh or input deck, loads, units, tool version, script and result. | [Prepare or review the analysis](simulation.md), run it where the solver is available and record the inputs and outputs. | Rerun the solver or script after relevant changes. Review assumptions, convergence and acceptance limits. |
 | PLM and supplier systems | Export item IDs, revisions, variants, quantities and effectivity. Keep drawings, dated offers and original column names. | Map to the parts catalog, reconcile fitted and ordered quantities and prepare a local request for review. | Review substitutions, lifecycle state and changes in PLM. Release, upload and purchase separately with authorization. |
 
 For a live edit outside KiCad, use the owning application or an authorized connector already available in the workspace. Record exactly what it read or changed. This package supplies file exchange for those tools. Keep a portable export for the next engineer. STEP carries shape. Preserve constraints, mates, tolerances and electrical intent in their original sources.
@@ -83,6 +83,18 @@ The original estimate fits the budget. The new one exceeds it by **0.264 mA**. R
 
 The file check executes no supplied code. Matching hashes establish only that the named local files still match your record. They cannot tell if the original export was correct, if you omitted a dependency or if a cloud document has advanced.
 
+## Trace a change through the project
+
+`exchange.py check` compares each record directly with disk. Suppose one record links geometry to a mesh and another links that mesh to a deflection report. Editing the geometry leaves the old mesh and report untouched. The direct check flags the first record. The [impact tool](../tools/impact.py) follows both records using the recorded paths and hashes.
+
+Run `python3 "$PE_PLUGIN/tools/impact.py" "$PROJECT"` at the root containing `inputs/records/`. To preview a change, append `--changed bracket.step` with a project-relative path. Repeat the flag for other inputs. This only reads the project.
+
+- Exit 2 calls for review. Follow each affected record's `reasons` and ordered `chain` back to the change. Resolve ambiguous relationships and unrecorded selections with the source owner.
+- Exit 0 means no recorded impact. Check for omitted dependencies, renamed sources and later cloud revisions separately.
+- Exit 1 indicates an error. Inspect the records before relying on the results.
+
+Keep the previous evidence. For each affected decision, rerun the work, compare the original measurement with a new limit or document why the earlier result still applies. [Return the decision](handoffs.md) with its supporting comparison.
+
 ## Bring a simulation back into the design
 
 Suppose a bracket changes thickness and the last deflection report still looks plausible. Keep the released geometry, mesh settings, material properties, contacts, supports, load case and solver version with the report. Identify the point, axis and load at which deflection matters.
@@ -97,9 +109,7 @@ python3 "$PE_PLUGIN/scripts/exchange.py" record . bracket-b \
   --output displacement.csv --output report.pdf
 ```
 
-Run `exchange.py check .` after an edit. The check follows the files listed in each record. If you record geometry → mesh and mesh → displacement separately, changing the geometry flags the first record. The second can still match until the mesh changes. Include the upstream geometry in the final record or review downstream results explicitly.
-
-Rebuild the affected mesh, rerun the load case and compare displacement under mesh refinement. Check the result against a hand estimate or measured displacement at the same point and load. Record discrepancies, assumptions and the version of the extraction script. A stress plot by itself cannot answer a deflection requirement.
+After an edit, [trace the change](#trace-a-change-through-the-project). If the bracket thickness changed, rebuild the affected mesh, rerun the load case and compare displacement under mesh refinement. Check the result against a hand estimate or measured displacement at the same point and load. Record discrepancies, assumptions and the version of the extraction script. A stress plot by itself cannot answer a deflection requirement.
 
 ## Put the right files in the delivery
 

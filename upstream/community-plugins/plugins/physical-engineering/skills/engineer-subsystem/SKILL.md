@@ -1,6 +1,6 @@
 ---
 name: engineer-subsystem
-description: Design or revise hardware across mechanical CAD and PCB layout. Start with a brief, existing native project or STEP models. Use for editable parts, assemblies, KiCad circuits and measured fit.
+description: Design or revise hardware across CAD, KiCad PCB layout and simulation. Use existing native projects, build editable parts and assemblies, test interfaces and act on analysis findings.
 ---
 
 # Engineer a subsystem
@@ -11,6 +11,8 @@ Set `PE_PLUGIN` to the installed root, two directories above this skill director
 
 ## Choose the shortest useful path
 
+- **Incoming work.** Read the [handoff](../../references/handoffs.md). Confirm the shared revision, what stays fixed and which native feature you own. Reconcile proposed changes before combining exports. Return the revised interface and evidence to the requester.
+- **Simulation.** Follow the [analysis workflow](../../references/simulation.md). Reuse the project's model or author the smallest editable experiment that answers the question. Match solver inputs to the installed parts and signals. Use the findings to revise the owning source and repeat the original check.
 - **Existing hardware files.** Follow the [exchange guide](../../references/tool-exchange.md). Respect the requested editor. Use available authorized native tools, or ask for the specific saved revision and exports needed. For FreeCAD, Onshape, Altium Designer and other editors, the packaged fit path takes solid STEP. Preserve native history, configuration and installation datums. Never imply a change to an external document from a local export.
 - **Fit only.** Inspect unfamiliar exports with `engineering.py inspect-step FILE`. Resolve incomplete models with the owning designer. Use [assembly-fit](../../references/fit.md) on the two installed solids with an explicit clearance requirement. Save the measured gap, closest points and any interference. No assembly recipe is required.
 - **A board.** Use [KiCad circuit tools](../../references/circuit-authoring.md) for supported wiring and explicit routes. Keep the placed and routed revisions. [Check and export](../../references/board-design.md) using matching native tools. For other editors preserve native reports and supplied files. A purchased module can enter directly through its drawing and model.

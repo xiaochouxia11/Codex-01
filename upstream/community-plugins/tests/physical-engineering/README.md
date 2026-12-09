@@ -9,7 +9,9 @@ export PE_PYTHON="$PE_RUNTIME/bin/python"
 npm run test:physical-engineering
 ```
 
-To rebuild the [Lantern 65 interactive review](../../docs/media/physical-engineering/lantern-65/README.md) and the adjacent `frame-comparison.svg`, use the same environment. The builder reads the pinned public design kit and presenter prompts. It requires no KiCad installation, web service or supplier account.
+The [Lantern 65 Studio exercise](../../docs/media/physical-engineering/lantern-65-studio/README.md) uses the December 7 Rev A design. The suite measures three actual laminates against the frame and rescores both sets of recorded motion measurements. Solver diagnostics remain separate from these offline checks.
+
+To rebuild the [archived November Lantern 65 interactive review](../../docs/media/physical-engineering/lantern-65/README.md) and the adjacent `frame-comparison.svg`, use the same environment. The builder reads the pinned public design kit and presenter prompts. It requires no KiCad installation, web service or supplier account.
 
 ```sh
 (
@@ -33,6 +35,21 @@ real BRep geometry, exports and re-reads STEP/STL, and runs the delivered
 reproduction with independent CAD state. That automated reproduction uses the
 prepared test runtime. It does not establish a fresh dependency installation or
 prove that an installed Codex session loaded the skills and CAD tools.
+
+## Simulation and revision handoffs
+
+The master checks revision impact, relocated evidence, scoring and missing runtimes without installing any solver. To exercise native diagnostics, export the absolute path of one or both separate interpreters before running `npm run test:physical-engineering`.
+
+- Set `PE_MUJOCO_PYTHON` to the [MuJoCo environment](../../plugins/physical-engineering/references/simulation/mujoco.md) executable.
+- On an approved RTX host, set `PE_ISAAC_PYTHON` to the [Isaac Sim launcher](../../plugins/physical-engineering/references/simulation/isaac-sim.md). The test starts headless Kit, exercises PhysX and checks two rendered frames. Allow up to ten minutes.
+
+An unset variable skips that native test. A failed invocation with a configured launcher fails the test. On a solver host without the CAD environment, run just these checks from the repository root with Python 3.10 or later.
+
+```sh
+python3 -B -m unittest discover -s tests/physical-engineering/integration -p test_simulation_probes.py -v
+```
+
+For persistent logs and images, use the diagnostic commands in the linked guides with new output directories. Record exits and inspect the measured vectors and frames. Follow the [clean-session qualification](support/simulation/qualification.md) to test an actual project and a second recipient.
 
 ## Pip, the CAD and PCB walkthrough
 

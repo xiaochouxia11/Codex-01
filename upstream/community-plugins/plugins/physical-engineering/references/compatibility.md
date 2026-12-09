@@ -1,6 +1,6 @@
 # Compatibility and qualification
 
-Physical Engineering `0.4.1-preview.6` ships three Codex skills and local command-line tools. Choose dependencies by task. The [exchange guide](tool-exchange.md) lists the files to bring from each editor.
+Physical Engineering `0.5.0-preview.1` ships three Codex skills and local command-line tools. Choose dependencies by task. The [exchange guide](tool-exchange.md) lists the files to bring from each editor.
 
 | Task | Requirements | What the checks establish |
 | --- | --- | --- |
@@ -8,6 +8,9 @@ Physical Engineering `0.4.1-preview.6` ships three Codex skills and local comman
 | Measure STEP fit, build parts and rebuild assemblies | Tested on macOS arm64 with Python 3.14 and a runtime prepared by uv | Measurements on the supplied solid geometry in the declared pose. Check missing bodies, units and tolerances. |
 | Author or verify native KiCad work | Separate KiCad installation. See [board checks](board-design.md) and [circuit commands](circuit-authoring.md). | The native CI run uses KiCad 9.0.2 and matching stock libraries. Review results on other versions. Explicit signal paths and the saved board are checked within the documented command limits. |
 | Exchange files with other CAD, ECAD, PLM or analysis tools | Selected exports and access to the owning tool for native edits | The package can check local solids, mapped tables and file records. No live sync, native round trip or solver qualification is implied. |
+| Trace downstream effects | Python standard library and [exchange records](tool-exchange.md#trace-a-change-through-the-project) | Lists recorded work that needs review, including unchanged intermediates. Check unrecorded dependencies separately. |
+| [MuJoCo diagnostic](simulation/mujoco.md) | Separate Python 3.12 environment with MuJoCo 3.8.0 and NumPy 2.2.1. Exercised on macOS arm64. | Checks center and off-center force response on a free body. Each project model needs its own checks. |
+| [Isaac Sim diagnostic](simulation/isaac-sim.md) | Tested with NVIDIA’s Isaac Sim 6.2.0 Linux container on a Brev RTX A6000 and driver 595.91.07. | The CPU PhysX force cases and two RTX frames passed. Repeat the diagnostic on the target host and verify project physics separately. |
 | Run repository tests | Node.js 22.19 or later, prepared CAD runtime and test dependencies | The master job runs Node 22.19, 24 and 26 sequentially. Native KiCad and full replay coverage run on the configured first pass. Read skips for each run. |
 
 The CAD runtime pins Text-to-CAD `cad` and `cad-server` 0.10.3, build123d 0.13 and OCP 8.0. See [dependency pins](../scripts/requirements.txt). The inspected Text-to-CAD source revision was `4d42cb0bd9a61b46254bc8cf9bd9ae1f45c3295b`. Each build records runtime versions. The assembly viewer is included in the delivery. The optional [Text-to-CAD editor tools](https://github.com/earthtojake/text-to-cad/blob/v0.10.3/docs/install.md) have separate setup instructions.

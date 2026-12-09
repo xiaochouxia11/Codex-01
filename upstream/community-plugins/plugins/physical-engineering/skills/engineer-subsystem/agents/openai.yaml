@@ -1,6 +1,6 @@
 interface:
   display_name: "Engineer a Subsystem"
-  short_description: "Design around existing CAD, boards and parts"
-  default_prompt: "Use $engineer-subsystem to design around my existing parts. Keep editable sources, measure the interfaces and show revisions."
+  short_description: "Design and simulate parts and boards together"
+  default_prompt: "Use $engineer-subsystem to revise the enclosure around my PCB and simulate whether the connector is accessible."
 policy:
   allow_implicit_invocation: true

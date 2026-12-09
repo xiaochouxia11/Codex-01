@@ -1,7 +1,7 @@
 {
   "name": "physical-engineering",
-  "version": "0.4.1-preview.6",
-  "description": "Design mechanical parts and KiCad boards together in Codex. Check fit and motion, inspect collisions and rebuild assemblies with an editable bill of materials.",
+  "version": "0.5.0-preview.1",
+  "description": "Design CAD parts and KiCad boards, check fit and motion, and trace design changes through simulations and engineering handoffs.",
   "author": {
     "name": "Tony Loehr",
     "url": "https://github.com/tonyloehr"
@@ -22,13 +22,16 @@
     "step",
     "ecad",
     "design-verification",
-    "procurement"
+    "procurement",
+    "simulation",
+    "mujoco",
+    "isaac-sim"
   ],
   "skills": "./skills/",
   "interface": {
     "displayName": "Physical Engineering",
-    "shortDescription": "Design parts and KiCad boards",
-    "longDescription": "Start with a brief or an existing design. Build editable CAD, wire and route KiCad circuits, then check the populated board in the assembly. Measure clearance through motion, inspect collisions and compare revisions. Deliver the sources, printable parts, fabrication files, an exploded view and a bill of materials. Bring STEP exports from other editors.",
+    "shortDescription": "Connect CAD, PCB and simulation",
+    "longDescription": "Build editable CAD and KiCad designs, measure fit and trace changes through exports and analyses. Prepare a simulation in your project, check the results independently and hand the next engineer a reproducible design decision. Optional MuJoCo and experimental Isaac Sim diagnostics use separate installations.",
     "developerName": "Tony Loehr",
     "category": "Developer Tools",
     "websiteURL": "https://github.com/openai/community-plugins",
@@ -40,9 +43,9 @@
     "logo": "./assets/icon.svg",
     "composerIcon": "./assets/icon.svg",
     "defaultPrompt": [
-      "Use $engineer-subsystem to design around my existing parts. Keep editable sources, measure the interfaces and show revisions.",
-      "Use $verify-engineering-design to check the fit of my CAD and PCB exports. Flag stale reports and missing models.",
-      "Use $prepare-engineering-handoff to rebuild the assembly, reconcile the BOM and link each result to its source revision."
+      "Use $engineer-subsystem to revise the enclosure around my PCB and simulate whether the connector is accessible.",
+      "Use $verify-engineering-design to compare Lantern 65 Studio’s MuJoCo and Isaac Sim data. Did both recover within 0.90 s?",
+      "Use $prepare-engineering-handoff to give mechanical the board revision, fit limits and evidence needed to approve the cover."
     ]
   }
 }
