@@ -218,12 +218,16 @@ impl ThreadEventStore {
     }
 
     pub(super) fn rebase_buffer_after_session_refresh(&mut self) {
+        self.rebase_buffer(Self::event_survives_session_refresh);
+    }
+
+    pub(super) fn rebase_buffer(&mut self, keep: impl FnMut(&mut ThreadBufferedEvent) -> bool) {
         self.buffer_truncated = false;
         let tail = self
             .attachment_prefix
             .take()
             .map(|prefix| self.buffer.split_off(prefix.min(self.buffer.len())));
-        self.buffer.retain_mut(Self::event_survives_session_refresh);
+        self.buffer.retain_mut(keep);
         self.buffered_agent_message_delta_bytes = 0;
         if let Some(tail) = tail {
             // Status broadcasts can predate the subscription. Only replay the latest
@@ -486,11 +490,16 @@ impl ThreadEventStore {
 
     /// A continuous attachment's snapshot ends exactly where the unread events
     /// begin. A new history page may be ahead of or behind that boundary.
+    pub(super) fn can_resume_parked_turn(&mut self, session: &ThreadSessionState) -> bool {
+        self.poll_cloud_turn();
+        !session.read_only_history && !self.buffer_truncated && self.active_turn_id().is_some()
+    }
+
     pub(super) fn resume_parked_turn(
         &mut self,
         session: &ThreadSessionState,
     ) -> Option<ThreadEventSnapshot> {
-        if session.read_only_history || self.buffer_truncated || self.active_turn_id().is_none() {
+        if !self.can_resume_parked_turn(session) {
             return None;
         }
         self.session = Some(session.clone());

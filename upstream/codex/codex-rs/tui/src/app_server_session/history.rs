@@ -21,10 +21,10 @@ use codex_app_server_protocol::ThreadItemsListResponse;
 use codex_app_server_protocol::ThreadRevertParams;
 use codex_app_server_protocol::ThreadRevertResponse;
 use codex_app_server_protocol::ThreadTurnsListParams;
-use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol::TurnsPage;
 use codex_protocol::ThreadId;
 use color_eyre::eyre::Result;
 use color_eyre::eyre::WrapErr;
@@ -194,6 +194,8 @@ pub(crate) struct ThreadHistoryPagination {
     seen_turn_cursors: HashSet<String>,
     seen_item_cursors: HashSet<String>,
     loading_older: bool,
+    /// Completed response for the current cursor awaiting projection in its conversation.
+    deferred_page: Option<Result<ThreadItemsListResponse, String>>,
     incomplete: bool,
 }
 
@@ -284,6 +286,7 @@ impl AppServerSession {
             );
         } else if let Some(page) = self.history_pagination.get_mut(&thread_id) {
             page.loading_older = false;
+            page.deferred_page = None;
         }
         Ok(())
     }
@@ -373,8 +376,29 @@ impl AppServerSession {
             return None;
         }
         let cursor = page.next_item_cursor.clone()?;
+        page.deferred_page = None;
         page.loading_older = true;
         Some(cursor)
+    }
+
+    pub(crate) fn defer_history_page(
+        &mut self,
+        id: ThreadId,
+        result: Result<ThreadItemsListResponse, String>,
+    ) {
+        if let Some(page) = self.history_pagination.get_mut(&id) {
+            page.loading_older = false;
+            page.deferred_page = Some(result);
+        }
+    }
+
+    pub(crate) fn take_deferred_history_page(
+        &mut self,
+        id: ThreadId,
+    ) -> Option<(String, Result<ThreadItemsListResponse, String>)> {
+        let result = self.history_pagination.get_mut(&id)?.deferred_page.take()?;
+        let cursor = self.begin_older_history_page(id)?;
+        Some((cursor, result))
     }
 
     /// Match a completion to the page still pending for this thread, before interpreting its result.
@@ -492,7 +516,7 @@ impl AppServerSession {
         thread_id: ThreadId,
         cursor: Option<String>,
         limit: u32,
-    ) -> impl Future<Output = Result<ThreadTurnsListResponse>> + use<> {
+    ) -> impl Future<Output = Result<TurnsPage>> + use<> {
         let request_id = self.next_request_id();
         let handle = self.request_handle();
         async move {
@@ -773,8 +797,8 @@ impl AppServerSession {
 
 async fn join_initial_pages(
     items: impl Future<Output = Result<ThreadItemsListResponse>>,
-    turns: impl Future<Output = Result<ThreadTurnsListResponse>>,
-) -> Result<(ThreadItemsListResponse, ThreadTurnsListResponse)> {
+    turns: impl Future<Output = Result<TurnsPage>>,
+) -> Result<(ThreadItemsListResponse, TurnsPage)> {
     use codex_app_server_client::PreparedResumeEnded;
     use codex_app_server_client::TypedRequestError;
 

@@ -97,11 +97,15 @@ fn standalone_tool_audio_transcripts_preserve_the_tool_namespace() {
             "type": "function_call_output",
             "name": "recording",
             "namespace": namespace,
-            "output": [{"type": "input_audio", "file_id": "recording-file"}],
+            "output": [
+                {"type": "input_audio", "audio_url": "data:audio/wav;base64,AA=="},
+                {"type": "input_audio", "file_id": "recording-file"}
+            ],
         }))
         .unwrap(),
         metadata: Some(CodexHarnessMetadata {
             file_audio_transcripts: [("recording-file".to_owned(), Arc::from(transcript))].into(),
+            inline_audio_transcripts: vec![None],
             tool_audio_budget_applied: true,
             ..Default::default()
         }),
@@ -136,9 +140,11 @@ fn tool_audio_evidence_deduplicates_files_and_reports_one_budget_omission() {
         "output": [
             {"type": "input_audio", "file_id": "first"},
             {"type": "input_audio", "file_id": "first"},
+            {"type": "input_audio", "audio_url": "data:audio/wav;base64,AA=="},
             {"type": "input_audio", "file_id": "omitted"},
             {"type": "input_audio", "file_id": "omitted"},
             {"type": "input_audio", "file_id": "also-omitted"},
+            {"type": "input_audio", "audio_url": "data:audio/wav;base64,AQ=="},
             {"type": "input_audio", "file_id": "silent"},
         ],
     }))
@@ -153,6 +159,7 @@ fn tool_audio_evidence_deduplicates_files_and_reports_one_budget_omission() {
         ]
         .into(),
         omitted_tool_audio_transcripts: ["omitted".to_owned(), "also-omitted".to_owned()].into(),
+        inline_audio_transcripts: vec![Some("Inline speech.".into()), None],
         tool_audio_budget_applied: true,
         ..Default::default()
     };
@@ -178,6 +185,7 @@ fn tool_audio_evidence_deduplicates_files_and_reports_one_budget_omission() {
         tool_audio,
         [
             ("recordings", Some("Speech from the first recording.")),
+            ("recordings", Some("Inline speech.")),
             ("recordings", None),
             ("recordings", Some("")),
         ]
@@ -2126,7 +2134,7 @@ fn remove_first_item_removes_matching_call_for_output() {
 
 #[test]
 fn remove_first_item_handles_local_shell_pair() {
-    let items = vec![
+    let [shell, output] = [
         ResponseItem::LocalShellCall {
             encrypted_content: None,
             id: None,
@@ -2150,9 +2158,29 @@ fn remove_first_item_handles_local_shell_pair() {
             internal_chat_message_metadata_passthrough: None,
         },
     ];
-    let mut h = create_history_with_items(items);
+    let mut h = create_history_with_items(vec![shell.clone(), output.clone()]);
     h.remove_first_item();
     assert_eq!(raw_items(&h), vec![]);
+
+    let mut reversed = create_history_with_items(vec![output.clone(), shell.clone()]);
+    reversed.remove_first_item();
+    assert_eq!(raw_items(&reversed), vec![]);
+
+    // A function call takes precedence even if a local shell call has the same ID.
+    let function = ResponseItem::FunctionCall {
+        id: None,
+        status: None,
+        encrypted_content: None,
+        name: "run".to_string(),
+        namespace: None,
+        arguments: "{}".to_string(),
+        call_id: "call-3".to_string(),
+        encrypted_function_args: None,
+        internal_chat_message_metadata_passthrough: None,
+    };
+    let mut collision = create_history_with_items(vec![output, shell.clone(), function]);
+    collision.remove_first_item();
+    assert_eq!(raw_items(&collision), vec![shell]);
 }
 
 #[tokio::test]
