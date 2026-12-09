@@ -1,8 +1,8 @@
 # openai/terraform-provider-openai 同步记录
 
 - 上游：https://github.com/openai/terraform-provider-openai
-- 上游提交：b5367b2da07371eb2eafd4b7a6158b25c0896df3
-- 上游 tree：a2b077867adf2190bbfb7c32a5f22d38f06d0e71
+- 上游提交：8e463150f1e7f92110be8b6aa678ac99d0e42d29
+- 上游 tree：28d69e7055405446159b4ee20a4e402169818e81
 - 目录：upstream/terraform-provider-openai/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。

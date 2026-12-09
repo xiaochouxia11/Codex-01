@@ -13,8 +13,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	openai "github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/option"
+	openai "github.com/openai/openai-go/v4"
+	"github.com/openai/openai-go/v4/option"
 	openaiapi "github.com/openai/terraform-provider-openai/internal/provider/openaiapi"
 	resourcecertificate "github.com/openai/terraform-provider-openai/internal/provider/resources/certificate"
 	resourceexternalkey "github.com/openai/terraform-provider-openai/internal/provider/resources/external_key"
@@ -291,6 +291,10 @@ func (p *OpenAIProvider) Configure(ctx context.Context, req provider.ConfigureRe
 			option.WithHTTPClient(newCredentialAudienceHTTPClient(endpoint)),
 			option.WithAPIKey(apiKey),
 		}
+		// validateAPIBaseURL permits HTTP only for localhost and loopback IPs.
+		if endpoint.Scheme == "http" {
+			options = append(options, option.WithUnsafeAllowHTTP())
+		}
 		if sendPlatformHeaders {
 			if strings.TrimSpace(organization) != "" {
 				options = append(options, option.WithOrganization(organization))
@@ -328,6 +332,7 @@ func (p *OpenAIProvider) Configure(ctx context.Context, req provider.ConfigureRe
 	}
 	resp.DataSourceData = providerData
 	resp.ResourceData = providerData
+	resp.ListResourceData = providerData
 }
 
 func (p *OpenAIProvider) Resources(ctx context.Context) []func() resource.Resource {
@@ -345,7 +350,6 @@ func (p *OpenAIProvider) Resources(ctx context.Context) []func() resource.Resour
 		resourcegrouprole.NewGroupRoleResource,
 		resourcerole.NewRoleResource,
 		resourceprojectrole.NewProjectRoleResource,
-		resourceproject.NewProjectResource,
 		resourceprojectspendalert.NewProjectSpendAlertResource,
 		resourceorganizationspendalert.NewOrganizationSpendAlertResource,
 		resourceprojectratelimit.NewProjectRateLimitResource,
@@ -357,7 +361,6 @@ func (p *OpenAIProvider) Resources(ctx context.Context) []func() resource.Resour
 		resourcecertificate.NewCertificateResource,
 		resourceorganizationdataretention.NewOrganizationDataRetentionResource,
 		resourceorganizationspendlimit.NewOrganizationSpendLimitResource,
-		resourceprojectmodelpermissions.NewProjectModelPermissionsResource,
 		resourceprojectservicetiersettings.NewProjectServiceTierSettingsResource,
 		resourceprojecthostedtoolpermissions.NewProjectHostedToolPermissionsResource,
 		resourceprojectdataretention.NewProjectDataRetentionResource,
@@ -369,7 +372,9 @@ func (p *OpenAIProvider) Resources(ctx context.Context) []func() resource.Resour
 		resourceorganizationprofile.NewOrganizationProfileResource,
 		resourceorganizationservicetiersettings.NewOrganizationServiceTierSettingsResource,
 		resourceorganizationapikeysettings.NewOrganizationApiKeySettingsResource,
+		resourceproject.NewProjectResource,
 		resourceprojectapikeyspendlimit.NewProjectApiKeySpendLimitResource,
+		resourceprojectmodelpermissions.NewProjectModelPermissionsResource,
 		resourceworkspaceworkloadidentityprovider.NewWorkspaceWorkloadIdentityProviderResource,
 		resourceworkspaceworkloadidentityfederationrule.NewWorkspaceWorkloadIdentityFederationRuleResource,
 	}
@@ -407,7 +412,6 @@ func (p *OpenAIProvider) DataSources(ctx context.Context) []func() datasource.Da
 		resourcecertificate.NewCertificatesDataSource,
 		resourceorganizationdataretention.NewOrganizationDataRetentionDataSource,
 		resourceorganizationspendlimit.NewOrganizationSpendLimitDataSource,
-		resourceprojectmodelpermissions.NewProjectModelPermissionsDataSource,
 		resourceprojecthostedtoolpermissions.NewProjectHostedToolPermissionsDataSource,
 		resourceprojectdataretention.NewProjectDataRetentionDataSource,
 		resourceprojectspendlimit.NewProjectSpendLimitDataSource,
@@ -436,6 +440,7 @@ func (p *OpenAIProvider) DataSources(ctx context.Context) []func() datasource.Da
 		resourceorganizationservicetiersettings.NewOrganizationServiceTierSettingsDataSource,
 		resourceorganizationapikeysettings.NewOrganizationApiKeySettingsDataSource,
 		resourceprojectapikeyspendlimit.NewProjectApiKeySpendLimitDataSource,
+		resourceprojectmodelpermissions.NewProjectModelPermissionsDataSource,
 		resourceworkspaceworkloadidentityprovider.NewWorkspaceWorkloadIdentityProviderDataSource,
 		resourceworkspaceworkloadidentityprovider.NewWorkspaceWorkloadIdentityProvidersDataSource,
 		resourceworkspaceworkloadidentityfederationrule.NewWorkspaceWorkloadIdentityFederationRuleDataSource,
