@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/openai/openai-cli/internal/commands/audio"
 	"github.com/openai/openai-cli/internal/commands/files"
 	"github.com/openai/openai-cli/internal/commands/images"
+	"github.com/openai/openai-cli/internal/commands/skills"
 	"github.com/openai/openai-cli/internal/commands/webhooks"
 	"github.com/openai/openai-cli/internal/modeldefaults"
 	requestconfig "github.com/openai/openai-cli/internal/request"
@@ -31,6 +33,8 @@ const (
 	ApplicationJSON        = requestconfig.ApplicationJSON
 	ApplicationOctetStream = requestconfig.ApplicationOctetStream
 )
+
+const requestInputContextKey = "openai-request-input-context"
 
 func FlagOptions(
 	cmd *cli.Command,
@@ -64,7 +68,9 @@ func flagOptionsWithStdin(
 	if prepared, ok, err := images.ConsumeSavingRequest(cmd, nestedFormat, arrayFormat, bodyType, ignoreStdin); ok {
 		return prepared, err
 	}
+	ctx, _ := cmd.Metadata[requestInputContextKey].(context.Context)
 	hooks := requestconfig.PreparationHooks{
+		InputContext:        ctx,
 		DebugCapture:        captureOptions,
 		PreflightMultipart:  func(body map[string]any) error { return audio.PreflightVoiceBody(cmd, body) },
 		ValidateCredentials: func() error { return admin.CheckCredentials(cmd) },
@@ -117,6 +123,7 @@ func flagOptionsWithStdin(
 	if speechRequest {
 		hooks.Encoding.ObserveJSON = append([]func([]byte){func(body []byte) { speechBody = body }}, observeJSON...)
 	}
+	ignoreStdin = ignoreStdin || localcommands.IsAsk(cmd)
 	options, err = requestconfig.FlagOptions(cmd, nestedFormat, arrayFormat, bodyType, ignoreStdin, stdin, hooks)
 	if err != nil {
 		return nil, err
@@ -133,16 +140,34 @@ func flagOptionsWithStdin(
 }
 
 func prepareResponsesCreateInputs(cmd *cli.Command, body any) error {
-	if cmd.Name != "create" {
+	ask := localcommands.IsAsk(cmd)
+	if cmd.Name != "create" && cmd.Name != "use" && !ask {
 		return nil
 	}
 	resource := localcommands.ResourceName(cmd)
+	if cmd.Name == "use" {
+		if resource != "skills" {
+			return nil
+		}
+		if err := skills.PrepareUse(cmd, body); err != nil {
+			return err
+		}
+		resource = "responses"
+	}
 	if resource != "responses" && resource != "beta:responses" {
 		return nil
 	}
 	fields, ok := body.(map[string]any)
+	if !ok {
+		return nil
+	}
+	if ask {
+		if err := localcommands.PrepareAsk(cmd, fields); err != nil {
+			return err
+		}
+	}
 	host := openAIBaseHost(cmd.Root())
-	if !ok || host == "" {
+	if host == "" {
 		return nil
 	}
 	// GPT-6.2 Sol supports global endpoints and US and EU data residency.

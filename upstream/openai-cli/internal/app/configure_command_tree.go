@@ -55,6 +55,8 @@ func ConfigureCommand(root *cli.Command) {
 	images.RegisterModels(root, ImageModelOptions())
 	configureReadableOutput(root)
 	configureResponseAnswerOutput(root)
+	localcommands.ConfigureAsk(root)
+	configureSkillUse(root)
 	images.ConfigureResponseSaving(root, outputDiagnosticsAllowed)
 	configureModelsList(root)
 	images.ConfigureSaving(root, ImageSavingOptions())
@@ -77,7 +79,7 @@ func ConfigureCommand(root *cli.Command) {
 		}))
 	}
 	adminPolicy := registerAdminWorkflows(root)
-	admin.ConfigureProjectLifecycle(root)
+	admin.ConfigureProjectLifecycle(root, adminPolicy)
 	webhooks.Configure(root, webhookCommandOptions())
 	describeAgentsCommands(root)
 	configureAgentsSessionCreation(root)

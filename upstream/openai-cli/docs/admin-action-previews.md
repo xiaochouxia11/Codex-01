@@ -1,6 +1,12 @@
 # Preview an organization change
 
+Check each command’s `--help` for `--dry-run` first.
+CLI v1.63.1 lacks direct previews for project creation, invitations, and group grants.
+Use the [project setup preview](admin-workflows.md#set-up-a-project) for these changes on v1.63.1.
+If the CLI rejects `--dry-run`, stop. Removing it can apply the change.
+
 Use `--dry-run` to inspect a change without an Admin API key or any Admin API requests.
+For destructive changes, see [archive a project or remove a member](#archive-a-project-or-remove-a-member).
 
 ```sh
 openai admin org projects create production --geography eu --dry-run
@@ -87,3 +93,29 @@ openai admin org projects list
 openai admin invites list
 openai org access explain --project proj_example --group-id group_example
 ```
+
+## Archive a project or remove a member
+
+CLI v1.63.1 cannot preview either operation. Check the command's `--help` for `--dry-run` before continuing.
+If the CLI rejects `--dry-run`, stop. Removing it can archive the project or remove the member.
+
+Use exact IDs for these two operations. The CLI does not look up names or check current access during a preview.
+
+```sh
+openai admin projects archive --project-id proj_demo --dry-run
+openai admin projects users delete --project-id proj_demo --user-id user_demo --dry-run
+```
+
+Archiving prevents further use and updates. The API has no unarchive operation.
+Removing a member leaves their organization membership intact. Groups can still grant project access.
+
+The preview accepts the same positional IDs, flags and piped JSON or YAML fields as the write.
+For example, inspect a removal as JSON without sending a request.
+
+```sh
+echo '{"project_id":"proj_demo","user_id":"user_demo"}' | openai projects users delete --dry-run --format json
+```
+
+Check the organization and target IDs before removing `--dry-run`.
+Both commands ask for confirmation in an interactive terminal outside CI.
+Pipes, redirected streams and CI can apply the change immediately. Neither command takes `--yes`.
