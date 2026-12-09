@@ -1,8 +1,8 @@
 # openai/mle-bench 同步记录
 
 - 上游：https://github.com/openai/mle-bench
-- 上游提交：507f92e1138bb6e40dac5c6ee7a6758e6424bf97
-- 上游 tree：96aa22a68b801cc9f542eafff7542bdb8d23fcf7
+- 上游提交：3f3a50b15ed3a7362562dd3153bae373dde8f4d5
+- 上游 tree：0995a26f217bb31815a77f9ce424d15525ccaea8
 - 目录：upstream/mle-bench/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
