@@ -19,7 +19,7 @@ Use it when:
 - Security will not approve a new inbound firewall rule or public endpoint for
   the MCP server.
 - You want an operator-visible daemon with `/healthz`, `/readyz`, `/metrics`,
-  and `/ui` before a connector or API call depends on it.
+  and an optional dashboard at `/ui` before a connector or API call depends on it.
 
 If you searched for "secure MCP tunnel", "MCP tunnel ChatGPT", "connect local
 MCP server to ChatGPT", "connect local MCP server to Codex", "localhost to
@@ -48,8 +48,9 @@ then read the onboarding guide below.
   common [`X-Tunnel-Client-Capabilities` header](docs/protocol.md#tunnel-client-capabilities).
 - **Upgrading for server-directed polling placement?** Read the
   [routing correction and activation notes](docs/routing-correction.md).
-  Supporting clients work with existing services immediately; corrections are
-  enabled separately after client release. No configuration change is needed.
+  Successful polls and response uploads can refresh the polling hint.
+  Uploads always use the original command token. Services can omit the hint.
+  Corrections are enabled separately. No configuration change is needed.
 - **Using MCP timing or distributed tracing?** Read the
   [timing release and rollback guidance](docs/configuration.md#response-timing-compatibility).
   Trace forwarding is disabled by default; opt in with
@@ -161,6 +162,26 @@ set `Config.ControlPlaneExtraHeaders` in the SDK.
 - **In-memory Go SDK example**:
   [`examples/go-sdk-inmemory`](examples/go-sdk-inmemory)
 - **Roadmap / design notes**: [`docs/roadmap.md`](docs/roadmap.md)
+
+## Upgrading local health and Harpoon clients
+
+Before upgrading, check the URLs used for `/health`, `/health/*` and the
+optional `/harpoon/mcp` transport. A DNS alias that resolves to loopback will
+receive HTTP 403 if the request still carries that alias in its `Host` header.
+The UI settings `admin_ui.public_origin` and `--allow-remote-ui` do not apply
+to these routes.
+
+1. While the current version is running, switch local callers to the bound
+   loopback address or `localhost`. Keep the port and path. For example, use
+   `http://127.0.0.1:8080/health/mcp` with the default listener. Existing
+   Unix socket clients can keep their socket paths.
+2. If a trusted local proxy must retain the alias for its clients, validate
+   the incoming host and restrict access at the proxy. Set the upstream
+   `Host` to the loopback listener address and port.
+3. Verify component health and your normal Harpoon MCP connection before
+   upgrading, then repeat those checks on one upgraded instance before rolling
+   out to the rest. A successful `/healthz`, `/readyz` or `/metrics` probe
+   alone cannot confirm this migration because those probes accept other hosts.
 
 ## Install with Homebrew
 
@@ -799,7 +820,7 @@ plugin installed by `tunnel-client codex plugin install`.
   `X-Tunnel-Client-Version` headers for service-side logs and metrics. Each
   process also generates a new opaque `client_instance_id`, sends it as
   `X-Tunnel-Client-Instance-Id`, and includes it in structured logs and the
-  local admin UI for request correlation.
+  optional admin UI for request correlation.
 - Control-plane HTTPS requests can present a separate client certificate/key
   pair using `--control-plane.client-cert` and `--control-plane.client-key`
   (or `CONTROL_PLANE_CLIENT_CERT` / `CONTROL_PLANE_CLIENT_KEY`). When those are
@@ -868,12 +889,18 @@ plugin installed by `tunnel-client codex plugin install`.
 - Metadata is accepted even when `issuer` differs from
   `authorization_servers[0]` (external IdP issuer URLs are supported), with
   mismatch diagnostics preserved in logs/state.
-- It exposes an **admin/health server** (`/healthz`, `/readyz`, `/metrics`) and
-  a lightweight **admin UI** (`/ui`) for operational status.
+- `tunnel-client run` serves health checks and metrics by default. The
+  [admin UI](docs/configuration.md#embedded-web-ui) and its APIs are off by
+  default. If you use the dashboard, log export, or a UI reverse proxy, add
+  `--admin-ui.enabled` to your run command or set `ADMIN_UI_ENABLED=true`.
+  Open `http://127.0.0.1:8080/ui` with the default listener. To have the
+  client open the browser for you, use `--open-web-ui` instead.
 - The admin UI supports a generic reverse-proxy path prefix. Prefix-stripping
   proxies need no base-path setting; prefix-preserving proxies use
-  `--admin-ui.base-path`. An explicit `--admin-ui.public-origin` can allow the
-  browser's origin for guarded actions through a reverse proxy. See
+  `--admin-ui.base-path`. By default, loopback TCP requests must use
+  `localhost` or a loopback IP as the HTTP host. Before upgrading a local
+  proxy that preserves a public host, set `--admin-ui.public-origin` to the
+  exact browser origin. This also allows browser writes from that origin. See
   [reverse proxy paths](docs/configuration.md#reverse-proxy-paths) for mount
   URLs, security boundaries, and configuration examples.
 - Local `GET /health?details=true`, `GET /health/mcp`, and `GET /health/oauth`

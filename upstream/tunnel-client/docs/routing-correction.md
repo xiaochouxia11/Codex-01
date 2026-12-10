@@ -25,11 +25,12 @@ X-Tunnel-Client-Capabilities: wrong-cluster-v1
 X-Tunnel-Shard-Token: placement-a
 ```
 
-On a tokenless poll, learn the optional header from a `204` or a successfully
-decoded `200`, including `{"commands":[]}`. Apply the same single-value and
-byte rules as for corrections below. Missing, repeated or malformed headers
-leave the poll successful and the route unchanged. Never learn placement from
-a command's `shard_token`.
+On any `204` or successfully decoded `200`, including `{"commands":[]}`, use
+the optional header to set or refresh the polling token. Preserve the value
+verbatim. The service controls renewal. The client checks only the header
+syntax and never decodes claims or compares expirations. Missing, repeated
+or malformed headers leave the poll successful and the token unchanged.
+Progress and final uploads always use the command's original `shard_token`.
 
 If placement changes, a service may return the following **only** when it
 has independently enabled corrections and the current request's parsed
@@ -50,9 +51,9 @@ Retry-After: 1
 ```
 
 The next poll uses the exact same configured endpoint, tunnel and credentials,
-with `X-Tunnel-Shard-Token: opaque-placement-token`. Once a polling token is
-active, successes retain it even if a different header arrives. A success
-carries no policy revision and cannot supersede an active route.
+with `X-Tunnel-Shard-Token: opaque-placement-token`. A successful response
+to that poll can refresh the outbound token. The last accepted correction
+token and policy revision remain available for future correction checks.
 
 Validation rules:
 
@@ -61,8 +62,8 @@ Validation rules:
 - The replacement header is required exactly once. Its value is 1–4096 bytes of
   visible ASCII (`0x21`–`0x7e`) excluding comma. Whitespace, control characters,
   non-ASCII, comma-coalesced headers and empty/oversized tokens are rejected.
-  These rules cover both bootstrap and correction headers. Legacy command
-  tokens keep their existing semantics.
+  The same byte rules apply to hints on successful polls and accepted
+  response uploads. Command tokens keep their existing semantics.
 - `error.policy_revision` is required: a JSON integer from 0 through
   9007199254740991 inclusive. Strings, null, negatives, fractional or exponent
   notation, and overflow are invalid. Revisions form a monotonically increasing
@@ -80,17 +81,15 @@ Validation rules:
   conflicting copies cannot change cached state. Diagnostics do not echo the
   body, token or server-supplied message of a correction.
 
-Polling exchanges are excluded from raw HTTP dumps, including when unsafe raw
-logging is enabled, because both requests and responses can carry routing tokens.
+Polls and response uploads are excluded from raw HTTP dumps even when unsafe
+logging is enabled. Both directions can carry routing tokens.
 
 ## Polling state and recovery
 
 State belongs to one client instance, whose tunnel ID and endpoint are immutable.
 It is never global, persisted, or shared between instances. A restarted client or
 new tunnel starts tokenless. The revision watermark and its accepted token stay
-in memory even when recovery temporarily clears the outbound token. A successful
-tokenless poll can then learn a new outbound token without changing the
-watermark or the token used for equal-revision comparisons.
+in memory through refreshes and tokenless recovery.
 
 Each poll makes **one** HTTP attempt under the existing poll deadline. Corrections
 return through the ordinary poller's failure path, so every retry waits using
@@ -101,10 +100,10 @@ requests and sleeps. Only a successful poll resets backoff/readiness; accepting
 a correction is not a successful poll.
 
 A valid newer revision replaces the token. Older revisions do not change the
-placement. An equal revision can restore the same accepted token after bootstrap
-but cannot install a different token: conflicts clear the active token and cause
-same-endpoint bootstrap. Repeated identical corrections also remain errors and
-never bypass backoff.
+placement. An equal revision can restore the same accepted token after a
+refresh or bootstrap. A conflicting token at that revision clears the active
+token and triggers same-endpoint bootstrap. Repeated identical corrections
+also remain errors and never bypass backoff.
 
 After three valid correction responses without a successful poll, clear the
 active token and reset the correction counter; the next attempt is tokenless.
@@ -120,10 +119,24 @@ failure counter. Authentication, rate-limit, malformed-correction and ordinary
 client errors do not cause token eviction. Tokenless failures remain unavailable
 under ordinary backoff. Recovery never recreates the tunnel.
 
-Every request snapshots a generation. State-bearing results commit only if that
-generation is still current, and advance it atomically. Late corrections,
-successes and failures cannot overwrite or clear state already changed by a
-newer completed request. No transport lock is held across network I/O.
+Polls and uploads replace the cached hint only when a single valid header
+carries a different value. Both snapshot the client generation before sending.
+Retries of one upload keep its snapshot. If an upload changes the hint while
+a poll is in flight, the poll can still reset both recovery counters on success.
+Keep the newer upload hint and ignore destination failures for the old hint.
+A validated `409` still counts toward recovery and follows the policy revision
+rules. Once a poll result commits, ignore results from the same or earlier
+poll snapshots. Network I/O and header validation run outside the lock.
+
+Keep the delivering client and poll generation with each command. If either
+is missing or the client differs, send the upload as usual and ignore any
+routing hint in its response.
+
+A correction or tokenless recovery fences out refreshes from earlier
+commands, even when their uploads start later. A new poll hint or an upload
+refresh from a newer batch also fences out older batches. An unchanged poll between progress and
+completion still allows both uploads to refresh the hint. Uploads never reset
+poll failure counters or change the revision watermark or its accepted token.
 
 Poll redirects are rejected before another request is sent, including redirects
 to the same origin. No server-supplied URL is followed. EU bootstrap must be
@@ -135,7 +148,9 @@ unavailability, never permission to fall back to global infrastructure.
 Every response **and notification** echoes its command's original `shard_token`
 in `X-Tunnel-Shard-Token`, even after polling moves or clears its token. Command
 tokens retain their existing opaque semantics and are never validated as new
-placement tokens. The polling cache is not consulted by response delivery.
+placement tokens. Only the optional HTTP response header on an accepted
+`200` upload can refresh the polling hint. Never learn from the upload body,
+a redirect target or an error response.
 Existing response delivery retry rules remain unchanged; `wrong_cluster` adds
 no retry, queue migration, draining, replay of tool execution, or tunnel creation.
 

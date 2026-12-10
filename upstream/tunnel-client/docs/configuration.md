@@ -54,14 +54,14 @@ Tunnel permission split:
 See [`permissions.md`](permissions.md) before creating roles, groups, or keys.
 
 `run --help` also advertises the config precedence, the sample-discovery path,
-and the embedded UI convention `http://<health.listen-addr>/ui`.
+and the optional embedded UI convention `http://<health.listen-addr>/ui`.
 
 Starter prompts for Codex:
 
 - `Figure out what tunnel-client is for from the binary help, then get me to /ui with the shortest local path.`
 - `Use tunnel-client to create or reuse a profile, run doctor --explain, and then start the daemon.`
 - `Install the Codex plugin from the tunnel-client binary, connect the provided tunnel id, and tell me whether the runtime is launched, healthy, or ready.`
-- `Use tunnel-client runtimes to attach a local MCP server to an existing tunnel id and report the ui_url.`
+- `Use tunnel-client runtimes to attach a local MCP server to an existing tunnel id and report the health_url and readiness.`
 
 ## Embedded demo MCP modes
 
@@ -201,6 +201,8 @@ health:
   listen_addr: 127.0.0.1:8080
   url_file: /run/tunnel-client/health-url
 admin_ui:
+  # Uncomment to serve the dashboard and its APIs.
+  # enabled: true
   open_browser: false
   base_path: ""
   public_origin: ""
@@ -610,7 +612,7 @@ Each recognized startup hint increments the Prometheus counter
 `action` set to `continue` or `exit`. When a client exits before a Prometheus
 scrape, its error log and process exit status record the decision.
 
-The full client's local admin UI shows an **Upgrade recommended** or
+When enabled, the full client's local admin UI shows an **Upgrade recommended** or
 **Upgrade required** banner on Overview when the service supplies that hint.
 It shows the installed and latest stable versions, their release dates when
 available, and a link to the public release. Overview hides the banner when
@@ -1140,7 +1142,8 @@ later OAuth discovery commands or registry mutations.
   - Flag: `--harpoon.additional-transport=http-streamable`
   - Env: `HARPOON_ADDITIONAL_TRANSPORTS` (semicolon- or newline-delimited list)
   - Behavior: exposes the Harpoon MCP server over the admin/health HTTP server
-    at `POST /harpoon/mcp` (loopback-only unless `--allow-remote-ui` is set).
+    at `POST /harpoon/mcp`. This transport requires a Unix socket or a loopback
+    TCP peer with a `localhost` or loopback IP `Host`, even with `--allow-remote-ui`.
     MCP 2026-07-28 self-contained POST requests are sessionless. Legacy
     `initialize` / `notifications/initialized` POST flows remain stateful,
     including standalone SSE `GET` and session-termination `DELETE` requests
@@ -1340,30 +1343,55 @@ and `/metrics` behavior is unchanged.
   - Flag: `--health.listen-addr`
   - Env: `HEALTH_LISTEN_ADDR`
   - Default: `127.0.0.1:8080`
-  - The default keeps `/healthz`, `/readyz`, `/metrics`, and the embedded UI on loopback.
+  - The default keeps health checks, metrics, and the optional UI on loopback.
   - Set `HEALTH_LISTEN_ADDR=:8080` only when a container orchestrator, sidecar, or trusted operator network must reach the health endpoints remotely.
   - Set the port to `0` only when you explicitly want the OS to assign an ephemeral port at startup.
 - **URL file (optional)**
   - Flag: `--health.url-file`
   - Env: `HEALTH_URL_FILE`
-  - Recommended with `HEALTH_LISTEN_ADDR=:0` when another process needs the resolved `/healthz`, `/readyz`, or `/ui` base URL.
+  - Recommended with `HEALTH_LISTEN_ADDR=:0` when another process needs the resolved health server base URL.
   - Use a private per-run path such as `health_url_file="$(mktemp "${TMPDIR:-/tmp}/tunnel-client-health.XXXXXX.url")"` instead of a fixed shared `/tmp` filename.
 
 ## Embedded web UI
 
-When running `tunnel-client run`, the tunnel client serves a lightweight web UI from the same admin/health server.
+`tunnel-client run` leaves the web UI off by default. The dashboard, assets,
+and admin APIs (including log export and Codex events) are unavailable until
+you enable it. Health probes, component health, metrics, and any configured
+Harpoon MCP routes work independently.
+
+**Upgrading an existing deployment?** If a reverse proxy, script, or operator
+uses the UI or its APIs, add `--admin-ui.enabled` to the full client's run
+command, set `ADMIN_UI_ENABLED=true`, or set `enabled: true` under `admin_ui` in
+the profile. Restart the client. The UI shares the health listener and defaults
+to `http://127.0.0.1:8080/ui`. Proxy settings and `--allow-remote-ui` alone
+do not enable it. Runtime-only binaries omit the UI.
+
+An explicit `--admin-ui.enabled=false` keeps the UI off even if the profile
+requests a browser. For each setting, flags override environment variables,
+which override the profile.
 
 - **UI entrypoints**: `GET /`, `GET /ui`, or `GET /ui/`
 - **Static assets**: `GET /assets/*`
 - **Remote access (optional)**
-  - By default, UI + log endpoints only respond to loopback clients (127.0.0.1/::1).
+  - By default, TCP requests to the UI and its APIs require a loopback peer
+    and a `Host` of `localhost` or a literal loopback IP, optionally with a port.
+    For a local reverse proxy that preserves a public host, configure the exact
+    public origin below. Unix socket clients can continue using a placeholder host.
+  - Enabling remote UI access permits non-loopback peers. Loopback TCP requests
+    still require a local or configured Host. Restrict remote access to trusted
+    operators and enforce allowed hosts at the proxy. Browser origin checks on
+    writes still apply.
   - Flag: `--allow-remote-ui`
   - Env: `ALLOW_REMOTE_UI`
+  - YAML: `admin_ui.allow_remote`
   - Default: `false`
 - **Open UI in browser (optional)**
   - Flag: `--open-web-ui`
   - Env: `OPEN_WEB_UI`
+  - YAML: `admin_ui.open_browser`
   - Default: `false`
+  - Requesting a browser also enables the UI if `admin_ui.enabled` is unset.
+    Setting `enabled` explicitly to `false` disables both serving and opening.
 - **Base path (optional)**
   - Flag: `--admin-ui.base-path`
   - Env: `ADMIN_UI_BASE_PATH`
@@ -1388,9 +1416,11 @@ When running `tunnel-client run`, the tunnel client serves a lightweight web UI 
   - Env: `ADMIN_UI_PUBLIC_ORIGIN`
   - YAML: `admin_ui.public_origin`
   - Default: unset.
+  - Allows the configured hostname and effective port in the UI's TCP `Host`
+    check. A proxy can also rewrite the upstream host to `localhost` or a
+    loopback IP. The proxy must validate the incoming host before rewriting it.
   - Adds one exact HTTP(S) browser origin to the allowed `Origin` and `Referer`
-    origins for admin UI requests protected by the same-origin check (currently
-    Codex actions), after the existing UI network access check. Set it if the
+    origins for Codex actions and log-level changes. Set it if the
     proxy connects over loopback or Unix and the browser hostname is neither
     `localhost` nor a loopback IP, even when Host is preserved. Also set it when
     TLS termination or Host rewriting makes the browser and upstream origins
@@ -1423,7 +1453,8 @@ prefix support on an older version.
 
 ### Reverse proxy paths
 
-Choose the layout that matches how the proxy forwards requests:
+Enable the UI with `--admin-ui.enabled`, then choose the layout that matches
+how the proxy forwards requests.
 
 | Proxy behavior | Browser UI URL | Upstream UI URL | Client setting |
 | --- | --- | --- | --- |
