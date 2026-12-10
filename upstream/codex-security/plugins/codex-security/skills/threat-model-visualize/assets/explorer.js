@@ -306,8 +306,12 @@ document.addEventListener('click', event => {
     document.querySelector('.detail-panel').scrollTop = 0; render();
   } else if (t.hasAttribute('data-step')) { state.step = Number(t.dataset.step); render(); }
   else if (t.hasAttribute('data-panel')) { state.tab = t.dataset.panel; render(t); }
-  else if (t.hasAttribute('data-control-inspect')) { state.control = t.dataset.controlInspect; state.tab = 'controls'; document.querySelector('.detail-panel').scrollTop = 0; render(); }
-  else if (t.hasAttribute('data-control')) {
+  else if (t.hasAttribute('data-control-inspect')) {
+    state.control = t.dataset.controlInspect; state.tab = 'controls';
+    document.querySelector('.detail-panel').scrollTop = 0;
+    render(null);
+    $('panel-controls').querySelector('[data-control="' + CSS.escape(t.dataset.controlInspect) + '"]')?.focus();
+  } else if (t.hasAttribute('data-control')) {
     const c = currentView().applicable.find(c => c.id === t.dataset.control);
     if (!c) return;
     if (c.kind === 'proposed') {
@@ -316,13 +320,20 @@ document.addEventListener('click', event => {
     } else state.control = state.control === c.id ? null : c.id;
     render();
   } else if (t.hasAttribute('data-node')) {
-    state.node = t.dataset.node; render(); $('inspector').scrollIntoView({block:'nearest'});
+    state.node = t.dataset.node; render();
+    if (event.detail === 0) $('close-inspector').focus();
+    else $('inspector').scrollIntoView({block:'nearest'});
   } else if (t.hasAttribute('data-evidence')) showEvidence(t.dataset.evidence);
   else if (t.id === 'previous') { state.step--; render(); }
   else if (t.id === 'next') { state.step++; render(); }
   else if (t.id === 'full') { state.step = -1; state.tab = 'path'; render(); }
   else if (t.id === 'edge-context') { state.context = !state.context; render(); }
-  else if (t.id === 'close-inspector') { state.node = null; render(); }
+  else if (t.id === 'close-inspector') {
+    const node = state.node;
+    state.node = null;
+    render(null);
+    $('map').querySelector(`[data-node="${CSS.escape(node)}"]`)?.focus();
+  }
 });
 $('trace').addEventListener('keydown', event => {
   const {key, target, altKey, ctrlKey, metaKey, shiftKey} = event;
@@ -362,6 +373,12 @@ function exportMapSvg() {
   const c = inspected || blocker || continuing[0];
   const kinds = [...new Set([...roles.nodes.values()].map(role => role.kind))];
   clone.querySelector('#viewport').removeAttribute('transform');
+  for (const graphic of clone.querySelectorAll('[data-node],[data-control-inspect]')) {
+    graphic.removeAttribute('tabindex');
+    graphic.removeAttribute('style');
+    graphic.setAttribute('role', 'img');
+    graphic.setAttribute('aria-label', graphic.getAttribute('aria-label').replace(/^Inspect /, ''));
+  }
   const qualifiedCaption = control => `${ControlEffects.basis(control)} · ${ControlEffects.caption(control)}`;
   const foot = [s ? `${s.id}: ${s.title} · ${s.status}` : M.title,
     Array.isArray(M.overviewEdges) && !state.context ? 'Primary architecture connections remain visible; additional connections are available in the HTML.' : '',
