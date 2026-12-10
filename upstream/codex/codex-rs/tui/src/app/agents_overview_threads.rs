@@ -114,6 +114,7 @@ impl App {
         else {
             return false;
         };
+        let owner = self.backend_registry.owner(thread_id);
         let mut startup_restored = false;
         let overview = &mut self.threads.overview;
         if overview.is_unused_startup(thread_id) {
@@ -149,6 +150,16 @@ impl App {
                 .overview
                 .draft_cloud_environments
                 .remove(&thread_id);
+        }
+        if matches!(
+            notification,
+            ServerNotification::ThreadNameUpdated(_)
+                | ServerNotification::ThreadStarted(_)
+                | ServerNotification::ThreadDeleted(_)
+                | ServerNotification::ThreadStatusChanged(_)
+                | ServerNotification::ThreadSettingsUpdated(_)
+        ) {
+            self.invalidate_search_starts(owner);
         }
         self.track_agents_overview_activity(thread_id, notification);
         let thread = self
@@ -396,11 +407,7 @@ impl App {
         backend_id: BackendId,
         request_handle: AppServerRequestHandle,
     ) {
-        if self.reconnect.offline
-            && self
-                .app_server_backend_id
-                .is_none_or(|owner| owner == backend_id)
-        {
+        if self.reconnect.offline && self.selected_backend_id() == backend_id {
             return;
         }
         let visible = self.overview_selected_index().is_some();
@@ -651,6 +658,7 @@ impl App {
                                                 ),
                                                 params: ThreadTurnsListParams {
                                                     thread_id: thread_id.to_string(),
+                                                    defer_images: false,
                                                     cursor: None,
                                                     limit: Some(1),
                                                     sort_direction: None,
