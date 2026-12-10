@@ -1,0 +1,1825 @@
+{
+  "version": 1,
+  "verificationMethods": {
+    "installed-package-text": "Installed package name and exact version matched the lockfile; retained file bytes matched the installed package. sourcePath is relative to that package root. The published archive and its integrity were not verified."
+  },
+  "entries": [
+    {
+      "packages": {
+        "@duckdb/duckdb-wasm": "1.32.0"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/duckdb-native-re2-LICENSE.txt",
+          "sha256": "6040cda75d90b1738292a631d89934c411ef7ffd543c4d6a1b7edfc8edf29449",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/re2/LICENSE",
+          "sourcePath": "third_party/re2/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-zstd-LICENSE.txt",
+          "sha256": "8b7bc50ec3ecee27224e17d4d316a939fa2ddda9c88e0ddc2f059ce432edbfb9",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/zstd/LICENSE",
+          "sourcePath": "third_party/zstd/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-fmt-LICENSE.txt",
+          "sha256": "825c9324e70f8c839c8ba910543dd4a7daee243b86ef960594c11381a19980b8",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/fmt/LICENSE",
+          "sourcePath": "third_party/fmt/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-fsst-LICENSE.txt",
+          "sha256": "20e9c14ff437a73a6e2b105f1b5aaf9ef24a84d962741c0ab01d04b4910294ab",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/fsst/LICENSE",
+          "sourcePath": "third_party/fsst/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-hyperloglog-LICENSE.txt",
+          "sha256": "3a3fcdbaecbeb1e7dea97843961100c637766e59de4674fed809760283b716e1",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/hyperloglog/LICENSE",
+          "sourcePath": "third_party/hyperloglog/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-miniz-LICENSE.txt",
+          "sha256": "0115478d567121238cf6cc1c0c361926cf07a49d9e4c9e66da97fac6a01646b3",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/miniz/LICENSE",
+          "sourcePath": "third_party/miniz/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-mbedtls-LICENSE.txt",
+          "sha256": "9b405ef4c89342f5eae1dd828882f931747f71001cfba7d114801039b52ad09b",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/mbedtls/LICENSE",
+          "sourcePath": "third_party/mbedtls/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-yyjson-LICENSE.txt",
+          "sha256": "734d7fb3eb56f0a04e6b7ab0c5d3634624a8bfaa2acc87a2c03a029b20868cf8",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/yyjson/LICENSE",
+          "sourcePath": "third_party/yyjson/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-libpg-query-LICENSE.txt",
+          "sha256": "2780b6375a5ab1901472b7694958dd0c8c1381a21f0765cbb64e1923d94c6717",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/libpg_query/LICENSE",
+          "sourcePath": "third_party/libpg_query/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-utf8proc-LICENSE.txt",
+          "sha256": "fbc720fcc90fb44396985646f67e4d19be03e0c0539f7138ed9dc6efba49dc49",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/utf8proc/LICENSE",
+          "sourcePath": "third_party/utf8proc/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-fastpforlib-LICENSE.txt",
+          "sha256": "9ff562631a04b8cb1030c53fdf461bd749c9af0655d86e4f17eb270e935a7fe2",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/fastpforlib/LICENSE",
+          "sourcePath": "third_party/fastpforlib/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-skiplist-LICENSE.txt",
+          "sha256": "3b9cac57dbb2d7ec76298cb0d33afe12f891e1d0dbb38ff17993a14f3480ee7c",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/skiplist/LICENSE",
+          "sourcePath": "third_party/skiplist/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-fast-float-LICENSE.txt",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/fast_float/LICENSE",
+          "sourcePath": "third_party/fast_float/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-pcg-LICENSE.txt",
+          "sha256": "3febf788fd814bf1f350db169bdc51b28ff7e7596ff1f09cc0181e4fde42b480",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/pcg/LICENSE",
+          "sourcePath": "third_party/pcg/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-concurrentqueue-LICENSE.txt",
+          "sha256": "eaf0df40f77e929cd83cd4485de2bdf806c7908db84a52007a700588f6566331",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/concurrentqueue/LICENSE",
+          "sourcePath": "third_party/concurrentqueue/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-pdqsort-LICENSE.txt",
+          "sha256": "323fc18e35fcf058d69d684022ef844f206cb8fefb2bac1298fa1767e0b9ae38",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/pdqsort/LICENSE",
+          "sourcePath": "third_party/pdqsort/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-ska-sort-LICENSE.txt",
+          "sha256": "3c3a838f6ac2201bb8255b374fad34e3e1de07940c3acdc09e661e118fb75078",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/ska_sort/LICENSE",
+          "sourcePath": "third_party/ska_sort/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-jaro-winkler-LICENSE.txt",
+          "sha256": "077815ffd10f0677d060e9d5c0059592d28c41d1e9985c848435e0ea17ea06c3",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/jaro_winkler/LICENSE",
+          "sourcePath": "third_party/jaro_winkler/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-tdigest-LICENSE.txt",
+          "sha256": "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/tdigest/LICENSE",
+          "sourcePath": "third_party/tdigest/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-vergesort-LICENSE.txt",
+          "sha256": "12dd392860ea2a3633bce5f33d7eebd4308a7e3386b4372260e5e72be7a64033",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/vergesort/LICENSE",
+          "sourcePath": "third_party/vergesort/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-tdigest-NOTICES.txt",
+          "sha256": "5ded9726da6c5360c0b0ba0725455f57b367dc9b4954bed7ca8f235d26cee33b",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/tdigest/NOTICES",
+          "sourcePath": "third_party/tdigest/NOTICES"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-rapidjson-LICENSE.txt",
+          "sha256": "a140e5d46fe734a1c78f1a3c3ef207871dd75648be71fdda8e309b23ab8b1f32",
+          "source": "https://raw.githubusercontent.com/Tencent/rapidjson/973dc9c06dcd3d035ebd039cfb9ea457721ec213/license.txt",
+          "sourcePath": "license.txt"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-boost-LICENSE.txt",
+          "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+          "source": "https://raw.githubusercontent.com/boostorg/boost/ad09f667e61e18f5c31590941e748ac38e5a81bf/LICENSE_1_0.txt",
+          "sourcePath": "LICENSE_1_0.txt"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-emscripten-LICENSE.txt",
+          "sha256": "620a78084fc7ca97c0b5dea9abf891f3ffcadfdbf305276f099c9c4e12fc1d86",
+          "source": "https://raw.githubusercontent.com/emscripten-core/emscripten/35632d66a678851091855f87261b9cb651e81c72/LICENSE",
+          "sourcePath": "LICENSE"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-musl-COPYRIGHT.txt",
+          "sha256": "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af",
+          "source": "https://raw.githubusercontent.com/emscripten-core/emscripten/35632d66a678851091855f87261b9cb651e81c72/system/lib/libc/musl/COPYRIGHT",
+          "sourcePath": "system/lib/libc/musl/COPYRIGHT"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-libcxx-LICENSE.txt",
+          "sha256": "539dd7aed86e8a4f12cbdd0e6c50c189c7d74847e4fecc64ce2c6ee3a01da38b",
+          "source": "https://raw.githubusercontent.com/emscripten-core/emscripten/35632d66a678851091855f87261b9cb651e81c72/system/lib/libcxx/LICENSE.TXT",
+          "sourcePath": "system/lib/libcxx/LICENSE.TXT"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-libcxxabi-LICENSE.txt",
+          "sha256": "e2b35be49f7284a45b7baca8fc7b3ab7440e7902392b2528a457816b5bb2a15c",
+          "source": "https://raw.githubusercontent.com/emscripten-core/emscripten/35632d66a678851091855f87261b9cb651e81c72/system/lib/libcxxabi/LICENSE.TXT",
+          "sourcePath": "system/lib/libcxxabi/LICENSE.TXT"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-compiler-rt-LICENSE.txt",
+          "sha256": "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d",
+          "source": "https://raw.githubusercontent.com/emscripten-core/emscripten/35632d66a678851091855f87261b9cb651e81c72/system/lib/compiler-rt/LICENSE.TXT",
+          "sourcePath": "system/lib/compiler-rt/LICENSE.TXT"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-fast-float-NOTICE.txt",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/fast_float/fast_float/fast_float.h",
+          "sourcePath": "third_party/fast_float/fast_float/fast_float.h",
+          "sourceKind": "verbatim-header-excerpt",
+          "sourceLines": [1, 35],
+          "sha256": "68a434dee4da7b05ad4e0f485857d570585d9a7747c900f418ea3044879fe3cc"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-libpg-query-scanner-NOTICE.txt",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/libpg_query/scan.l",
+          "sourcePath": "third_party/libpg_query/scan.l",
+          "sourceKind": "verbatim-header-excerpt",
+          "sourceLines": [2, 31],
+          "sha256": "888e4ea314d953bdf5a0c4ced00573cc6624378512c45320c9a628731925fd1b"
+        },
+        {
+          "path": "third-party/licenses/duckdb-native-libpg-query-nodes-NOTICE.txt",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb/d1dc88f950d456d72493df452dabdcd13aa413dd/third_party/libpg_query/include/nodes/parsenodes.hpp",
+          "sourcePath": "third_party/libpg_query/include/nodes/parsenodes.hpp",
+          "sourceKind": "verbatim-header-excerpt",
+          "sourceLines": [1, 21],
+          "sha256": "ce2afcdc9ce9974d23e0edfd94ce22d31055073a1ccff52bb08d78d40be4d68f"
+        }
+      ],
+      "verification": {
+        "kind": "native-release-source",
+        "description": "Complete texts and explicitly marked attribution-header excerpts from the pinned source/build dependencies of the shipped DuckDB MVP variant. Source-byte verification is not a reproducible-build or final-artifact attestation."
+      }
+    },
+    {
+      "packages": {
+        "@deck.gl/core": "9.4.0",
+        "@deck.gl/layers": "9.4.0",
+        "@deck.gl/extensions": "9.4.0",
+        "@deck.gl/react": "9.4.0",
+        "@deck.gl/widgets": "9.4.0",
+        "@probe.gl/env": "4.1.1",
+        "@probe.gl/log": "4.1.1",
+        "@probe.gl/stats": "4.1.1"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/deck-gl-widgets-LICENSE.txt",
+          "sha256": "e499a2c2ba3b9faabe91fdfddf43e329439263264b7148e5548d0ec605cce9f2",
+          "source": "https://registry.npmjs.org/@deck.gl/widgets/-/widgets-9.4.0.tgz",
+          "sourcePath": "package/LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "react": "19.0.0",
+        "react-dom": "19.0.0",
+        "scheduler": "0.25.0"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/react-LICENSE.txt",
+          "sha256": "da6d3703ed11cbe42bd212c725957c98da23cbff1998c05fa4b3d976d1a58e93",
+          "source": "https://registry.npmjs.org/react/-/react-19.0.0.tgz",
+          "sourcePath": "package/LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "apache-arrow": "17.0.0"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/apache-arrow-LICENSE.txt",
+          "sha256": "229dbe29e4e1344e95172f6f3a4277ec0da5c7850cb03897c47f3a24b7afce08",
+          "source": "https://registry.npmjs.org/apache-arrow/-/apache-arrow-17.0.0.tgz",
+          "sourcePath": "package/LICENSE.txt"
+        },
+        {
+          "path": "third-party/licenses/apache-arrow-NOTICE.txt",
+          "sha256": "b62ea242642d3a18f1e29b0c1fe082415a6943fe158ee22b48cff3762f354009",
+          "source": "https://registry.npmjs.org/apache-arrow/-/apache-arrow-17.0.0.tgz",
+          "sourcePath": "package/NOTICE.txt"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@duckdb/duckdb-wasm": "1.32.0"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/duckdb-wasm-LICENSE.txt",
+          "sha256": "7e17fd31249fa875cb3b1c5e05c6c3e99b75509f6a2804ca176c217834de1dcb",
+          "source": "https://raw.githubusercontent.com/duckdb/duckdb-wasm/a20b8290e79e37a7b914e62621aa412d69ba95fc/LICENSE",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@deck.gl-community/infovis-layers": "9.4.1"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/deck-gl-community-LICENSE.txt",
+          "sha256": "5667be1028afb6597abab71900482f7cd74a475a33e306b583d9234d9994861b",
+          "source": "https://raw.githubusercontent.com/visgl/deck.gl-community/8f7eb2bd9202ec60f208671ad017225178f8ca6d/modules/infovis-layers/LICENSE",
+          "sourcePath": "modules/infovis-layers/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/deck-gl-community-source-LICENSE.txt",
+          "sha256": "aa478c0e93875936bd38f9f79f9ea8947967d75ed49d7c3e189f089631ae18cb",
+          "source": "https://raw.githubusercontent.com/visgl/deck.gl-community/8f7eb2bd9202ec60f208671ad017225178f8ca6d/LICENSE",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@deck.gl-community/panels": "9.4.1"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/deck-gl-community-panels-LICENSE.txt",
+          "sha256": "aa478c0e93875936bd38f9f79f9ea8947967d75ed49d7c3e189f089631ae18cb",
+          "source": "https://raw.githubusercontent.com/visgl/deck.gl-community/8f7eb2bd9202ec60f208671ad017225178f8ca6d/LICENSE",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@deck.gl-community/widgets": "9.4.1"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/deck-gl-community-widgets-LICENSE.txt",
+          "sha256": "db89fd25562a197783f9f6143a17c0f714713640c69ba7b7d2d9b193c62d4ecd",
+          "source": "https://raw.githubusercontent.com/visgl/deck.gl-community/8f7eb2bd9202ec60f208671ad017225178f8ca6d/modules/widgets/LICENSE",
+          "sourcePath": "modules/widgets/LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "monaco-editor": "0.53.0"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/monaco-editor-LICENSE.txt",
+          "sha256": "33e4ff1a06ef62ba21788ea162564ee8165269a24a9ce6ef301837447eab0ac6",
+          "source": "https://registry.npmjs.org/monaco-editor/-/monaco-editor-0.53.0.tgz",
+          "sourcePath": "package/LICENSE"
+        },
+        {
+          "path": "third-party/licenses/monaco-editor-ThirdPartyNotices.txt",
+          "sha256": "790537262fc78a764e121e6b92b959bcd3f5c310b47d9d9b9e92e17fe0af5336",
+          "source": "https://registry.npmjs.org/monaco-editor/-/monaco-editor-0.53.0.tgz",
+          "sourcePath": "package/ThirdPartyNotices.txt"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@types/trusted-types": "1.0.6"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/trusted-types-LICENSE.txt",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+          "source": "https://registry.npmjs.org/@types/trusted-types/-/trusted-types-1.0.6.tgz",
+          "sourcePath": "trusted-types/LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@luma.gl/core": "9.4.0",
+        "@luma.gl/engine": "9.4.0",
+        "@luma.gl/gpgpu": "9.4.0",
+        "@luma.gl/shadertools": "9.4.0",
+        "@luma.gl/webgl": "9.4.0",
+        "@luma.gl/webgpu": "9.4.0"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/luma-gl-LICENSE.txt",
+          "sha256": "798eb174985988b167e86a01ba86142c902a4d1dd85cb310289b04877be60db3",
+          "source": "https://registry.npmjs.org/@luma.gl/core/-/core-9.4.0.tgz",
+          "sourcePath": "package/LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@loaders.gl/core": "4.4.4",
+        "@loaders.gl/images": "4.4.4",
+        "@loaders.gl/loader-utils": "4.4.4",
+        "@loaders.gl/schema": "4.4.4",
+        "@loaders.gl/schema-utils": "4.4.4",
+        "@loaders.gl/worker-utils": "4.4.4"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/loaders-gl-LICENSE.txt",
+          "sha256": "092a0a3ad1bc93e3667f666257cadb82b9a2acac483d6c798df3aed156c876e3",
+          "source": "https://registry.npmjs.org/@loaders.gl/core/-/core-4.4.4.tgz",
+          "sourcePath": "package/LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@math.gl/core": "4.1.0",
+        "@math.gl/polygon": "4.1.0",
+        "@math.gl/sun": "4.1.0",
+        "@math.gl/types": "4.1.0",
+        "@math.gl/web-mercator": "4.1.0"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/math-gl-LICENSE.txt",
+          "sha256": "0a713c4944b0e1d3104ba648cc9757f592f521144e537689a65574fc28d1b94a",
+          "source": "https://registry.npmjs.org/@math.gl/core/-/core-4.1.0.tgz",
+          "sourcePath": "package/LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "preact": "10.26.4"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/preact-LICENSE.txt",
+          "sha256": "1fe6958409c8c257a70c587a18b6f7f412b179b456630790d30b2ec9a8e4b7d4",
+          "source": "https://registry.npmjs.org/preact/-/preact-10.26.4.tgz",
+          "sourcePath": "package/LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@mapbox/tiny-sdf": "2.2.0"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/tiny-sdf-LICENSE.txt",
+          "sha256": "4f78063c6c0757df950aa3440cef9a2a6bd1c552c994c32237c3acc283e72ee6",
+          "source": "https://registry.npmjs.org/@mapbox/tiny-sdf/-/tiny-sdf-2.2.0.tgz",
+          "sourcePath": "package/LICENSE.txt"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "protobufjs": "7.6.5"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/protobufjs-LICENSE.txt",
+          "sha256": "49d6a1c9a623784c61c6cb70f773f3457faceb1914a13c8560a9823b7631950c",
+          "source": "https://registry.npmjs.org/protobufjs/-/protobufjs-7.6.5.tgz",
+          "sourcePath": "package/LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "lucide-react": "0.456.0"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/lucide-LICENSE.txt",
+          "sha256": "1e7290b35280a048667bbf0ebabac1c7fd52a75300e8b2946ac165715997f2bc",
+          "source": "https://registry.npmjs.org/lucide-react/-/lucide-react-0.456.0.tgz",
+          "sourcePath": "package/LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "class-variance-authority": "0.7.1"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/class-variance-authority-LICENSE.txt",
+          "sha256": "0ccbf956cffc8dcf515809433cb5242ee67c94513d46e48c261d68d0880de406",
+          "source": "https://registry.npmjs.org/class-variance-authority/-/class-variance-authority-0.7.1.tgz",
+          "sourcePath": "package/LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@algolia/abtesting": "1.22.0",
+        "@algolia/client-abtesting": "5.56.0",
+        "@algolia/client-insights": "5.56.0",
+        "@algolia/client-query-suggestions": "5.56.0",
+        "@algolia/ingestion": "1.56.0",
+        "@algolia/monitoring": "1.56.0",
+        "@algolia/requester-fetch": "5.56.0",
+        "@algolia/cache-browser-local-storage": "4.27.0",
+        "@algolia/cache-common": "4.27.0",
+        "@algolia/cache-in-memory": "4.27.0",
+        "@algolia/client-account": "4.27.0",
+        "@algolia/client-analytics": ["4.27.0", "5.56.0"],
+        "@algolia/client-common": ["4.27.0", "5.56.0"],
+        "@algolia/client-personalization": ["4.27.0", "5.56.0"],
+        "@algolia/client-search": ["4.27.0", "5.56.0"],
+        "@algolia/logger-common": "4.27.0",
+        "@algolia/logger-console": "4.27.0",
+        "@algolia/recommend": ["4.27.0", "5.56.0"],
+        "@algolia/requester-browser-xhr": ["4.27.0", "5.56.0"],
+        "@algolia/requester-common": "4.27.0",
+        "@algolia/requester-node-http": ["4.27.0", "5.56.0"],
+        "@algolia/transporter": "4.27.0",
+        "algoliasearch": ["4.27.0", "5.56.0"]
+      },
+      "verification": {
+        "kind": "mixed-installed-and-release-source",
+        "description": "Current package texts were verified against matching installed package names and versions. The legacy 4.27.0 packages omit LICENSE; their full MIT notice is retained from the pinned 4.27.0 release source. Per-file package maps distinguish these cases. Published archive integrity was not verified."
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/algolia-abtesting-LICENSE.txt",
+          "sha256": "4228dcd9ab9a4b6a635457ebdb937fbce06d8aab61ad16812fb5fd2ff186c88c",
+          "source": "https://registry.npmjs.org/@algolia/abtesting/-/abtesting-1.22.0.tgz",
+          "sourcePath": "LICENSE",
+          "packages": {
+            "@algolia/abtesting": "1.22.0",
+            "@algolia/client-abtesting": "5.56.0",
+            "@algolia/client-insights": "5.56.0",
+            "@algolia/client-query-suggestions": "5.56.0",
+            "@algolia/ingestion": "1.56.0",
+            "@algolia/monitoring": "1.56.0",
+            "@algolia/requester-fetch": "5.56.0",
+            "@algolia/client-analytics": "5.56.0",
+            "@algolia/client-common": "5.56.0",
+            "@algolia/client-personalization": "5.56.0",
+            "@algolia/client-search": "5.56.0",
+            "@algolia/recommend": "5.56.0",
+            "@algolia/requester-browser-xhr": "5.56.0",
+            "@algolia/requester-node-http": "5.56.0",
+            "algoliasearch": "5.56.0"
+          }
+        },
+        {
+          "path": "third-party/licenses/algolia-client-legacy-LICENSE.txt",
+          "sha256": "458da12c10b9d357a9a08dd01b132d753a65d8c389d7310ccc57d138a5b1dc37",
+          "source": "https://raw.githubusercontent.com/algolia/algoliasearch-client-javascript/66c692e07c1f635e844f11071a568e3d502538cb/LICENSE.md",
+          "sourcePath": "LICENSE.md",
+          "packages": {
+            "@algolia/cache-browser-local-storage": "4.27.0",
+            "@algolia/cache-common": "4.27.0",
+            "@algolia/cache-in-memory": "4.27.0",
+            "@algolia/client-account": "4.27.0",
+            "@algolia/client-analytics": "4.27.0",
+            "@algolia/client-common": "4.27.0",
+            "@algolia/client-personalization": "4.27.0",
+            "@algolia/client-search": "4.27.0",
+            "@algolia/logger-common": "4.27.0",
+            "@algolia/logger-console": "4.27.0",
+            "@algolia/recommend": "4.27.0",
+            "@algolia/requester-browser-xhr": "4.27.0",
+            "@algolia/requester-common": "4.27.0",
+            "@algolia/requester-node-http": "4.27.0",
+            "@algolia/transporter": "4.27.0",
+            "algoliasearch": "4.27.0"
+          }
+        }
+      ]
+    },
+    {
+      "packages": {
+        "tinyexec": "1.3.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/tinyexec-LICENSE.txt",
+          "sha256": "f95f668fe64081ddb4153b322e34fdd719b991285ed08177d5ad7133b7988d92",
+          "source": "https://registry.npmjs.org/tinyexec/-/tinyexec-1.3.1.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@babel/runtime": "7.29.7"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/babel-runtime-LICENSE.txt",
+          "sha256": "117da2af0d4ce0fe1c8e19b5cff9dcd806adf973d328d27b11d4448c4ff24f76",
+          "source": "https://registry.npmjs.org/@babel/runtime/-/runtime-7.29.7.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "flatbuffers": "24.12.23",
+        "long": "5.3.2"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/long-LICENSE.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "source": "https://registry.npmjs.org/long/-/long-5.3.2.tgz",
+          "sourcePath": "LICENSE",
+          "packages": {
+            "flatbuffers": "24.12.23",
+            "long": "5.3.2"
+          }
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@cmfcmf/docusaurus-search-local": "2.0.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/cmfcmf-docusaurus-search-local-LICENSE.txt",
+          "sha256": "e54821058b555becfb0d49b9bce8f9b238df2c39135133335b4ec8aea3c3f97d",
+          "source": "https://registry.npmjs.org/@cmfcmf/docusaurus-search-local/-/docusaurus-search-local-2.0.1.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@docusaurus/babel": "3.10.2",
+        "@docusaurus/bundler": "3.10.2",
+        "@docusaurus/core": "3.10.2",
+        "@docusaurus/cssnano-preset": "3.10.2",
+        "@docusaurus/logger": "3.10.2",
+        "@docusaurus/mdx-loader": "3.10.2",
+        "@docusaurus/module-type-aliases": "3.10.2",
+        "@docusaurus/plugin-content-blog": "3.10.2",
+        "@docusaurus/plugin-content-docs": "3.10.2",
+        "@docusaurus/plugin-content-pages": "3.10.2",
+        "@docusaurus/plugin-css-cascade-layers": "3.10.2",
+        "@docusaurus/plugin-debug": "3.10.2",
+        "@docusaurus/plugin-google-analytics": "3.10.2",
+        "@docusaurus/plugin-google-gtag": "3.10.2",
+        "@docusaurus/plugin-google-tag-manager": "3.10.2",
+        "@docusaurus/plugin-sitemap": "3.10.2",
+        "@docusaurus/plugin-svgr": "3.10.2",
+        "@docusaurus/preset-classic": "3.10.2",
+        "@docusaurus/theme-classic": "3.10.2",
+        "@docusaurus/theme-common": "3.10.2",
+        "@docusaurus/theme-search-algolia": "3.10.2",
+        "@docusaurus/theme-translations": "3.10.2",
+        "@docusaurus/tsconfig": "3.10.2",
+        "@docusaurus/types": "3.10.2",
+        "@docusaurus/utils": "3.10.2",
+        "@docusaurus/utils-common": "3.10.2",
+        "@docusaurus/utils-validation": "3.10.2",
+        "react-is": "16.13.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/docusaurus-LICENSE.txt",
+          "sha256": "52412d7bc7ce4157ea628bbaacb8829e0a9cb3c58f57f99176126bc8cf2bfc85",
+          "source": "https://registry.npmjs.org/@docusaurus/babel/-/babel-3.10.2.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "commander": ["10.0.1", "2.20.3", "4.1.1", "5.1.0", "7.2.0", "8.3.0"]
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/commander-LICENSE.txt",
+          "sha256": "04512a63dce4d2d506ad612dc0bd7681ccf6e3655f7b6eaef7dfac8323d1ec0b",
+          "source": "https://registry.npmjs.org/commander/-/commander-5.1.0.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@floating-ui/core": "1.8.0",
+        "@floating-ui/dom": "1.8.0",
+        "@floating-ui/react-dom": "2.1.9",
+        "@floating-ui/utils": "0.2.12"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/floating-ui-LICENSE.txt",
+          "sha256": "0e4c9a9b6c71019cbbea3bdc20b01223110a9035700f9c960c8fcbf78c2325ce",
+          "source": "https://registry.npmjs.org/@floating-ui/core/-/core-1.8.0.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@mdx-js/react": "3.1.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/mdx-js-react-license.txt",
+          "sha256": "c274d2be30a4def0f9344506f3fe6d15668890a8e6d3e3d6bea732b44af9e124",
+          "source": "https://registry.npmjs.org/@mdx-js/react/-/react-3.1.1.tgz",
+          "sourcePath": "license"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@protobufjs/aspromise": "1.1.2",
+        "@protobufjs/base64": "1.1.2",
+        "@protobufjs/codegen": "2.0.5",
+        "@protobufjs/eventemitter": "1.1.1",
+        "@protobufjs/fetch": "1.1.1",
+        "@protobufjs/float": "1.0.2",
+        "@protobufjs/path": "1.1.2",
+        "@protobufjs/pool": "1.1.0",
+        "@protobufjs/utf8": "1.1.2"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/protobufjs-helpers-LICENSE.txt",
+          "sha256": "a67b34a24a5daddcce46aea68c5004e4442bbfb63690329fa607bf4de4269794",
+          "source": "https://registry.npmjs.org/@protobufjs/aspromise/-/aspromise-1.1.2.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@radix-ui/number": "1.1.3",
+        "@radix-ui/primitive": "1.1.7",
+        "@radix-ui/react-arrow": "1.1.15",
+        "@radix-ui/react-collection": "1.1.15",
+        "@radix-ui/react-compose-refs": "1.1.5",
+        "@radix-ui/react-context": "1.2.2",
+        "@radix-ui/react-direction": "1.1.4",
+        "@radix-ui/react-dismissable-layer": "1.1.19",
+        "@radix-ui/react-focus-guards": "1.1.6",
+        "@radix-ui/react-focus-scope": "1.1.16",
+        "@radix-ui/react-id": "1.1.4",
+        "@radix-ui/react-popper": "1.3.7",
+        "@radix-ui/react-portal": "1.1.17",
+        "@radix-ui/react-presence": "1.1.10",
+        "@radix-ui/react-primitive": "2.1.10",
+        "@radix-ui/react-roving-focus": "1.1.19",
+        "@radix-ui/react-select": "2.3.7",
+        "@radix-ui/react-slot": "1.3.3",
+        "@radix-ui/react-tabs": "1.1.21",
+        "@radix-ui/react-use-callback-ref": "1.1.4",
+        "@radix-ui/react-use-controllable-state": "1.2.6",
+        "@radix-ui/react-use-effect-event": "0.0.5",
+        "@radix-ui/react-use-is-hydrated": "0.1.3",
+        "@radix-ui/react-use-layout-effect": "1.1.4",
+        "@radix-ui/react-use-previous": "1.1.4",
+        "@radix-ui/react-use-rect": "1.1.4",
+        "@radix-ui/react-use-size": "1.1.4",
+        "@radix-ui/react-visually-hidden": "1.2.11",
+        "@radix-ui/rect": "1.1.3"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/radix-ui-LICENSE.txt",
+          "sha256": "0e80a2d229d2fd4fc7e8636142ec5d0ff0bc031f14c15b682e2ac01dfd5b5138",
+          "source": "https://registry.npmjs.org/@radix-ui/number/-/number-1.1.3.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@swc/helpers": "0.5.23"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/swc-helpers-LICENSE.txt",
+          "sha256": "d96eba1f1881334d50ffc144276dfa98e147a415e7c591ecdfcb81680361dc91",
+          "source": "https://registry.npmjs.org/@swc/helpers/-/helpers-0.5.23.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@tanstack/react-table": "8.21.3",
+        "@tanstack/table-core": "8.21.3"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/tanstack-table-LICENSE.txt",
+          "sha256": "9db3f8ddd7031ab264b99bec49c221155d0c8649b53dd4aa007f2041d36cdf5f",
+          "source": "https://registry.npmjs.org/@tanstack/react-table/-/react-table-8.21.3.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@types/command-line-args": "5.2.3",
+        "@types/command-line-usage": "5.0.4",
+        "@types/geojson": "7946.0.16",
+        "@types/mdx": "2.0.14",
+        "@types/node": ["17.0.45", "20.19.43", "22.19.17"],
+        "@types/offscreencanvas": "2019.7.3",
+        "@types/prismjs": "1.26.6",
+        "@types/react": "19.0.8",
+        "@types/react-dom": "19.0.3",
+        "@types/supercluster": "7.1.3"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/definitely-typed-LICENSE.txt",
+          "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+          "source": "https://registry.npmjs.org/@types/command-line-args/-/command-line-args-5.2.3.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "ansi-styles": ["4.3.0", "6.2.3"],
+        "chalk": ["4.1.2", "5.6.2"],
+        "copy-text-to-clipboard": "3.2.2",
+        "has-flag": "4.0.0",
+        "supports-color": ["7.2.0", "8.1.1"]
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/chalk-license.txt",
+          "sha256": "48da2f39e100d4085767e94966b43f4fa95ff6a0698fba57ed460914e35f94a0",
+          "source": "https://registry.npmjs.org/ansi-styles/-/ansi-styles-4.3.0.tgz",
+          "sourcePath": "license",
+          "packages": {
+            "ansi-styles": "4.3.0",
+            "chalk": "4.1.2",
+            "has-flag": "4.0.0",
+            "supports-color": "7.2.0"
+          }
+        },
+        {
+          "path": "third-party/licenses/chalk-license-5c932d88.txt",
+          "sha256": "5c932d88256b4ab958f64a856fa48e8bd1f55bc1d96b8149c65689e0c61789d3",
+          "source": "https://registry.npmjs.org/copy-text-to-clipboard/-/copy-text-to-clipboard-3.2.2.tgz",
+          "sourcePath": "license",
+          "packages": {
+            "ansi-styles": "6.2.3",
+            "chalk": "5.6.2",
+            "copy-text-to-clipboard": "3.2.2",
+            "supports-color": "8.1.1"
+          }
+        }
+      ]
+    },
+    {
+      "packages": {
+        "aria-hidden": "1.2.6",
+        "react-remove-scroll": "2.7.2",
+        "react-style-singleton": "2.2.3",
+        "use-callback-ref": "1.3.3",
+        "use-sidecar": "1.1.3"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/aria-hidden-LICENSE.txt",
+          "sha256": "30f0cfddf483d1128e3610205020f2041a6c5e837aa999e0aa82e5576187d4a9",
+          "source": "https://registry.npmjs.org/aria-hidden/-/aria-hidden-1.2.6.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "array-back": ["3.1.0", "6.2.3"],
+        "command-line-usage": "7.0.4",
+        "find-replace": "3.0.0"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/array-back-LICENSE.txt",
+          "sha256": "3de0959efc0338fb102e365751fb0a2ff61bea1ac2b5eef2d924836d4e6c199f",
+          "source": "https://registry.npmjs.org/array-back/-/array-back-3.1.0.tgz",
+          "sourcePath": "LICENSE",
+          "packages": {
+            "array-back": "3.1.0",
+            "find-replace": "3.0.0"
+          }
+        },
+        {
+          "path": "third-party/licenses/array-back-LICENCE.txt",
+          "sha256": "5e0cfa95d18357dfb6436568dad1aff959585cc598ff40f3af9d43fbb14a36f4",
+          "source": "https://registry.npmjs.org/command-line-usage/-/command-line-usage-7.0.4.tgz",
+          "sourcePath": "LICENCE",
+          "packages": {
+            "array-back": "6.2.3",
+            "command-line-usage": "7.0.4"
+          }
+        }
+      ]
+    },
+    {
+      "packages": {
+        "iconv-lite": ["0.4.24", "0.6.3"]
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/iconv-lite-LICENSE.txt",
+          "sha256": "ac779f7314c74f232ef847ea86e714abe25cf6eeb5cc97b69451b74e2af6492d",
+          "source": "https://registry.npmjs.org/iconv-lite/-/iconv-lite-0.4.24.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "chalk-template": "0.4.0"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/chalk-template-license.txt",
+          "sha256": "c8b76ec2c91d2f206637fb71b83c98a3d6a18a20a13ec5f39e107dc1d959e25d",
+          "source": "https://registry.npmjs.org/chalk-template/-/chalk-template-0.4.0.tgz",
+          "sourcePath": "license"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "clsx": "2.1.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/clsx-license.txt",
+          "sha256": "9a9edad7baae52622bddf3c15b2ef8a33d2c89f2d25408ad13e8a7481c6b0c97",
+          "source": "https://registry.npmjs.org/clsx/-/clsx-2.1.1.tgz",
+          "sourcePath": "license"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "color-convert": "2.0.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/color-convert-LICENSE.txt",
+          "sha256": "693866fc419c6f61c8570438ec00659d156ec2b4d4a4d04091711f5f11a365d4",
+          "source": "https://registry.npmjs.org/color-convert/-/color-convert-2.0.1.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "color-name": "1.1.4"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/color-name-LICENSE.txt",
+          "sha256": "c064f7a3e353bc1bc977f3c897941c75ef763f44f41677e0a15370ca0853d6e2",
+          "source": "https://registry.npmjs.org/color-name/-/color-name-1.1.4.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "command-line-args": "5.2.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/command-line-args-LICENSE.txt",
+          "sha256": "74f4ebc4d2723d18fed2d329957021baac966654b1a0581cbc8be1d4a87d8e98",
+          "source": "https://registry.npmjs.org/command-line-args/-/command-line-args-5.2.1.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "typical": ["4.0.0", "7.3.0"]
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/typical-LICENSE.txt",
+          "sha256": "90d08e6c734954840eb804b9778f1ca87697989ac25a1b6ff95ac2893d9c8cc2",
+          "source": "https://registry.npmjs.org/typical/-/typical-7.3.0.tgz",
+          "sourcePath": "LICENSE",
+          "packages": {
+            "typical": "7.3.0"
+          }
+        },
+        {
+          "path": "third-party/licenses/typical-LICENSE-b7673556.txt",
+          "sha256": "b76735564b0f969e78755409689d96d93de2d042dae858175c89297c647a6814",
+          "source": "https://registry.npmjs.org/typical/-/typical-4.0.0.tgz",
+          "sourcePath": "LICENSE",
+          "packages": {
+            "typical": "4.0.0"
+          }
+        }
+      ]
+    },
+    {
+      "packages": {
+        "csstype": "3.2.3"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/csstype-LICENSE.txt",
+          "sha256": "11d55bd4541c75ee7879547ac49089c489163dae49551389713c3d026cab383e",
+          "source": "https://registry.npmjs.org/csstype/-/csstype-3.2.3.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "detect-node-es": "1.1.0"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/detect-node-es-LICENSE.txt",
+          "sha256": "54b32293ea560d22cd9b62af9b2cda1a030d910a48c6601d227c5ff2338d95f8",
+          "source": "https://registry.npmjs.org/detect-node-es/-/detect-node-es-1.1.0.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "earcut": "2.2.4"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/earcut-LICENSE.txt",
+          "sha256": "cd661c432ea8243974e6fde6fc433ebee3e96525ca8b66321b9d9971674ede60",
+          "source": "https://registry.npmjs.org/earcut/-/earcut-2.2.4.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "path-to-regexp": ["0.1.13", "1.9.0", "3.3.0"]
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/path-to-regexp-LICENSE.txt",
+          "sha256": "4eeb3271453a891df609e5a9f4ee79a68307f730c13417a3bfeffa604ac8cf25",
+          "source": "https://registry.npmjs.org/path-to-regexp/-/path-to-regexp-0.1.13.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "get-nonce": "1.0.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/get-nonce-LICENSE.txt",
+          "sha256": "acf3b087b348d2f2e731b9d4131af185aad694c1204ce14a46909483fd42da05",
+          "source": "https://registry.npmjs.org/get-nonce/-/get-nonce-1.0.1.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "gl-matrix": "3.4.4"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/gl-matrix-LICENSE.txt",
+          "sha256": "af62d31a0cdc1bf95d5e19428c3e0de368b727d9d5b6b6cdb466f8a52e68ad06",
+          "source": "https://registry.npmjs.org/gl-matrix/-/gl-matrix-3.4.4.tgz",
+          "sourcePath": "LICENSE.md"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "history": "4.10.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/history-LICENSE.txt",
+          "sha256": "079b9fe13858745a8faeaf305231a339b63ba13f36b65e6e9eca94d89196c456",
+          "source": "https://registry.npmjs.org/history/-/history-4.10.1.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "hoist-non-react-statics": "3.3.2"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/hoist-non-react-statics-LICENSE.txt",
+          "sha256": "eb32ff0ec52b6ea86e3d3e06c6ad1b68ee03798b6729af13919f6d5c14b368f3",
+          "source": "https://registry.npmjs.org/hoist-non-react-statics/-/hoist-non-react-statics-3.3.2.tgz",
+          "sourcePath": "LICENSE.md"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "htm": "3.1.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/htm-LICENSE.txt",
+          "sha256": "740725f7252e750af735d0028cc534970772f513331e9f68150fede8fb3ce00f",
+          "source": "https://registry.npmjs.org/htm/-/htm-3.1.1.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "js-tokens": "4.0.0"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/js-tokens-LICENSE.txt",
+          "sha256": "2213d91c606205c71eb051a199478cdc2adde945893404d7f1421436dd6d5cc1",
+          "source": "https://registry.npmjs.org/js-tokens/-/js-tokens-4.0.0.tgz",
+          "sourcePath": "LICENSE",
+          "packages": {
+            "js-tokens": "4.0.0"
+          }
+        }
+      ]
+    },
+    {
+      "packages": {
+        "json-bignum": "0.0.3"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/json-bignum-LICENSE.txt",
+          "sha256": "99abe8adce6d4fca0a75c2215d32036dc4c482198eeef0510955153980a97961",
+          "source": "https://registry.npmjs.org/json-bignum/-/json-bignum-0.0.3.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "lodash": "4.18.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/lodash-LICENSE.txt",
+          "sha256": "f71e8ed126b46346494aad5486874cd8f0aafe95092ed67d2e3cb6110f939abc",
+          "source": "https://registry.npmjs.org/lodash/-/lodash-4.18.1.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "lodash.camelcase": "4.3.0"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/lodash.camelcase-LICENSE.txt",
+          "sha256": "ffd8b33b354585f4ce119f19c53728281e48a97b074491eb6bf6d5c5ff305272",
+          "source": "https://registry.npmjs.org/lodash.camelcase/-/lodash.camelcase-4.3.0.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "loose-envify": "1.4.0"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/loose-envify-LICENSE.txt",
+          "sha256": "4eb7543b08d955a6d23fcc224601d43ff566e775be918805e26210d7f6eb4893",
+          "source": "https://registry.npmjs.org/loose-envify/-/loose-envify-1.4.0.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "lunr-languages": "1.20.0"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/lunr-languages-LICENSE.txt",
+          "sha256": "1a2c0a1e111a34ce11f56d6b7ee6270efe616dfaa90c5858312d5052e5778d72",
+          "source": "https://registry.npmjs.org/lunr-languages/-/lunr-languages-1.20.0.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "mark.js": "8.11.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/mark.js-LICENSE.txt",
+          "sha256": "402936bcc8f1b6947750eb9193183d7d0c4dbca3c0ba06398571d94ee85c24be",
+          "source": "https://registry.npmjs.org/mark.js/-/mark.js-8.11.1.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "nprogress": "0.2.0"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/nprogress-License.txt",
+          "sha256": "d90e3b520a248648dcb9aad1a1c932aa33bf8ea09fbb1965d3ca6a2bfcc4fd0a",
+          "source": "https://registry.npmjs.org/nprogress/-/nprogress-0.2.0.tgz",
+          "sourcePath": "License.md"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "object-assign": "4.1.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/object-assign-license.txt",
+          "sha256": "6fb9754611c20f6649f68805e8c990e83261f29316e29de9e6cedae607b8634c",
+          "source": "https://registry.npmjs.org/object-assign/-/object-assign-4.1.1.tgz",
+          "sourcePath": "license"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "parse-numeric-range": "1.3.0"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/parse-numeric-range-LICENSE.txt",
+          "sha256": "53a3985388c606d77e38e5bd225a8a433fd0e206c5287004fb1c2cb673affb3c",
+          "source": "https://registry.npmjs.org/parse-numeric-range/-/parse-numeric-range-1.3.0.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "prism-react-renderer": "2.4.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/prism-react-renderer-LICENSE.txt",
+          "sha256": "f0b13db195ed479e26f203b8d8c69c52a20e87b9d8982474b84d81152e47e382",
+          "source": "https://registry.npmjs.org/prism-react-renderer/-/prism-react-renderer-2.4.1.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "prismjs": "1.30.0"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/prismjs-LICENSE.txt",
+          "sha256": "2b947f0901a7ffcf08a89957da9783c0e9c6e72cb6ce8e959f501ab5409e4d2b",
+          "source": "https://registry.npmjs.org/prismjs/-/prismjs-1.30.0.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "prop-types": "15.8.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/prop-types-LICENSE.txt",
+          "sha256": "f657f99d3fb9647db92628e96007aabb46e5f04f33e49999075aab8e250ca7ce",
+          "source": "https://registry.npmjs.org/prop-types/-/prop-types-15.8.1.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "react-resizable-panels": "4.12.3"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/react-resizable-panels-LICENSE.txt",
+          "sha256": "a8f1e0280bf14adcf5d017547db85eb5c3bac0feb1690ca98650874002eaa8ea",
+          "source": "https://registry.npmjs.org/react-resizable-panels/-/react-resizable-panels-4.12.3.tgz",
+          "sourcePath": "LICENSE.md"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "react-router": "5.3.4",
+        "react-router-dom": "5.3.4"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/react-router-LICENSE.txt",
+          "sha256": "f8028d6599b4b781d151ba12c534ff23a9fce4f3bb3f417778302ed8970306e2",
+          "source": "https://registry.npmjs.org/react-router/-/react-router-5.3.4.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "resolve-pathname": "3.0.0",
+        "value-equal": "1.0.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/value-equal-LICENSE.txt",
+          "sha256": "e0dca6c79586466b5df4c3b31766391152dc4074978fd3c68fe10da744d0f114",
+          "source": "https://registry.npmjs.org/resolve-pathname/-/resolve-pathname-3.0.0.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "safer-buffer": "2.1.2"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/safer-buffer-LICENSE.txt",
+          "sha256": "4bc935e71be198c67ddf3c2b5fddb195f6edc182bfc155a96a6db61b44b494b9",
+          "source": "https://registry.npmjs.org/safer-buffer/-/safer-buffer-2.1.2.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "uuid": "11.1.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/uuid-LICENSE.txt",
+          "sha256": "beaa6b04fb82e41dd2ad679e19e27953afb5999b1abbb455b6564e78ebfeb332",
+          "source": "https://registry.npmjs.org/uuid/-/uuid-11.1.1.tgz",
+          "sourcePath": "LICENSE.md"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "table-layout": "4.1.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/table-layout-LICENSE.txt",
+          "sha256": "34d9ef70cefadf08d98647250ee23789d4357a4fccc16f7bb3b60671507702f4",
+          "source": "https://registry.npmjs.org/table-layout/-/table-layout-4.1.1.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "tailwind-merge": "3.6.0"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/tailwind-merge-LICENSE.txt",
+          "sha256": "d4c70c7ce38cea8778f0aed3fc0bef0a9dbd27f13bd8b6773cbd6d37941971e5",
+          "source": "https://registry.npmjs.org/tailwind-merge/-/tailwind-merge-3.6.0.tgz",
+          "sourcePath": "LICENSE.md"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "tiny-invariant": "1.3.3",
+        "tiny-warning": "1.0.3"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/tiny-warning-LICENSE.txt",
+          "sha256": "b1c501095de70182748cb8e8d97ac5577701a4ef3b755ba30d59fd87b24bdb0f",
+          "source": "https://registry.npmjs.org/tiny-invariant/-/tiny-invariant-1.3.3.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "tslib": ["1.14.1", "2.8.1"]
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/tslib-LICENSE.txt",
+          "sha256": "210b19e543130388c68654b7497e967119ce17145f66ab7d85688fbd70f08751",
+          "source": "https://registry.npmjs.org/tslib/-/tslib-2.8.1.tgz",
+          "sourcePath": "LICENSE.txt"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "undici-types": "6.21.0"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/undici-types-LICENSE.txt",
+          "sha256": "a6db8096b2707bc0102d256917d4d33f298ba36d8c3f25de067a2b5bb379db27",
+          "source": "https://registry.npmjs.org/undici-types/-/undici-types-6.21.0.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "wordwrapjs": "5.1.1"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/wordwrapjs-LICENSE.txt",
+          "sha256": "9b91ef4419eb7d128ae9742ff1e0cf352debe50a1a3813894e13159a12aef2d9",
+          "source": "https://registry.npmjs.org/wordwrapjs/-/wordwrapjs-5.1.1.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "zod": "4.6.6"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/zod-LICENSE.txt",
+          "sha256": "3f1189b28e3866e0d979968d466b78f813f76827cfdca1fbb124cc0a5c8841f8",
+          "source": "https://registry.npmjs.org/zod/-/zod-4.6.6.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "zustand": "5.0.8"
+      },
+      "verification": {
+        "kind": "installed-package-text"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/zustand-LICENSE.txt",
+          "sha256": "c1e6e266563517467b1bf874817d23e426f3149252bd7d42758cd697514b8417",
+          "source": "https://registry.npmjs.org/zustand/-/zustand-5.0.8.tgz",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@turf/helpers": "6.5.0"
+      },
+      "verification": {
+        "kind": "release-source",
+        "description": "Complete upstream license at the exact source revision recorded by the component's npm version metadata; this does not verify the published archive bytes.",
+        "metadata": "https://registry.npmjs.org/@turf/helpers/6.5.0"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/turf-helpers-LICENSE.txt",
+          "sha256": "f9b32b82fd5a1d3a990526d86da97f42fb805d9f4d9f978125c4679b674fce44",
+          "source": "https://raw.githubusercontent.com/Turfjs/turf/5375941072b90d489389db22b43bfe809d5e451e/packages/turf-helpers/LICENSE",
+          "sourcePath": "packages/turf-helpers/LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@webgpu/types": "0.1.72"
+      },
+      "verification": {
+        "kind": "release-source",
+        "description": "Complete upstream license at the exact source revision recorded by the component's npm version metadata; this does not verify the published archive bytes.",
+        "metadata": "https://registry.npmjs.org/@webgpu/types/0.1.72"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/webgpu-types-LICENSE.txt",
+          "sha256": "ad88400fc55c2871ba2ed33930dc13001ef01907c2ddcbfa3caa8656e9142f05",
+          "source": "https://raw.githubusercontent.com/gpuweb/types/bcb683e961c619ae5ecf6696e55507602a07609e/LICENSE",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "kdbush": "4.1.0"
+      },
+      "verification": {
+        "kind": "release-source",
+        "description": "Complete upstream license at the exact source revision recorded by the component's npm version metadata; this does not verify the published archive bytes.",
+        "metadata": "https://registry.npmjs.org/kdbush/4.1.0"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/kdbush-LICENSE.txt",
+          "sha256": "0aba693a2c2e5b1b1465f9e06d29c21769450add9dbb7dc915b41a60e900196f",
+          "source": "https://raw.githubusercontent.com/mourner/kdbush/fd8deb4a173b1db1d90a47bed759d71cb9a399d9/LICENSE",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "mjolnir.js": "3.1.1"
+      },
+      "verification": {
+        "kind": "release-source",
+        "description": "Complete upstream license at the exact source revision recorded by the component's npm version metadata; this does not verify the published archive bytes.",
+        "metadata": "https://registry.npmjs.org/mjolnir.js/3.1.1"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/mjolnir.js-LICENSE.txt",
+          "sha256": "f8493f7af651a9f241f8476e6c6f1d2b43a51343dc0a08d33cb908bf3c81a0b0",
+          "source": "https://raw.githubusercontent.com/visgl/mjolnir.js/967c40ee44f9b22e41de17b76dac14937974de62/LICENSE",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "supercluster": "8.0.1"
+      },
+      "verification": {
+        "kind": "release-source",
+        "description": "Complete upstream license at the exact source revision recorded by the component's npm version metadata; this does not verify the published archive bytes.",
+        "metadata": "https://registry.npmjs.org/supercluster/8.0.1"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/supercluster-LICENSE.txt",
+          "sha256": "b8878372a0d7d1c303f48659ddbd6881807cd2196e4af2f548d8da0c0f7c4d71",
+          "source": "https://raw.githubusercontent.com/mapbox/supercluster/41bb4ac392df64e6260ada6608f76709b0d54a8f/LICENSE",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@cmfcmf/docusaurus-search-local": "2.0.1"
+      },
+      "component": {
+        "name": "lunr",
+        "version": "2.3.9",
+        "relationship": "Embedded and modified in @cmfcmf/docusaurus-search-local 2.0.1; lib/lunr.js identifies Lunr 2.3.9 and its copyright."
+      },
+      "verification": {
+        "kind": "embedded-component-source",
+        "description": "Complete upstream license at the exact source revision recorded by the component's npm version metadata; this does not verify the published archive bytes.",
+        "metadata": "https://registry.npmjs.org/lunr/2.3.9"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/lunr-LICENSE.txt",
+          "sha256": "ae33f5a0d538cd93de1136a052ffa734b59d6b28e7cfc19e03de1d8b5d9f40ea",
+          "source": "https://raw.githubusercontent.com/olivernn/lunr.js/aa5a878f62a6bba1e8e5b95714899e17e8150b38/LICENSE",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@duckdb/duckdb-wasm": "1.32.0"
+      },
+      "component": {
+        "name": "js-sha256",
+        "version": "0.11.1",
+        "relationship": "Embedded in the @duckdb/duckdb-wasm 1.32.0 JavaScript worker; retained separately from native WebAssembly component notices."
+      },
+      "verification": {
+        "kind": "embedded-component-source",
+        "description": "Complete upstream license at the exact source revision recorded by the component's npm version metadata; this does not verify the published archive bytes.",
+        "metadata": "https://registry.npmjs.org/js-sha256/0.11.1"
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/js-sha256-LICENSE.txt",
+          "sha256": "0fea2e0cffe72ee17adc25c42e55daf5c87c6e9cd5b3362ee4213890bda0ee7c",
+          "source": "https://raw.githubusercontent.com/emn178/js-sha256/7912494a5ae277660131557401b91f11f47c96d2/LICENSE.txt",
+          "sourcePath": "LICENSE.txt"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "@algolia/autocomplete-core": ["1.19.2", "1.19.9"],
+        "@algolia/autocomplete-js": "1.19.9",
+        "@algolia/autocomplete-plugin-algolia-insights": ["1.19.2", "1.19.9"],
+        "@algolia/autocomplete-preset-algolia": "1.19.9",
+        "@algolia/autocomplete-shared": ["1.19.2", "1.19.9"],
+        "@algolia/autocomplete-theme-classic": "1.19.9"
+      },
+      "verification": {
+        "kind": "release-source",
+        "description": "Complete license at the pinned commit resolved from the exact upstream release tag; this is not archive-byte verification."
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/algolia-autocomplete-LICENSE.txt",
+          "sha256": "1e605499213e06118cc81abc00b32bbb33ead185d9b0e190f2662588e8806f02",
+          "source": "https://raw.githubusercontent.com/algolia/autocomplete/b91d7db0162aebcde77c5f4567d4b1bd44d9d939/LICENSE",
+          "sourcePath": "LICENSE",
+          "additionalSources": [
+            {
+              "source": "https://raw.githubusercontent.com/algolia/autocomplete/de8a1955e67b8df9a7f29f8114e3c579de86bab1/LICENSE",
+              "sourcePath": "LICENSE",
+              "packages": {
+                "@algolia/autocomplete-core": "1.19.2",
+                "@algolia/autocomplete-plugin-algolia-insights": "1.19.2",
+                "@algolia/autocomplete-shared": "1.19.2"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "packages": {
+        "infima": "0.2.0-alpha.45"
+      },
+      "verification": {
+        "kind": "release-source",
+        "description": "Complete license at the pinned commit resolved from the exact upstream release tag; this is not archive-byte verification."
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/infima-LICENSE.txt",
+          "sha256": "52412d7bc7ce4157ea628bbaacb8829e0a9cb3c58f57f99176126bc8cf2bfc85",
+          "source": "https://raw.githubusercontent.com/facebookincubator/infima/205b8aedc62496839991b75a8bc2922350766fe4/LICENSE",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    },
+    {
+      "packages": {
+        "react-remove-scroll-bar": "2.3.8"
+      },
+      "verification": {
+        "kind": "upstream-project-license",
+        "description": "Version 2.3.8 declares MIT but its installed distribution omits a LICENSE. This is the complete maintainer-provided upstream LICENSE added at the pinned commit. The npm gitHead was unavailable; this is not exact-release or archive-byte verification."
+      },
+      "files": [
+        {
+          "path": "third-party/licenses/react-remove-scroll-bar-LICENSE.txt",
+          "sha256": "a79aae0c0f21990d9d963bb3c5a79cdcea9a46f8523ba55c58d7fe776b6ebc84",
+          "source": "https://raw.githubusercontent.com/theKashey/react-remove-scroll-bar/7301c160fda44cb8cf2b9fdfde61efad35736196/LICENSE",
+          "sourcePath": "LICENSE"
+        }
+      ]
+    }
+  ]
+}

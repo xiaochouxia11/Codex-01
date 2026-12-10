@@ -1,0 +1,59 @@
+{
+  "name": "traces-gl-workspace",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/tracevis",
+    "apps/demo",
+    "apps/website"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace traces.gl && npm run build --workspace tracevis-demo && npm run build --workspace tracevis-website",
+    "dev": "npm run dev --workspace tracevis-demo",
+    "dev:website": "npm run start --workspace tracevis-website",
+    "format": "prettier --check .",
+    "format:write": "prettier --write .",
+    "licenses:check": "node --test scripts/generate-third-party-licenses.test.mjs && node scripts/generate-third-party-licenses.mjs --check && npm run provenance:check",
+    "licenses:generate": "node scripts/generate-third-party-licenses.mjs --write",
+    "notices:check": "node scripts/distribution-notices.mjs --check source",
+    "package:smoke": "node scripts/smoke-package-consumer.mjs",
+    "provenance:check": "node --test scripts/check-source-provenance.test.mjs && node scripts/check-source-provenance.mjs",
+    "test": "npm run licenses:check && npm run test:notices && npm run test:package-config && npm run test:llm && npm run test --workspace traces.gl && npm run test --workspace tracevis-demo",
+    "test:notices": "node --test scripts/distribution-notices.test.mjs && npm run notices:check",
+    "test:package-config": "node --test scripts/smoke-package-consumer.test.mjs",
+    "test:llm": "node test/llm/validate-llm-assets.mjs",
+    "types": "npm run types --workspace traces.gl && npm run build --workspace traces.gl && npm run types --workspace tracevis-demo && npm run types --workspace tracevis-website"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "@luma.gl/core": "9.4.0",
+    "@luma.gl/engine": "9.4.0",
+    "@luma.gl/shadertools": "9.4.0",
+    "@luma.gl/webgl": "9.4.0",
+    "@types/react": "19.0.8",
+    "@types/react-dom": "19.0.3",
+    "prettier": "^3.6.2",
+    "typescript": "5.7.3"
+  },
+  "overrides": {
+    "@luma.gl/core": "9.4.0",
+    "@luma.gl/engine": "9.4.0",
+    "@luma.gl/shadertools": "9.4.0",
+    "@luma.gl/webgl": "9.4.0",
+    "@types/react": "19.0.8",
+    "@types/react-dom": "19.0.3",
+    "uuid": "11.1.1",
+    "copy-webpack-plugin@11.0.0": {
+      "serialize-javascript": "7.1.4"
+    },
+    "css-minimizer-webpack-plugin@5.0.1": {
+      "serialize-javascript": "7.1.4"
+    },
+    "react": "19.0.0",
+    "react-dom": "19.0.0",
+    "tinypool": "2.2.0"
+  }
+}

@@ -1,0 +1,140 @@
+{
+  "name": "traces.gl",
+  "version": "0.1.0",
+  "private": true,
+  "description": "High-performance components for building custom trace visualization applications.",
+  "type": "module",
+  "sideEffects": [
+    "**/*.css"
+  ],
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    "./automation": {
+      "types": "./dist/community/automation/index.d.ts",
+      "import": "./dist/community/automation/index.js"
+    },
+    "./trace-layers": {
+      "types": "./dist/community/trace-layers/index.d.ts",
+      "import": "./dist/community/trace-layers/index.js"
+    },
+    "./trace-layers/layers": {
+      "types": "./dist/community/trace-layers/layers/index.d.ts",
+      "import": "./dist/community/trace-layers/layers/index.js"
+    },
+    "./trace-layers/trace": {
+      "types": "./dist/community/trace-layers/trace/index.d.ts",
+      "import": "./dist/community/trace-layers/trace/index.js"
+    },
+    "./trace-layers/loaders": {
+      "types": "./dist/community/trace-layers/loaders/index.d.ts",
+      "import": "./dist/community/trace-layers/loaders/index.js"
+    },
+    "./trace-layers/react": {
+      "types": "./dist/community/trace-layers/react/index.d.ts",
+      "import": "./dist/community/trace-layers/react/index.js"
+    },
+    "./arrow-utils": {
+      "types": "./dist/community/trace-layers/arrow-utils/index.d.ts",
+      "import": "./dist/community/trace-layers/arrow-utils/index.js"
+    },
+    "./infovis-layers": {
+      "types": "./dist/community/infovis-layers/index.d.ts",
+      "import": "./dist/community/infovis-layers/index.js"
+    },
+    "./panels": {
+      "types": "./dist/community/panels/index.d.ts",
+      "import": "./dist/community/panels/index.js"
+    },
+    "./widgets": {
+      "types": "./dist/community/widgets/index.d.ts",
+      "import": "./dist/community/widgets/index.js"
+    },
+    "./webmcp": {
+      "types": "./dist/community/webmcp/index.d.ts",
+      "import": "./dist/community/webmcp/index.js"
+    },
+    "./styles.css": "./dist/styles.css"
+  },
+  "scripts": {
+    "build": "npm run clean && tsc -p tsconfig.build.json && npm run build:css && npm run build:notices",
+    "build:css": "tailwindcss --postcss -c tailwind.config.ts -i src/styles.css -o dist/styles.css --minify",
+    "build:notices": "node ../../scripts/distribution-notices.mjs --write package",
+    "prepack": "node ../../scripts/distribution-notices.mjs --check package",
+    "clean": "rimraf dist",
+    "test": "vitest run",
+    "types": "tsc -p tsconfig.json --noEmit"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/openai/traces.gl.git",
+    "directory": "packages/tracevis"
+  },
+  "homepage": "https://github.com/openai/traces.gl#readme",
+  "bugs": {
+    "url": "https://github.com/openai/traces.gl/issues"
+  },
+  "keywords": [
+    "trace",
+    "chrome-trace",
+    "perfetto",
+    "deck.gl",
+    "visualization"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "dependencies": {
+    "@deck.gl-community/infovis-layers": "9.4.1",
+    "@deck.gl-community/panels": "9.4.1",
+    "@deck.gl-community/widgets": "9.4.1",
+    "@deck.gl/core": "9.4.0",
+    "@deck.gl/extensions": "9.4.0",
+    "@deck.gl/layers": "9.4.0",
+    "@deck.gl/react": "9.4.0",
+    "@deck.gl/widgets": "9.4.0",
+    "@luma.gl/core": "9.4.0",
+    "@luma.gl/engine": "9.4.0",
+    "@luma.gl/shadertools": "9.4.0",
+    "@luma.gl/webgl": "9.4.0",
+    "@luma.gl/webgpu": "9.4.0",
+    "@math.gl/core": "4.1.0",
+    "@math.gl/types": "4.1.0",
+    "@probe.gl/log": "4.1.1",
+    "@radix-ui/react-select": "^2.3.7",
+    "@radix-ui/react-slot": "^1.3.3",
+    "@radix-ui/react-tabs": "^1.1.21",
+    "@types/supercluster": "7.1.3",
+    "apache-arrow": "17.0.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "lucide-react": "0.456.0",
+    "mjolnir.js": "3.1.1",
+    "preact": "10.26.4",
+    "protobufjs": "7.6.5",
+    "tailwind-merge": "^3.6.0",
+    "zod": "4.6.6"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.17",
+    "happy-dom": "21.0.4",
+    "postcss-import": "15.1.0",
+    "react": "19.0.0",
+    "react-dom": "19.0.0",
+    "rimraf": "^6.0.1",
+    "tailwindcss": "^3.4.17",
+    "typescript": "5.7.3",
+    "vite": "6.4.6",
+    "vitest": "4.1.12"
+  }
+}

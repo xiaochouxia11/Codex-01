@@ -1,0 +1,29 @@
+{
+  "name": "tracevis-webmcp",
+  "version": "0.1.0",
+  "description": "Inspect, compare, and control traces loaded in an open traces.gl page through bounded WebMCP tools.",
+  "author": {
+    "name": "traces.gl contributors",
+    "url": "https://github.com/openai/traces.gl"
+  },
+  "homepage": "https://github.com/openai/traces.gl/blob/master/docs/webmcp.md",
+  "repository": "https://github.com/openai/traces.gl",
+  "license": "MIT",
+  "keywords": ["traces.gl", "tracevis", "webmcp", "codex", "performance"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "traces.gl",
+    "shortDescription": "Inspect and control an open traces.gl viewer.",
+    "longDescription": "Connect Codex to an already-open traces.gl page, discover loaded spans, inspect bounded timing and causal evidence, compare a primary baseline with a candidate trace, resolve ambiguous identifiers, and safely navigate the currently loaded trace through browser-native WebMCP without exposing raw trace data or general browser access.",
+    "developerName": "traces.gl contributors",
+    "category": "Developer Tools",
+    "capabilities": ["Interactive"],
+    "websiteURL": "https://github.com/openai/traces.gl",
+    "defaultPrompt": [
+      "Inspect the trace loaded in my open traces.gl page.",
+      "Find the longest render spans, inspect the first exact match, and zoom to it.",
+      "Compare the loaded baseline and candidate traces and summarize bounded regressions.",
+      "Inspect the selected span and separate observed evidence from performance hypotheses."
+    ]
+  }
+}

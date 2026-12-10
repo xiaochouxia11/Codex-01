@@ -1,0 +1,4 @@
+interface:
+  display_name: 'traces.gl'
+  short_description: 'Compare and inspect open traces.gl viewers'
+  default_prompt: 'Use $tracevis to compare, inspect, explain, and safely navigate traces loaded in my open traces.gl page.'

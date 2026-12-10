@@ -1,0 +1,30 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "include": ["src/**/*.ts", "src/**/*.tsx", "vitest.setup.ts", "vitest.config.ts"],
+  "compilerOptions": {
+    "noEmit": true,
+    "paths": {
+      "traces.gl/arrow-utils": [
+        "packages/tracevis/src/community/trace-layers/arrow-utils/index.ts"
+      ],
+      "traces.gl/infovis-layers": ["packages/tracevis/src/community/infovis-layers/index.ts"],
+      "traces.gl/panels": ["packages/tracevis/src/community/panels/index.ts"],
+      "traces.gl/trace-layers": ["packages/tracevis/src/community/trace-layers/index.ts"],
+      "traces.gl/trace-layers/layers": [
+        "packages/tracevis/src/community/trace-layers/layers/index.tsx"
+      ],
+      "traces.gl/trace-layers/loaders": [
+        "packages/tracevis/src/community/trace-layers/loaders/index.ts"
+      ],
+      "traces.gl/trace-layers/react": [
+        "packages/tracevis/src/community/trace-layers/react/index.ts"
+      ],
+      "traces.gl/trace-layers/trace": [
+        "packages/tracevis/src/community/trace-layers/trace/index.ts"
+      ],
+      "traces.gl/webmcp": ["packages/tracevis/src/community/webmcp/index.ts"],
+      "traces.gl/widgets": ["packages/tracevis/src/community/widgets/index.ts"]
+    },
+    "types": ["node", "react", "react-dom", "vitest/globals"]
+  }
+}

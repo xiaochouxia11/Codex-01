@@ -1,0 +1,77 @@
+.page {
+  margin: 0 auto;
+  max-width: 1440px;
+  padding: clamp(1.5rem, 4vw, 4rem);
+}
+
+.header {
+  align-items: flex-start;
+  display: flex;
+  gap: 2rem;
+  justify-content: space-between;
+  margin: 0 auto 2rem;
+  max-width: 1120px;
+}
+
+.header h1 {
+  font-size: clamp(2rem, 5vw, 4rem);
+  letter-spacing: -0.045em;
+  line-height: 1;
+  margin: 0.4rem 0 1rem;
+  max-width: 880px;
+}
+
+.header p {
+  color: var(--ifm-color-emphasis-700);
+  font-size: 1.05rem;
+  line-height: 1.65;
+  margin: 0;
+  max-width: 760px;
+}
+
+.eyebrow {
+  color: var(--ifm-color-primary);
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.example {
+  border: 1px solid var(--ifm-color-emphasis-300);
+  border-radius: 1rem;
+  box-shadow: 0 24px 70px color-mix(in srgb, var(--ifm-color-emphasis-900) 12%, transparent);
+  margin: 0 auto;
+  max-width: 1280px;
+  overflow: hidden;
+}
+
+.viewerFrame {
+  background: var(--ifm-background-surface-color);
+  border: 0;
+  display: block;
+  height: min(68vh, 720px);
+  min-height: 540px;
+  width: 100%;
+}
+
+.note {
+  background: var(--ifm-background-surface-color);
+  border-top: 1px solid var(--ifm-color-emphasis-300);
+  color: var(--ifm-color-emphasis-700);
+  font-size: 0.82rem;
+  margin: 0;
+  padding: 0.8rem 1rem;
+}
+
+@media (max-width: 720px) {
+  .header {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .viewerFrame {
+    height: 72vh;
+    min-height: 560px;
+  }
+}

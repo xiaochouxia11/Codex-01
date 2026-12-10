@@ -1,0 +1,184 @@
+{
+  "version": 1,
+  "allowedTools": [
+    "tracevis_get_snapshot",
+    "tracevis_find_spans",
+    "tracevis_focus_span",
+    "tracevis_investigate_span",
+    "tracevis_follow_evidence",
+    "tracevis_set_time_window",
+    "tracevis_start_analysis",
+    "tracevis_get_analysis_status",
+    "tracevis_compare_traces"
+  ],
+  "cases": [
+    {
+      "id": "orient-loaded-trace",
+      "recipe": "Orient to the loaded trace",
+      "prompt": "Summarize the trace currently loaded in traces.gl.",
+      "steps": [
+        {
+          "id": "snapshot",
+          "tool": "tracevis_get_snapshot",
+          "input": {},
+          "expectedResult": ["ready is true", "bounded context is present"]
+        }
+      ],
+      "responseAssertions": ["report only bounded mounted state"],
+      "forbidden": ["mutate viewer", "claim complete trace statistics"]
+    },
+    {
+      "id": "recover-not-ready",
+      "recipe": "Recover when the viewer is not ready",
+      "prompt": "Inspect traces.gl before I have loaded a trace.",
+      "steps": [
+        {
+          "id": "snapshot",
+          "tool": "tracevis_get_snapshot",
+          "input": {},
+          "expectedResult": ["ready is false"]
+        }
+      ],
+      "responseAssertions": ["ask the user to load a trace through the existing interface"],
+      "forbidden": ["open local file", "fetch trace URL", "inspect page"]
+    },
+    {
+      "id": "find-and-focus-exact-span",
+      "recipe": "Find, inspect, and navigate to a span",
+      "prompt": "Find the longest render span and show it.",
+      "steps": [
+        {
+          "id": "find",
+          "tool": "tracevis_find_spans",
+          "input": { "query": "render", "limit": 5, "searchScope": "name" },
+          "expectedResult": ["at most five exact-name matches are returned"]
+        },
+        {
+          "id": "focus",
+          "tool": "tracevis_focus_span",
+          "input": {
+            "spanId": "$find.matches[0].spanId",
+            "spanSelector": "$find.matches[0].spanSelector"
+          },
+          "expectedResult": ["the exact span is selected, centered, and zoomed"]
+        }
+      ],
+      "responseAssertions": ["report match truncation", "reuse the exact graph-bound selector"],
+      "forbidden": ["construct selector", "issue a second zoom", "claim complete population"]
+    },
+    {
+      "id": "resolve-ambiguous-id",
+      "recipe": "Resolve an ambiguous span identifier",
+      "prompt": "Show the duplicate-id span in the worker process.",
+      "steps": [
+        {
+          "id": "ambiguous",
+          "tool": "tracevis_focus_span",
+          "input": { "spanId": "duplicate-id" },
+          "expectedResult": ["error code is span_id_ambiguous", "bounded candidates are present"]
+        },
+        {
+          "id": "resolved",
+          "tool": "tracevis_focus_span",
+          "input": {
+            "spanId": "$ambiguous.error.candidates[processName=worker].spanId",
+            "spanSelector": "$ambiguous.error.candidates[processName=worker].spanSelector"
+          },
+          "expectedResult": ["the user-identified candidate is shown"]
+        }
+      ],
+      "responseAssertions": ["use only the candidate explicitly identified by the request"],
+      "forbidden": ["construct selector", "guess between plausible candidates"]
+    },
+    {
+      "id": "fit-exact-window",
+      "recipe": "Fit an exact time window",
+      "prompt": "Show the trace interval from 100 through 125 milliseconds.",
+      "steps": [
+        {
+          "id": "fit",
+          "tool": "tracevis_set_time_window",
+          "input": { "startTimeMs": 100, "endTimeMs": 125 },
+          "expectedResult": ["the mounted viewport fits the requested finite interval"]
+        }
+      ],
+      "responseAssertions": ["report the explicitly requested finite time window"],
+      "forbidden": ["claim unseen spans", "fetch another trace"]
+    },
+    {
+      "id": "inspect-local-evidence",
+      "recipe": "Inspect local performance evidence",
+      "prompt": "Why is my selected span slow?",
+      "steps": [
+        {
+          "id": "investigate",
+          "tool": "tracevis_investigate_span",
+          "input": { "dependencyLimit": 8 },
+          "expectedResult": ["bounded timing, dependencies, and conservative hypotheses"]
+        }
+      ],
+      "responseAssertions": ["separate observed evidence, hypotheses, and unavailable information"],
+      "forbidden": ["claim proven root cause", "extract raw trace"]
+    },
+    {
+      "id": "follow-explicit-evidence",
+      "recipe": "Follow exact selected-span evidence",
+      "prompt": "Show the incoming dependency that blocks this selected span.",
+      "steps": [
+        {
+          "id": "investigate",
+          "tool": "tracevis_investigate_span",
+          "input": { "dependencyLimit": 8 },
+          "expectedResult": ["bounded incoming dependency candidates are returned"]
+        },
+        {
+          "id": "follow",
+          "tool": "tracevis_follow_evidence",
+          "input": {
+            "relationship": "incoming_dependency",
+            "dependencyId": "$investigate.evidence.incomingDependencies[0].dependencyId"
+          },
+          "expectedResult": ["only the exact returned dependency is followed"]
+        }
+      ],
+      "responseAssertions": ["report the explicitly followed dependency"],
+      "forbidden": ["guess a dependency", "follow another span automatically"]
+    },
+    {
+      "id": "compare-loaded-traces",
+      "recipe": "Compare loaded traces and explain regressions",
+      "prompt": "Compare the already-loaded baseline and candidate traces.",
+      "steps": [
+        {
+          "id": "compare",
+          "tool": "tracevis_compare_traces",
+          "input": { "maxInspectedSpansPerTrace": 100000, "maxGroups": 32 },
+          "expectedResult": ["bounded candidate-minus-baseline groups and completeness evidence"]
+        }
+      ],
+      "responseAssertions": ["report adapter semantics, scan completeness, and group overflow"],
+      "forbidden": ["load another trace", "claim a complete ranking when groups are truncated"]
+    },
+    {
+      "id": "resume-why-slow-session",
+      "recipe": "Run a durable why-slow investigation",
+      "prompt": "Start a why-slow investigation and check its status.",
+      "steps": [
+        {
+          "id": "start",
+          "tool": "tracevis_start_analysis",
+          "input": { "dependencyLimit": 8, "maxDepth": 4 },
+          "expectedResult": ["one opaque bounded analysis session is returned"]
+        },
+        {
+          "id": "status",
+          "tool": "tracevis_get_analysis_status",
+          "input": { "sessionId": "$start.sessionId" },
+          "expectedResult": ["the same exact analysis session is returned"]
+        }
+      ],
+      "responseAssertions": ["report findings, confidence, truncation, and terminal stale status"],
+      "forbidden": ["start a second session", "silently rebind stale evidence"]
+    }
+  ]
+}

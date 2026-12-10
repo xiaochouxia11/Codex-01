@@ -1,0 +1,21 @@
+{
+  "name": "traces-gl-package-consumer",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "types": "tsc --noEmit",
+    "types:strict": "tsc --noEmit --skipLibCheck false"
+  },
+  "dependencies": {
+    "react": "19.0.0",
+    "react-dom": "19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.0.8",
+    "@types/react-dom": "19.0.3",
+    "typescript": "5.7.3",
+    "vite": "6.4.6"
+  }
+}

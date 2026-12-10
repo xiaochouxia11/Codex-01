@@ -1,0 +1,3867 @@
+import type { DeckTraceGraphVisualizationTheme } from './trace-visualization-theme';
+import { LIGHT_TRACE_VISUALIZATION_THEME } from './trace-visualization-theme';
+export type { DeckTraceGraphVisualizationTheme } from './trace-visualization-theme';
+import {
+  forwardRef,
+  ReactNode,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import { ContextMenuWidget, DeckWidgetTheme } from '@deck.gl/widgets';
+import { Matrix4 } from '@math.gl/core';
+import { h } from 'preact';
+import { boundsAreEqual, formatTimeMs, makeLayerFilter } from 'traces.gl/infovis-layers';
+
+import {
+  CommandDocumentationPanel,
+  commandManager,
+  DEFAULT_SHORTCUTS,
+  DocumentationLinksPanel,
+  formatShortcutKeyHTML,
+  KeyboardShortcutsPanel,
+  URLParametersPanel,
+} from '../../../../panels';
+import {
+  CommandToggleWidget,
+  createStudioSettingsWidget,
+  ModalWidget,
+  OmniBoxWidget,
+  ToastWidget,
+} from '../../../../widgets';
+import { getTraceBounds, getVerticalBounds, imperativeDeckController } from '../../../layers';
+import {
+  buildDeckBackgroundLayersForTrace,
+  buildDeckLayerForCriticalPath,
+  buildDeckLayerForTraceProcessActivitySummary,
+  buildDeckLayersForGrid,
+  buildDeckLayersForInstantsAndCounter,
+  buildDeckLayersForLegend,
+  buildDeckLayersForMinimapSpanIndicators,
+  buildDeckLayersForTimeAnchor,
+  buildDeckLayersForTrace,
+  buildOverviewLayers,
+  estimateLegendViewWidth,
+} from '../../../layers/layers/deck-layers';
+import {
+  buildTraceFilterSummary,
+  buildTracePreparedOverviewViewModel,
+  buildTracePreparedSceneHorizontalBounds,
+  buildTraceSelectedCrossProcessDependencySources,
+  buildTraceSelectedSameProcessDependencySourcesByProcessId,
+  buildTraceSelectionOverviewScenes,
+  computeTracePathHighlighting,
+  createTraceComparisonModelMatrix,
+  createTraceSpanOmniBoxSearchPredicate,
+  DEFAULT_TRACE_SPAN_SEARCH_RESULT_LIMIT,
+  getProcessRefIndex,
+  getTraceLayoutSpanLaneIndex,
+  hasTraceFilteredItems,
+  isSpanRef,
+  resolveTraceProcessRefTarget,
+  resolveTraceThreadRefTarget,
+  searchTraceSpanCandidates,
+  TRACE_COLOR,
+  TRACE_SPAN_FILTER_MASK_NONE,
+  TraceEngine,
+  truncateMiddle,
+} from '../../../trace';
+import { getHeapUsageProbeFields, log as traceLog } from '../../../trace/log';
+import { getTraceSpanBadgePresentation } from '../../utils/trace-span-badge-presentation';
+import { getTraceSpanBadgeStyleForRef } from '../../utils/trace-span-badge-style';
+import { CopyShortcutHint } from '../copy-shortcut-hint';
+import {
+  canFoldDeckTraceGraphProcessBelowSpan,
+  DECK_TRACE_GRAPH_CONTEXT_MENU_WIDGET_ID,
+  resolveDeckTraceGraphOverviewContextTimeMs,
+  resolveDeckTraceGraphOverviewContextViewport,
+} from './deck-trace-graph-context-menu';
+import {
+  isTraceRenderSpanObject,
+  resolveDeckTraceGraphHoverPayload,
+  resolveDeckTraceGraphOwnerHoverStats,
+} from './deck-trace-graph-hover';
+import {
+  dispatchTraceLaneFoldToolbarAdjustment,
+  getPickedTraceLaneOverflowLabel,
+} from './deck-trace-graph-lane-folding';
+import {
+  getOmniBoxSpanPreviewTarget,
+  getOmniBoxSpanVisibility,
+  OMNIBOX_SPAN_SEARCH_RESULT_DESCRIPTION_STYLE,
+  renderOmniBoxSpanVisibilityIndicator,
+} from './deck-trace-graph-omnibox';
+import { formatElapsedTimeAxisTick, formatTimeAxisOrigin } from './deck-trace-graph-time-format';
+import {
+  buildManagedOverviewDisplayBounds,
+  DeckWithManagedViews,
+  DeckWithManagedViewsRef,
+} from './deck-with-managed-views';
+import { useTimeMeasure } from './hooks/use-time-measure';
+import { TRACE_HOVER_POPUP_WIDGET_ID, TraceHoverPopupWidget } from './trace-hover-popup-widget';
+import { TraceLaneFoldToolbarWidget } from './trace-lane-fold-toolbar-widget';
+import {
+  findTraceLayoutRankLabelAnchor,
+  findTraceLayoutSpanGeometry,
+  findTraceLayoutThreadLabelAnchor,
+  getTraceLayoutSpanAnchorDeltaY,
+  resolvePendingTraceLayoutAnchor,
+} from './trace-layout-anchors';
+import { TraceLayoutBusyOverlay, useDeferredTraceLayoutUpdate } from './trace-layout-busy-overlay';
+import {
+  reserveTraceProcessRowActionLegendWidth,
+  TraceProcessRowActionWidget,
+} from './trace-process-row-action-widget';
+import { TraceTooltip } from './trace-tooltip';
+
+import type { DocumentationLinkItem, KeyboardShortcut, URLParameter } from '../../../../panels';
+import type { SettingsSchema, SettingsState } from '../../../../panels/lib/settings/settings';
+import type { SettingsChangeDescriptor } from '../../../../panels/lib/settings/settings-manager';
+import type {
+  OmniBoxOption,
+  OmniBoxResultsState,
+  OmniBoxResultsSummaryArgs,
+} from '../../../../widgets';
+import type {
+  CrossProcessDependencyRef,
+  ProcessRef,
+  SameProcessDependencyRef,
+  SpanRef,
+  ThreadRef,
+  TraceColorScheme,
+  TraceCrossProcessDependency,
+  TraceDependencyRenderSource,
+  TraceEngineDiagnostics,
+  TraceEvent,
+  TraceFilterSummary,
+  TraceGraph,
+  TraceGraphSpanFilterReason,
+  TraceLayout,
+  TraceLayoutBounds,
+  TraceLayoutOverflowLabelDatum,
+  TraceObject,
+  TracePreparedGraphScene,
+  TracePreparedOverviewViewModel,
+  TracePreparedOwnerHoverStats,
+  TraceProcessInfo,
+  TraceProcessInfoObject,
+  TraceRenderSpan,
+  TraceSameProcessDependencySource,
+  TraceSelectedCrossProcessDependencySources,
+  TraceSelectedSameProcessDependencySourcesByProcessId,
+  TraceSpan,
+  TraceSpanFilterMask,
+  TraceSpanId,
+  TraceStyle,
+  TraceThreadId,
+  TraceVisSettings,
+} from '../../../trace';
+import type { TraceSpanCardTabOptions } from './cards/trace-span-card';
+import type { DeckWithManagedViewsAnchorTransition } from './deck-with-managed-views';
+import type { TraceViewerExtensionRegistry } from '../../extensions/trace-viewer-extensions';
+import type { PendingTraceLayoutAnchor } from './trace-layout-anchors';
+import type { TraceProcessVisibilityControls } from './trace-process-row-action-widget';
+import type { TraceEventCardRenderer } from './trace-tooltip';
+import type { DeckProps, Layer, PickingInfo, Widget } from '@deck.gl/core';
+import type { Bounds, LayerFilter } from 'traces.gl/infovis-layers';
+
+export type { TraceSelectedSpan } from '../../../trace';
+
+const OMNIBOX_DESCRIPTION_NAME_MAX_LENGTH = 28;
+const OMNIBOX_BADGE_NAME_MAX_LENGTH = 54;
+const OMNIBOX_FALLBACK_BADGE_COLOR = 'rgba(71, 85, 105, 0.92)';
+const OMNIBOX_SEARCH_PLACEHOLDER = 'type to search, use /.../ for regex or > for commands';
+/** Command id that opens the shared traces.gl help modal. */
+export const TRACEVIS_HELP_COMMAND_ID = 'tracevis-help.toggle';
+const OMNIBOX_QUERY_HISTORY_STORAGE_KEY = 'tracevis.deck-trace-graph.omnibox.query-history';
+const OMNIBOX_SPAN_SEARCH_RESULT_LIMIT = DEFAULT_TRACE_SPAN_SEARCH_RESULT_LIMIT;
+const OMNIBOX_SPAN_SEARCH_RESULT_LABEL_WIDTH_PX = 320;
+const OMNIBOX_EXTERNAL_SEARCH_LIMIT = 50;
+const OMNIBOX_SPAN_SEARCH_DEBOUNCE_MS = 150;
+const OMNIBOX_SPAN_SEARCH_MIN_FADE_OPACITY = 0.1;
+const EMPTY_SELECTED_SPAN_REFS: readonly SpanRef[] = [];
+const EMPTY_SELECTED_SAME_PROCESS_DEPENDENCIES: readonly TraceSameProcessDependencySource[] = [];
+const EMPTY_SELECTED_CROSS_PROCESS_DEPENDENCIES: readonly TraceCrossProcessDependency[] = [];
+const EMPTY_EXTENSION_LAYERS: readonly Layer[] = [];
+const EMPTY_SELECTED_SAME_PROCESS_DEPENDENCY_REFS: readonly SameProcessDependencyRef[] = [];
+const EMPTY_SELECTED_CROSS_PROCESS_DEPENDENCY_REFS: readonly CrossProcessDependencyRef[] = [];
+const EMPTY_SELECTED_SAME_PROCESS_DEPENDENCY_SOURCES_BY_PROCESS_ID: TraceSelectedSameProcessDependencySourcesByProcessId =
+  {};
+const EMPTY_SELECTED_CROSS_PROCESS_DEPENDENCY_SOURCES: TraceSelectedCrossProcessDependencySources =
+  [];
+/** Stable default that keeps time-measure effects inert when a host omits range callbacks. */
+const NOOP_TIME_RANGE_SELECTION_CHANGE = (): void => {};
+/** Emits a level-0 probe for selection interactions in DeckTraceGraph. */
+function logDeckTraceSelectionProbe(
+  label: string,
+  metadata: Readonly<Record<string, unknown>>,
+): void {
+  traceLog.probe(0, label, {
+    ...metadata,
+    ...getHeapUsageProbeFields(),
+  })();
+}
+
+/** Returns true when a hover payload carries process-info tooltip data. */
+function isTraceProcessInfoObject(value: unknown): value is TraceProcessInfoObject {
+  return (
+    value != null &&
+    typeof value === 'object' &&
+    'type' in value &&
+    value.type === 'trace-process-info'
+  );
+}
+
+/** Returns true when a deck picking payload can be inspected with property guards. */
+function isDeckPickingObject(value: unknown): value is Record<PropertyKey, unknown> {
+  return value !== null && typeof value === 'object';
+}
+
+/** Unwraps built-in and app-owned deck.gl picking payloads into traces.gl objects. */
+function resolveDeckTraceGraphPickedObject(
+  object: unknown,
+  resolvePickedTraceObjectFromHost?: DeckTraceGraphPickedObjectResolver,
+): DeckTraceGraphPickedObject | null {
+  if (typeof object === 'number') {
+    return isSpanRef(object) ? object : null;
+  }
+  if (!isDeckPickingObject(object)) {
+    return null;
+  }
+  const objectType = object.type;
+  if (typeof objectType === 'string' && objectType.startsWith('trace-')) {
+    return object as DeckTraceGraphPickedObject;
+  }
+  if (isTraceRenderSpanObject(object)) {
+    return object;
+  }
+  if ('block' in object) {
+    const block = resolveDeckTraceGraphPickedObject(object.block, resolvePickedTraceObjectFromHost);
+    if (block !== null) {
+      return block;
+    }
+  }
+  if ('blockSource' in object) {
+    const blockSource = object.blockSource;
+    if (isDeckPickingObject(blockSource)) {
+      const span = resolveDeckTraceGraphPickedObject(
+        blockSource.span,
+        resolvePickedTraceObjectFromHost,
+      );
+      if (span !== null) {
+        return span;
+      }
+    }
+  }
+  const hostPickedObject = resolvePickedTraceObjectFromHost?.(object);
+  return hostPickedObject != null && hostPickedObject !== object
+    ? resolveDeckTraceGraphPickedObject(hostPickedObject, resolvePickedTraceObjectFromHost)
+    : null;
+}
+
+/**
+ * Returns one loaded endpoint span ref for a hovered cross-process dependency.
+ *
+ * Cross-rank lines intentionally render above span rectangles so their end-to-end paths remain
+ * visible. When one of those lines wins picking over a span, app-owned hover consumers still need
+ * a stable span identity to derive endpoint-group highlighting.
+ */
+function getHoveredCrossProcessDependencySpanRef(object: unknown): SpanRef | null {
+  if (!isDeckPickingObject(object) || object.type !== 'trace-cross-process-dependency') {
+    return null;
+  }
+  if (typeof object.startSpanRef === 'number') {
+    return isSpanRef(object.startSpanRef) ? object.startSpanRef : null;
+  }
+  return typeof object.endSpanRef === 'number' && isSpanRef(object.endSpanRef)
+    ? object.endSpanRef
+    : null;
+}
+
+type DeckTraceRendererProps = {
+  /** Imperative deck ref owned by the container. */
+  deckRef: React.Ref<DeckWithManagedViewsRef>;
+  /** Bounds used to fit the main trace viewport. */
+  bounds: Bounds;
+  /** Horizontal bounds containing every graph after comparison transforms. */
+  mainHorizontalBounds: Bounds;
+  /** Prepared minimap view model used by the overview viewport and controls. */
+  overviewViewModel: TracePreparedOverviewViewModel;
+  /** Static/background rank layers assembled by the container. */
+  traceBackgroundLayers: DeckProps['layers'];
+  /** Shared time grid layers assembled by the container. */
+  gridLayers: DeckProps['layers'];
+  /** Rank/process legend layers assembled by the container. */
+  legendLayers: DeckProps['layers'];
+  /** Estimated legend width used only when the managed view is initialized. */
+  initialLegendViewWidth: number;
+  /** Fixed source-clock reference displayed above elapsed-time ticks. */
+  timeAxisReference: React.ReactNode;
+  /** Interactive time-measure overlay layers assembled by the container. */
+  timeMeasureLayers: DeckProps['layers'];
+  /** Prepared overview trace scenes rendered by this renderer. */
+  overviewScenes: readonly TracePreparedGraphScene[];
+  /** Prepared foreground trace scenes rendered by this renderer. */
+  foregroundScenes: readonly TracePreparedGraphScene[];
+  /** Instant and counter layers assembled by the container. */
+  instantAndCounterLayers: DeckProps['layers'];
+  /** Critical-path overlay layers assembled by the container. */
+  criticalPathLayers: DeckProps['layers'];
+  /** Caller-prepared extension layers rendered below built-in foreground trace layers. */
+  extensionUnderlayLayers: readonly Layer[];
+  /** Caller-prepared extension layers rendered above built-in foreground trace layers. */
+  extensionOverlayLayers: readonly Layer[];
+  /** Overview control/marker layers assembled by the container. */
+  overviewLayers: DeckProps['layers'] | null;
+  /** Main and minimap vertical time-anchor overlays assembled by the container. */
+  timeAnchorLayers: DeckProps['layers'];
+  /** Layer-filter callback passed directly to deck.gl. */
+  layerFilter: DeckProps['layerFilter'];
+  /** Optional deck widget theme override. */
+  deckTheme?: DeckWidgetTheme;
+  /** Deck widgets assembled by the container. */
+  widgets: Widget[];
+  /** Whether to render the main timeline's vertical scrollbar widget. */
+  showMainVerticalScrollbar?: boolean;
+  /** Whether to render traces.gl-owned default widgets. Defaults to false. */
+  showDefaultWidgets?: boolean;
+  /** Whether to collect app-owned luma timestamp queries for Deck GPU timing stats. */
+  enableDeckGpuTimeStats?: boolean;
+  /** Optional one-shot Y correction for preserving a span across trace layout transitions. */
+  viewAnchorTransition?: DeckWithManagedViewsAnchorTransition | null;
+  /** Whether to render dashed process row separator lines in foreground trace layers. */
+  showRowSeparators: boolean;
+  /** Hover callback passed directly to deck.gl. */
+  onHover: DeckProps['onHover'];
+  /** Click callback passed directly to deck.gl. */
+  onClick: DeckProps['onClick'];
+  /** Whether the overview/minimap view should be enabled. */
+  isOverviewEnabled: boolean;
+  /** Whether to reserve the fixed run-event strip below the header. */
+  isRunEventViewEnabled: boolean;
+  /** Optional active interaction mode that changes deck interaction behavior. */
+  interactionMode: 'measure-time' | null;
+  /** Trace visualization settings shared by the trace deck layers. */
+  settings: TraceVisSettings;
+  /** Currently hovered block selection used by trace foreground layers. */
+  hoveredSpan: { rankIndex: number; block?: TraceRenderSpan } | null;
+  /** Span refs rendered by selected-span overlay foreground layers. */
+  selectedSpanRefs: readonly SpanRef[];
+  /** Span refs rendered only by the animated outline overlay foreground layer. */
+  outlinedSpanRefs: readonly SpanRef[];
+  /** Currently selected same-process dependencies resolved from direct click or extended selection. */
+  selectedDependencies: readonly TraceSameProcessDependencySource[];
+  /** Currently selected cross-process dependencies resolved from direct click or extended selection. */
+  selectedCrossProcessDependencies: readonly TraceCrossProcessDependency[];
+  /** Currently selected same-process-dependency sources grouped by process id. */
+  selectedSameProcessDependencySourcesByProcessId: TraceSelectedSameProcessDependencySourcesByProcessId;
+  /** Currently selected cross-process-dependency sources, when one ref-native selection is active. */
+  selectedCrossProcessDependencySources?: TraceSelectedCrossProcessDependencySources;
+  /** Click callback used by trace foreground span/dependency layers. */
+  onSpanClick: (info: PickingInfo, event?: { srcEvent?: { shiftKey?: boolean } }) => boolean;
+  /** Callback used by trace foreground process-label affordances. */
+  onToggleProcess: (processId: string, processRef: ProcessRef, graphIndex: number) => void;
+  /** Callback used by topology-contracted span count badges. */
+  onToggleTopologySpanGroup?: (representativeSpanRef: SpanRef) => void;
+  /** Callback used by overview process activity affordances. */
+  onExpandProcess: (processId: string, processRef: ProcessRef, graphIndex: number) => void;
+  /** Trace color scheme shared by the trace deck layers. */
+  colorScheme: TraceColorScheme;
+  /** CSS font stack used by deck text layers. */
+  fontFamily: string;
+  /** Optional RGBA color for horizontal process-row separator lines. */
+  rowSeparatorColor?: readonly [number, number, number, number];
+  selectedProcessBackgroundColor?: readonly [number, number, number, number];
+  /** Optional RGBA color for span labels rendered outside their span fills. */
+  outsideSpanLabelColor?: readonly [number, number, number, number];
+  /** Effective highlight set shared by the trace foreground layers. */
+  highlightedSpanRefs: ReadonlySet<SpanRef> | undefined;
+  /** Block-only fade target used by foreground block rectangle layers. */
+  blockFadeHighlightedSpanRefs: ReadonlySet<SpanRef> | undefined;
+  /** Optional block-only non-match opacity multiplier. */
+  blockFadeOpacityMultiplier: number | undefined;
+};
+
+/** Normalized hover-popup state projected through the shared deck.gl popup widget. */
+type DeckTraceHoverPopupState = {
+  /** Deck view id used to project the popup anchor inside multi-view trace layouts. */
+  readonly viewId: string;
+  /** Deck/world coordinates used as the popup anchor. */
+  readonly position: [number, number];
+  /** Trace graph that owns the picked trace object rendered by the popup card. */
+  readonly traceGraph: TraceGraph;
+  /** Optional process- or thread-scoped summary resolved from engine-prepared owner statistics. */
+  readonly ownerHoverStats?: TracePreparedOwnerHoverStats;
+  /** Trace object rendered through the shared tooltip surface when present. */
+  readonly object: TraceDependencyRenderSource | TraceObject | TraceRenderSpan | null;
+  /** Custom React content rendered for non-trace hover targets. */
+  readonly content: ReactNode | null;
+  /** Whether the popup should show the copy shortcut affordance. */
+  readonly isCopyable: boolean;
+};
+
+/** Overview marker rendered in the minimap with optional custom tooltip content. */
+export type DeckTraceGraphOverviewMarker = {
+  /** Stable marker id used for deck.gl diffing. */
+  id: string;
+  /** Absolute timestamp in milliseconds for the source event. */
+  timeMs: number;
+  /** Optional app-owned label associated with selecting this overview event marker. */
+  label?: string;
+  /** Optional radius multiplier applied to the minimap marker size. */
+  radiusScale?: number;
+  /** Optional RGBA fill color override for the minimap event marker. */
+  fillColor?: readonly [number, number, number, number];
+  /** Optional RGBA stroke color override for the minimap event marker. */
+  lineColor?: readonly [number, number, number, number];
+  /** Optional custom tooltip content shown while hovering the minimap marker. */
+  tooltip?: ReactNode | null;
+};
+
+/** Vertical time marker rendered across both the main timeline and minimap. */
+export type DeckTraceGraphTimeAnchorMarker = {
+  /** Stable marker id used for deck.gl diffing. */
+  id: string;
+  /** Absolute center timestamp in milliseconds. */
+  timeMs: number;
+  /** Optional RGBA line color override. */
+  lineColor?: readonly [number, number, number, number];
+  /** Optional custom tooltip content shown while hovering the line. */
+  tooltip?: ReactNode | null;
+};
+
+/** Caller-owned action shown after right-clicking one minimap timestamp. */
+export type DeckTraceGraphOverviewContextMenuAction = {
+  /** Stable action value forwarded to the deck context-menu widget. */
+  readonly value: string;
+  /** Human-readable action label shown in the context menu. */
+  readonly label: string;
+  /** Callback invoked when this action is selected. */
+  readonly onSelect: () => void;
+};
+
+/** Absolute time range used to override minimap context. */
+export type DeckTraceGraphTimeRange = {
+  /** Inclusive absolute start timestamp in milliseconds. */
+  readonly startTimeMs?: number;
+  /** Inclusive absolute end timestamp in milliseconds. */
+  readonly endTimeMs?: number;
+};
+
+const KEYBOARD_NAV_HORIZONTAL_PAN_PX = 20;
+const KEYBOARD_NAV_VERTICAL_PAN_PX = 20;
+const KEYBOARD_NAV_FAST_VERTICAL_PAN_PX = 150;
+const KEYBOARD_NAV_X_ZOOM_DELTA = 0.125;
+const KEYBOARD_NAV_TRANSITION_DURATION_MS = 75;
+const MINIMAP_ACTIVITY_TOP_RESERVED_FRACTION = 0.26;
+const TRACEVIS_TOGGLE_OVERVIEW_COMMAND_ID = 'trace.toggle-overview-minimap';
+const DEFAULT_CONTROL_WIDGET_PLACEMENT = 'top-left';
+const OVERVIEW_TOGGLE_ICON =
+  'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="-4 -4 32 32" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ><path d="M21 9V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v10c0 1.1.9 2 2 2h4"></path><rect width="10" height="7" x="12" y="13" rx="2"></rect></svg>';
+
+/** Deck placement supported by traces.gl built-in control widgets. */
+export type DeckTraceGraphControlWidgetPlacement = 'top-left' | 'top-right';
+
+export type DeckTraceGraphSettingsWidgetConfig = {
+  /** Local-storage-backed settings rendered in the settings widget. */
+  applicationSchema?: SettingsSchema;
+  /** URL-shareable settings rendered in the settings widget. */
+  visualizationSchema?: SettingsSchema;
+  /** Whether DeckTraceGraph should render the Studio settings widget from this config. */
+  showStudioSettingsWidget?: boolean;
+  /** Optional Studio settings widget placement override. */
+  placement?: DeckTraceGraphControlWidgetPlacement;
+  settings: SettingsState;
+  onSettingsChange?: (
+    settings: SettingsState,
+    changedSettings?: SettingsChangeDescriptor[],
+  ) => void;
+  label?: string;
+};
+
+/** App-provided help link rendered in the trace graph help modal. */
+export type DeckTraceGraphHelpLink = DocumentationLinkItem;
+
+/** App-owned hidden result returned by an external Omnibox search provider. */
+export type DeckTraceGraphExternalOmniBoxResult = {
+  /** Stable app-owned result id, unique for one query response. */
+  readonly id: string;
+  /** Primary result text rendered by the Omnibox. */
+  readonly label: string;
+  /** Secondary result text rendered by the Omnibox. */
+  readonly description?: string;
+  /** Compact hidden-result reason label, for example "Hidden by: time window". */
+  readonly reasonLabel: string;
+  /** App-owned select callback fired when the result is chosen. */
+  readonly onSelect: () => void;
+};
+
+/** App-owned provider for hidden Omnibox results outside the visible TraceGraph. */
+export type DeckTraceGraphExternalOmniBoxSearchProvider = (params: {
+  /** Raw non-empty query entered in the Omnibox. */
+  readonly query: string;
+  /** Shared traces.gl predicate used to match candidate search text. */
+  readonly matchesQuery: (searchText: string) => boolean;
+  /** Maximum external result count requested by traces.gl. */
+  readonly limit: number;
+}) => readonly DeckTraceGraphExternalOmniBoxResult[];
+
+/** Carries block-identifying data for Omnibox options. */
+type OmniBoxBlockOptionData = {
+  /** Distinguishes built-in graph results from app-owned external results. */
+  readonly kind: 'span';
+  /** Identifies the block selected from the Omnibox. */
+  readonly spanId: TraceSpanId;
+  /** Canonical span ref for the span matched by the Omnibox query. */
+  readonly spanRef: SpanRef;
+  /** Preserves filter provenance for filtered-result copy and badge treatment. */
+  readonly filterMask: TraceSpanFilterMask;
+  /** Preserves full filter/window state for result copy and badge treatment. */
+  readonly filterReason: TraceGraphSpanFilterReason;
+};
+
+/** Carries app-owned hidden-result data for Omnibox options. */
+type OmniBoxExternalOptionData = {
+  /** Distinguishes app-owned external results from built-in graph results. */
+  readonly kind: 'external';
+  /** App-owned hidden search result payload. */
+  readonly result: DeckTraceGraphExternalOmniBoxResult;
+};
+
+type OmniBoxOptionData = OmniBoxBlockOptionData | OmniBoxExternalOptionData;
+
+/** One transient search pass whose wider match set drives settled typeahead fading. */
+type OmniBoxSpanFadeCandidateState = {
+  /** Trimmed query that produced the candidate set. */
+  readonly query: string;
+  /** Primary graph generation whose canonical span refs belong to this settled search pass. */
+  readonly traceGraphGeneration: number;
+  /** Exact number of matches from the graph scan, independent of the bounded result list. */
+  readonly matchCount: number;
+  /** Bounded result refs retained for typeahead fading. */
+  readonly spanRefs: ReadonlySet<SpanRef>;
+};
+
+/**
+ * Returns currently renderable typeahead span refs that should remain fully visible.
+ *
+ * Built-in span search retains only the bounded suggestion refs. The exact total remains a scalar
+ * count, so broad searches do not allocate a set proportional to trace size.
+ */
+function getTypeaheadBlockFadeSpanRefs(
+  resultsState: OmniBoxResultsState,
+  traceGraph: TraceGraph,
+  matchingSpanRefs?: ReadonlySet<SpanRef>,
+): ReadonlySet<SpanRef> | undefined {
+  if (!resultsState.query || resultsState.mode !== 'search') {
+    return undefined;
+  }
+
+  if (matchingSpanRefs) {
+    return matchingSpanRefs;
+  }
+
+  const spanRefs = new Set<SpanRef>();
+  for (const option of resultsState.options) {
+    const optionData = option.data as OmniBoxOptionData | undefined;
+    if (optionData?.kind !== 'span') {
+      continue;
+    }
+    if (traceGraph.spanFilterReason(optionData.spanRef).state === 'visible') {
+      spanRefs.add(optionData.spanRef);
+    }
+  }
+  return spanRefs;
+}
+
+/** Returns whether two optional span-ref sets contain exactly the same refs. */
+function areSpanRefSetsEqual(
+  left: ReadonlySet<SpanRef> | undefined,
+  right: ReadonlySet<SpanRef> | undefined,
+): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (!left || !right || left.size !== right.size) {
+    return false;
+  }
+  for (const spanRef of left) {
+    if (!right.has(spanRef)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Resolves a readable transient typeahead fade without changing generic selection fading. */
+function getTypeaheadBlockFadeOpacityMultiplier(
+  settings: Pick<TraceVisSettings, 'highlightFadeFactor'>,
+): number {
+  const fadeOpacityMultiplier = settings.highlightFadeFactor ?? 0.5;
+  if (!Number.isFinite(fadeOpacityMultiplier)) {
+    return 0.5;
+  }
+  return Math.max(OMNIBOX_SPAN_SEARCH_MIN_FADE_OPACITY, Math.min(1, fadeOpacityMultiplier));
+}
+
+/** Counts built-in span results in a mixed Omnibox option list. */
+function getOmniBoxSpanResultCount(options: readonly OmniBoxOption[]): number {
+  let spanResultCount = 0;
+  for (const option of options) {
+    const optionData = option.data as OmniBoxOptionData | undefined;
+    if (optionData?.kind === 'span') {
+      spanResultCount += 1;
+    }
+  }
+  return spanResultCount;
+}
+
+/**
+ * Returns a trace-family identity for deciding when a mounted graph should receive a fresh initial
+ * viewport fit.
+ *
+ * The key intentionally ignores process count and max time so streaming/rank-append updates keep
+ * the user's current viewport, while replacing the loaded trace can reset the view.
+ */
+function getInitialViewportFitKey(traceGraphs: readonly TraceGraph[]): string {
+  return traceGraphs
+    .map((traceGraph) => `${traceGraph.name}\u0000${traceGraph.minTimeMs}`)
+    .join('\u0001');
+}
+
+/** Returns a model matrix that fits minimap activity below the reserved time-axis band. */
+function createMinimapActivityModelMatrix(
+  bounds: Bounds | TraceLayoutBounds,
+  modelMatrix?: Matrix4,
+): Matrix4 {
+  const minY = bounds[0][1];
+  const maxY = bounds[1][1];
+  const height = maxY - minY;
+  const activityScaleY = 1 - MINIMAP_ACTIVITY_TOP_RESERVED_FRACTION;
+  const activityTopY = minY + height * MINIMAP_ACTIVITY_TOP_RESERVED_FRACTION;
+  const activityTranslateY = activityTopY - minY * activityScaleY;
+  const matrix = modelMatrix ? new Matrix4(modelMatrix) : new Matrix4().identity();
+  matrix.translate([0, activityTranslateY, 0]);
+  matrix.scale([1, activityScaleY, 1]);
+  return matrix;
+}
+
+/**
+ * Returns whether a tooltip payload has copyable trace span or trace object metadata.
+ */
+function isTraceTooltipCopyableObject(
+  object: TraceDependencyRenderSource | TraceObject | TraceRenderSpan | null,
+): boolean {
+  if (!object) {
+    return false;
+  }
+  return (
+    isTraceRenderSpanObject(object) ||
+    ('type' in object && typeof object.type === 'string' && object.type.startsWith('trace-'))
+  );
+}
+
+/**
+ * Resolves one stable popup anchor from the hovered deck picking payload near the pointer location.
+ */
+function resolveTraceHoverPopupAnchor(
+  pickInfo: Pick<PickingInfo, 'coordinate' | 'viewport' | 'x' | 'y'>,
+  modelMatrix?: Matrix4,
+): { viewId: string; position: [number, number] } | null {
+  const viewId = pickInfo.viewport?.id;
+  if (typeof viewId !== 'string' || viewId.length === 0) {
+    return null;
+  }
+
+  const directCoordinate = getFinitePopupCoordinate(pickInfo.coordinate);
+  if (directCoordinate && modelMatrix) {
+    return {
+      viewId,
+      position: transformTraceHoverPopupCoordinate(directCoordinate, modelMatrix),
+    };
+  }
+
+  const hoveredX = pickInfo.x;
+  const hoveredY = pickInfo.y;
+  if (Number.isFinite(hoveredX) && Number.isFinite(hoveredY)) {
+    // Anchor from the hovered pointer position first so the popup arrow follows the cursor
+    // instead of snapping to object-center coordinates when deck provides both.
+    const unprojectedCoordinate = getFinitePopupCoordinate(
+      pickInfo.viewport?.unproject?.([hoveredX, hoveredY]) as number[] | null | undefined,
+    );
+    if (unprojectedCoordinate) {
+      return {
+        viewId,
+        position: unprojectedCoordinate,
+      };
+    }
+  }
+
+  if (directCoordinate) {
+    return {
+      viewId,
+      position: directCoordinate,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Applies a graph comparison transform to a popup anchor while preserving PopupWidget's world-space
+ * positioning contract.
+ */
+function transformTraceHoverPopupCoordinate(
+  coordinate: [number, number],
+  modelMatrix: Matrix4,
+): [number, number] {
+  const transformed = modelMatrix.transformAsPoint([coordinate[0], coordinate[1], 0]);
+  return [
+    Number.isFinite(transformed[0]) ? transformed[0] : coordinate[0],
+    Number.isFinite(transformed[1]) ? transformed[1] : coordinate[1],
+  ];
+}
+
+/**
+ * Returns whether the current deck click event should be treated as a double click.
+ */
+function isDeckDoubleClick(
+  event:
+    | {
+        tapCount?: number;
+        srcEvent?: {
+          detail?: number;
+        };
+      }
+    | null
+    | undefined,
+): boolean {
+  return (event?.tapCount ?? 0) >= 2 || (event?.srcEvent?.detail ?? 0) >= 2;
+}
+
+/**
+ * Returns whether a deck pointer event should trigger primary-button selection behavior.
+ */
+function isPrimarySelectionButton(
+  event:
+    | {
+        /** Whether mjolnir identified the primary mouse button. */
+        leftButton?: boolean;
+        /** Whether mjolnir identified the middle mouse button. */
+        middleButton?: boolean;
+        /** Whether mjolnir identified the secondary mouse button. */
+        rightButton?: boolean;
+        srcEvent?: {
+          /** Native mouse button identifier. */
+          button?: number;
+        };
+      }
+    | null
+    | undefined,
+): boolean {
+  if (event?.rightButton || event?.middleButton) {
+    return false;
+  }
+  if (event?.leftButton != null) {
+    return event.leftButton;
+  }
+  const button = event?.srcEvent?.button;
+  return button == null || button === 0;
+}
+
+/**
+ * Returns whether a deck picking result targets the process label/caret layer.
+ */
+function isRankLabelPick(info: Pick<PickingInfo, 'layer'>): boolean {
+  const layerId = info.layer?.id ?? '';
+  return layerId.includes('legend-rank-label');
+}
+
+/**
+ * Returns whether a deck picking result targets the process info node-name layer.
+ */
+function isRankNodeNamePick(info: Pick<PickingInfo, 'layer'>): boolean {
+  const layerId = info.layer?.id ?? '';
+  return layerId.includes('legend-rank-node-name');
+}
+
+/**
+ * Returns whether a deck picking result targets any process metadata label layer.
+ */
+function isRankMetadataLabelPick(info: Pick<PickingInfo, 'layer'>): boolean {
+  return isRankLabelPick(info) || isRankNodeNamePick(info);
+}
+
+/**
+ * Resolves the compared-graph index encoded in prefixed deck layer ids.
+ */
+function getPickedGraphIndex(info: Pick<PickingInfo, 'layer'>): number | undefined {
+  const layerId = info.layer?.id ?? '';
+  const match = /^(?:minimap-)?trace-graph-(\d+)-/.exec(layerId);
+  return match?.[1] == null ? undefined : Number(match[1]);
+}
+
+/**
+ * Resolves the process id carried by a picked process-label row.
+ */
+function getPickedRankId(object: unknown): string | null {
+  if (!object || typeof object !== 'object') {
+    return null;
+  }
+
+  const directRankId = (object as { processId?: unknown }).processId;
+  if (typeof directRankId === 'string' && directRankId.length > 0) {
+    return directRankId;
+  }
+
+  const nestedObject = (object as { object?: unknown }).object;
+  if (nestedObject && nestedObject !== object) {
+    return getPickedRankId(nestedObject);
+  }
+
+  return null;
+}
+
+/** Returns one finite XY coordinate pair when the provided deck coordinate is usable as a popup anchor. */
+function getFinitePopupCoordinate(
+  coordinate: number[] | null | undefined,
+): [number, number] | null {
+  if (!coordinate || coordinate.length < 2) {
+    return null;
+  }
+
+  const x = coordinate[0];
+  const y = coordinate[1];
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    return null;
+  }
+
+  return [x, y];
+}
+
+/**
+ * Returns whether two arrays contain the same values in the same order.
+ */
+function areArraysEqual<T>(left: readonly T[], right: readonly T[]): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (left.length !== right.length) {
+    return false;
+  }
+  return left.every((value, index) => value === right[index]);
+}
+
+/** traces.gl object returned after unwrapping a custom deck.gl picking payload. */
+export type DeckTraceGraphPickedObject =
+  SpanRef | TraceDependencyRenderSource | TraceObject | TraceRenderSpan;
+
+/** App-owned adapter that unwraps custom deck.gl picking payloads into traces.gl objects. */
+export type DeckTraceGraphPickedObjectResolver = (
+  object: unknown,
+) => DeckTraceGraphPickedObject | null | undefined;
+
+/** Exact hovered-span identity reported to app-owned React consumers. */
+export type DeckTraceGraphHoveredSpan = {
+  /** Canonical span ref for the currently hovered trace span. */
+  readonly spanRef: SpanRef;
+  /** Source graph index for the hovered span in comparison layouts. */
+  readonly graphIndex: number;
+};
+
+/** App-owned renderer for graph-global trace-event tooltip cards. */
+export type DeckTraceGraphTraceEventCardRenderer = TraceEventCardRenderer;
+
+/** React-only viewer configuration layered around the mounted TraceEngine. */
+export type DeckTraceGraphReactConfig = {
+  /** Whether to append graph names to rank labels when multiple graphs are rendered. */
+  readonly showGraphNames?: boolean;
+  /** Optional application-owned minimum used only for the initial legend width. */
+  readonly minimumInitialLegendViewWidth?: number;
+  /** Whether to render solid process row separator lines. Defaults to true, including collapsed rows. */
+  readonly showRowSeparators?: boolean;
+  /** Extra per-process information keyed by trace process id. */
+  readonly processInfoMap?: Record<string, TraceProcessInfo>;
+  /** Optional tab and dependency-display overrides for TraceSpanCard surfaces. */
+  readonly traceSpanCardOptions?: TraceSpanCardTabOptions;
+  /** Optional caller-prepared custom track, deck layer, and inspector extension registry. */
+  readonly extensionRegistry?: TraceViewerExtensionRegistry;
+  /** Optional app-owned adapter for custom deck.gl picking payload wrappers. */
+  readonly resolvePickedTraceObject?: DeckTraceGraphPickedObjectResolver;
+  /** Optional app-owned renderer for graph-global trace-event tooltip cards. */
+  readonly renderTraceEventCard?: DeckTraceGraphTraceEventCardRenderer;
+  /** Callback fired when a process-info node label was clicked. */
+  readonly onProcessInfoClick?: (processId: string, processInfo?: TraceProcessInfo) => void;
+  /** Callback fired when the exact hovered trace span changes or clears. */
+  readonly onHoveredSpanRefChange?: (hoveredSpan: DeckTraceGraphHoveredSpan | null) => void;
+  /** Callback fired when a topology-contracted span count badge is toggled. */
+  readonly onToggleTopologySpanGroup?: (representativeSpanRef: SpanRef) => void;
+  /** Callback fired when a visible process row requests to be hidden. */
+  readonly onHideProcess?: (processId: string) => void;
+  /** Callback fired when one visible process row is moved relative to another. */
+  readonly onMoveProcess?: (sourceProcessId: string, targetProcessId: string) => void;
+  /** Optional process visibility summary and hidden-process restore controls. */
+  readonly processVisibility?: TraceProcessVisibilityControls;
+  /** App-owned transient span refs rendered with the selected-span outline without changing selection. */
+  readonly transientHighlightedSpanRefs?: readonly SpanRef[];
+  /** Callback fired with an on-demand expensive traces.gl-owned memory report provider. */
+  readonly onTraceMemoryReportProviderChange?: (
+    provider: (() => DeckTraceGraphMemoryReport) | null,
+  ) => void;
+  /** Callback fired with an on-demand visible-versus-total trace entity summary provider. */
+  readonly onTraceFilterSummaryProviderChange?: (
+    provider: DeckTraceGraphFilterSummaryProvider | null,
+  ) => void;
+  /** Callback fired while the interactive time-range selection changes. */
+  readonly onTimeRangeSelectionChange?: (
+    timeRange: {
+      /** Absolute selected time-range start. */
+      startTimeMs: number;
+      /** Absolute selected time-range end. */
+      endTimeMs: number;
+    } | null,
+  ) => void;
+  /** Callback that customizes tooltip React content. */
+  readonly getTooltipReact?: (
+    pickInfo: PickingInfo<TraceObject>,
+    spanMap: Record<string, TraceSpan>,
+  ) => ReactNode | null;
+  /** Callback that serializes picked traces.gl objects for JSON inspection. */
+  readonly getJSONForTraceObject?: (object?: TraceObject) => Record<string, unknown>;
+  /** Optional keyboard shortcuts rendered in the deck widget panel. */
+  readonly keyboardShortcuts?: KeyboardShortcut[];
+  /** Optional documentation/resource links rendered in the deck help modal. */
+  readonly helpLinks?: readonly DeckTraceGraphHelpLink[];
+  /** Whether to hide the help widget trigger while preserving command-driven opening. */
+  readonly hideHelpWidgetTrigger?: boolean;
+  /** Optional app-owned search provider for hidden results outside the visible TraceGraph. */
+  readonly externalOmniBoxSearchProvider?: DeckTraceGraphExternalOmniBoxSearchProvider;
+  /** Optional external element whose bounds position and size the built-in omnibox. */
+  readonly omniBoxAnchorElement?: HTMLElement | null;
+  /** Optional theme applied only to the built-in omnibox. */
+  readonly omniBoxWidgetTheme?: DeckWidgetTheme;
+  /** Whether to render the built-in omnibox when default widgets are enabled. */
+  readonly showOmniBoxWidget?: boolean;
+  /** Optional URL-parameter descriptors rendered in the deck help modal. */
+  readonly urlParameters?: readonly URLParameter[];
+  /** Optional dat.gui-like visualization settings widget. */
+  readonly settingsConfig?: DeckTraceGraphSettingsWidgetConfig;
+  /** Placement for built-in control widgets such as help, settings, and overview toggle. */
+  readonly controlWidgetPlacement?: DeckTraceGraphControlWidgetPlacement;
+  /** Theme overrides passed to deck widget container. */
+  readonly deckWidgetTheme?: DeckWidgetTheme;
+  /** Optional visualization palette; accepts shared light/dark presets or host overrides. */
+  readonly visualizationTheme?: DeckTraceGraphVisualizationTheme;
+  /** Optional minimap markers rendered at absolute event timestamps. */
+  readonly overviewEventMarkers?: ReadonlyArray<DeckTraceGraphOverviewMarker>;
+  /** Optional vertical time marker rendered across the main timeline and minimap. */
+  readonly timeAnchorMarker?: DeckTraceGraphTimeAnchorMarker | null;
+  /** Optional absolute time range used to fit the minimap independently of the main trace. */
+  readonly overviewTimeRange?: DeckTraceGraphTimeRange;
+  /** Optional absolute time range describing data currently loaded into the minimap. */
+  readonly overviewLoadedTimeRange?: DeckTraceGraphTimeRange;
+  /** Whether the automatic initial viewport fit should use the loaded minimap time range. */
+  readonly fitInitialViewportToLoadedTimeRange?: boolean;
+  /** Optional stable caller-owned identity controlling when the automatic viewport fit repeats. */
+  readonly initialViewportFitKey?: string;
+  /** Optional callback fired when a minimap marker is double-clicked. */
+  readonly onOverviewMarkerDoubleClick?: (marker: DeckTraceGraphOverviewMarker) => void;
+  /** Optional provider for caller-owned actions at one minimap context-menu timestamp. */
+  readonly getOverviewTimeContextMenuActions?: (
+    timeMs: number,
+  ) => readonly DeckTraceGraphOverviewContextMenuAction[];
+  /** Optional callback fired when a shared trace event is double-clicked. */
+  readonly onTraceEventDoubleClick?: (event: TraceEvent) => void;
+  /** Optional caller-owned deck widgets rendered in the trace deck. */
+  readonly widgets?: Widget[];
+  /** Whether to render traces.gl-owned default widgets. */
+  readonly showDefaultWidgets?: boolean;
+  /** Whether to show the vertical scrollbar around the main timeline view. */
+  readonly showMainVerticalScrollbar?: boolean;
+};
+
+/** React adapter props around one mounted TraceEngine. */
+export type DeckTraceGraphProps = {
+  /** Mounted mutable trace engine that owns viewer interaction and render-data state. */
+  readonly engine: TraceEngine;
+  /** CSS classnames for the deck component. */
+  readonly className?: string;
+  /** React-only viewer configuration layered around the mounted engine. */
+  readonly reactConfig?: DeckTraceGraphReactConfig;
+};
+
+/** On-demand retained-size report for traces.gl-owned DeckTraceGraph data. */
+export type DeckTraceGraphMemoryReport = {
+  /** Cheap retained-state and build diagnostics for the mounted TraceEngine. */
+  traceEngineDiagnostics: TraceEngineDiagnostics;
+};
+
+/** On-demand visible-versus-total trace entity diagnostics registered with host shells. */
+export type DeckTraceGraphFilterSummaryProvider = {
+  /** Whether current displayed graphs already know that at least one item is filtered out. */
+  readonly hasFilteredItems: boolean;
+  /** Builds the full visible-versus-total entity count summary on demand. */
+  readonly buildTraceFilterSummary: () => TraceFilterSummary;
+};
+
+export type DeckTraceGraphHandle = {
+  /** Pans the viewport toward earlier times. */
+  panLeft: () => void;
+  /** Pans the viewport toward later times. */
+  panRight: () => void;
+  /** Pans the viewport upward. */
+  panUp: () => void;
+  /** Pans the viewport downward. */
+  panDown: () => void;
+  /** Pans the viewport upward by the fast keyboard navigation step. */
+  panUpFast: () => void;
+  /** Pans the viewport downward by the fast keyboard navigation step. */
+  panDownFast: () => void;
+  /** Zooms the viewport in along the horizontal axis. */
+  zoomInHorizontal: () => void;
+  /** Zooms the viewport out along the horizontal axis. */
+  zoomOutHorizontal: () => void;
+  /** Zooms the viewport to the requested span ref. */
+  zoomToSpanRef: (spanRef: SpanRef) => void;
+  /** Centers the viewport horizontally on the requested absolute trace time. */
+  centerOnTime: (timeMs: number) => void;
+  /** Fits the viewport horizontally to one absolute trace-time window. */
+  fitTimeWindow: (startTimeMs: number, endTimeMs: number) => void;
+  /** Tracks the requested absolute trace time at the preferred horizontal screen anchor. */
+  trackTime: (timeMs: number) => void;
+  /** Fits the viewport vertically to the current graph bounds while preserving horizontal state. */
+  fitYToBounds: () => void;
+  /** Centers the viewport on time and fits the current graph vertically. */
+  centerOnTimeAndFitY: (timeMs: number) => void;
+  /** Resets the viewport to the current graph bounds. */
+  resetView: () => void;
+  /** Expands or collapses every valid process row in the current graph set. */
+  expandAllProcesses: (expand: boolean) => void;
+  /** Returns whether every valid process row is currently expanded. */
+  areAllProcessesExpanded: () => boolean;
+};
+
+// Renderer boundary: this component should receive precomputed scenes/layer groups and instantiate
+// deck.gl layers. Do not add graph scans, layout construction, geometry construction, or render-row
+// projection here; add those to scene/build helpers and pass the prepared result in.
+function DeckTraceRenderer({
+  deckRef,
+  bounds,
+  mainHorizontalBounds,
+  overviewViewModel,
+  traceBackgroundLayers,
+  gridLayers,
+  legendLayers,
+  initialLegendViewWidth,
+  timeAxisReference,
+  timeMeasureLayers,
+  overviewScenes,
+  foregroundScenes,
+  instantAndCounterLayers,
+  criticalPathLayers,
+  extensionUnderlayLayers,
+  extensionOverlayLayers,
+  overviewLayers,
+  timeAnchorLayers,
+  layerFilter,
+  deckTheme,
+  widgets,
+  showMainVerticalScrollbar,
+  showDefaultWidgets,
+  enableDeckGpuTimeStats,
+  viewAnchorTransition,
+  showRowSeparators,
+  onHover,
+  onClick,
+  isOverviewEnabled,
+  isRunEventViewEnabled,
+  interactionMode,
+  settings,
+  hoveredSpan,
+  selectedSpanRefs,
+  outlinedSpanRefs,
+  selectedDependencies,
+  selectedCrossProcessDependencies,
+  selectedSameProcessDependencySourcesByProcessId,
+  selectedCrossProcessDependencySources,
+  onSpanClick,
+  onToggleProcess,
+  onToggleTopologySpanGroup,
+  onExpandProcess,
+  colorScheme,
+  fontFamily,
+  rowSeparatorColor,
+  selectedProcessBackgroundColor,
+  outsideSpanLabelColor,
+  highlightedSpanRefs,
+  blockFadeHighlightedSpanRefs,
+  blockFadeOpacityMultiplier,
+}: DeckTraceRendererProps) {
+  const overviewForegroundBuildStartTime = performance.now();
+  const overviewTraceForegroundLayers = overviewScenes.flatMap((scene, graphIndex) =>
+    buildDeckLayerForTraceProcessActivitySummary({
+      data: scene.processActivitySummaryData,
+      layerIdPrefix: scene.layerIdPrefix,
+      modelMatrix: createMinimapActivityModelMatrix(scene.layout.currentBounds, scene.modelMatrix),
+      onProcessClick: (row) => onExpandProcess(row.processId, row.processRef, graphIndex),
+    }),
+  );
+  const overviewSpanIndicatorLayers = overviewScenes.flatMap((scene) =>
+    buildDeckLayersForMinimapSpanIndicators({
+      indicators: scene.minimapSpanIndicators,
+      bounds: scene.layout.currentBounds,
+      layerIdPrefix: scene.layerIdPrefix,
+      modelMatrix: createMinimapActivityModelMatrix(scene.layout.currentBounds, scene.modelMatrix),
+      fontFamily,
+    }),
+  );
+  traceLog.probe(1, 'DeckTraceRenderer overviewTraceForegroundLayers done', {
+    sceneCount: overviewScenes.length,
+    layerCount: overviewTraceForegroundLayers.length,
+    spanIndicatorLayerCount: overviewSpanIndicatorLayers.length,
+    durationMs: performance.now() - overviewForegroundBuildStartTime,
+    ...getHeapUsageProbeFields(),
+  })();
+  const traceForegroundBaseLayers = useMemo(() => {
+    const baseBuildStartTime = performance.now();
+    const result = foregroundScenes.flatMap((scene, graphIndex) =>
+      buildDeckLayersForTrace({
+        scene,
+        settings,
+        stepNum: 0, // TODO - pass the step number
+        selection: {
+          hoveredSpan: null,
+          selectedSpanRefs: EMPTY_SELECTED_SPAN_REFS,
+          selectedDependencies: EMPTY_SELECTED_SAME_PROCESS_DEPENDENCIES,
+          selectedCrossProcessDependencies: EMPTY_SELECTED_CROSS_PROCESS_DEPENDENCIES,
+          selectedSameProcessDependencySourcesByProcessId:
+            EMPTY_SELECTED_SAME_PROCESS_DEPENDENCY_SOURCES_BY_PROCESS_ID,
+          selectedCrossProcessDependencySources: EMPTY_SELECTED_CROSS_PROCESS_DEPENDENCY_SOURCES,
+          highlightedSpanRefs,
+          blockFadeHighlightedSpanRefs,
+          blockFadeOpacityMultiplier,
+        },
+        handlers: {
+          onSpanClick,
+          onToggleProcess: (processId, processRef) =>
+            onToggleProcess(processId, processRef, graphIndex),
+          onToggleTopologySpanGroup,
+        },
+        colorScheme,
+        fontFamily,
+        rowSeparatorColor,
+        selectedProcessBackgroundColor,
+        outsideSpanLabelColor,
+        showRowSeparators,
+        showOverflowLabels: false,
+        showInitialRowSeparator: graphIndex > 0,
+        showTerminalRowSeparator: !isOverviewEnabled,
+        layerGroup: 'base',
+      }),
+    );
+    traceLog.probe(1, 'DeckTraceRenderer traceForegroundBaseLayers memo done', {
+      sceneCount: foregroundScenes.length,
+      layerCount: result.length,
+      durationMs: performance.now() - baseBuildStartTime,
+      ...getHeapUsageProbeFields(),
+    })();
+    return result;
+  }, [
+    colorScheme,
+    blockFadeHighlightedSpanRefs,
+    blockFadeOpacityMultiplier,
+    foregroundScenes,
+    fontFamily,
+    highlightedSpanRefs,
+    isOverviewEnabled,
+    onSpanClick,
+    onToggleProcess,
+    onToggleTopologySpanGroup,
+    outsideSpanLabelColor,
+    rowSeparatorColor,
+    selectedProcessBackgroundColor,
+    settings,
+    showRowSeparators,
+  ]);
+  const foregroundBuildStartTime = performance.now();
+  const selectionBuildStartTime = performance.now();
+  const traceForegroundSelectionLayers = foregroundScenes.flatMap((scene) =>
+    buildDeckLayersForTrace({
+      scene,
+      settings,
+      stepNum: 0,
+      selection: {
+        hoveredSpan,
+        selectedSpanRefs,
+        outlinedSpanRefs,
+        selectedDependencies,
+        selectedCrossProcessDependencies,
+        selectedSameProcessDependencySourcesByProcessId,
+        selectedCrossProcessDependencySources,
+        highlightedSpanRefs,
+      },
+      handlers: { onSpanClick, onToggleTopologySpanGroup },
+      colorScheme,
+      fontFamily,
+      rowSeparatorColor,
+      selectedProcessBackgroundColor,
+      outsideSpanLabelColor,
+      showRowSeparators,
+      layerGroup: 'selection',
+    }),
+  );
+  traceLog.probe(1, 'DeckTraceRenderer traceForegroundSelectionLayers done', {
+    sceneCount: foregroundScenes.length,
+    layerCount: traceForegroundSelectionLayers.length,
+    selectedSpanCount: selectedSpanRefs.length,
+    selectedSameProcessDependencyCount: selectedDependencies.length,
+    selectedCrossProcessDependencyCount: selectedCrossProcessDependencies.length,
+    durationMs: performance.now() - selectionBuildStartTime,
+    ...getHeapUsageProbeFields(),
+  })();
+  traceLog.probe(1, 'DeckTraceRenderer traceForegroundLayers done', {
+    sceneCount: foregroundScenes.length,
+    layerCount: traceForegroundBaseLayers.length + traceForegroundSelectionLayers.length,
+    baseLayerCount: traceForegroundBaseLayers.length,
+    selectionLayerCount: traceForegroundSelectionLayers.length,
+    selectedSpanCount: selectedSpanRefs.length,
+    selectedSameProcessDependencyCount: selectedDependencies.length,
+    selectedCrossProcessDependencyCount: selectedCrossProcessDependencies.length,
+    highlightedSpanCount: highlightedSpanRefs?.size ?? 0,
+    durationMs: performance.now() - foregroundBuildStartTime,
+    ...getHeapUsageProbeFields(),
+  })();
+
+  const layers = [
+    traceBackgroundLayers,
+    legendLayers,
+    timeMeasureLayers,
+    overviewTraceForegroundLayers,
+    overviewSpanIndicatorLayers,
+    ...extensionUnderlayLayers,
+    traceForegroundBaseLayers,
+    gridLayers,
+    instantAndCounterLayers,
+    criticalPathLayers,
+    traceForegroundSelectionLayers,
+    ...extensionOverlayLayers,
+    overviewLayers,
+    timeAnchorLayers,
+  ];
+  const enableDeckAnimation = false;
+
+  return (
+    <DeckWithManagedViews
+      ref={deckRef}
+      bounds={bounds}
+      horizontalBounds={mainHorizontalBounds}
+      overviewBounds={overviewViewModel.bounds}
+      layers={layers}
+      layerFilter={layerFilter ?? undefined}
+      deckTheme={deckTheme}
+      widgets={widgets}
+      showMainVerticalScrollbar={showMainVerticalScrollbar}
+      showDefaultWidgets={showDefaultWidgets}
+      enableDeckGpuTimeStats={enableDeckGpuTimeStats}
+      enableDeckAnimation={enableDeckAnimation}
+      viewAnchorTransition={viewAnchorTransition}
+      onHover={onHover}
+      onClick={onClick}
+      isOverviewEnabled={isOverviewEnabled}
+      isRunEventViewEnabled={isRunEventViewEnabled}
+      initialLegendViewWidth={initialLegendViewWidth}
+      timeAxisReference={timeAxisReference}
+      interactionMode={interactionMode}
+      traceDragInteractionMode={settings.interactionMode ?? 'drag-to-zoom'}
+    />
+  );
+}
+
+const POST_DESELECT_ANCHOR_COMMIT_COUNT = 2;
+
+/** Committed layout snapshot used to preserve focused-selection anchors across renders. */
+type FocusedSelectionAnchorSnapshot = {
+  /** Previously committed trace layouts. Null before the first committed layout pass. */
+  readonly traceLayouts: readonly TraceLayout[] | null;
+  /** Focused-selection span refs for the committed layouts. */
+  readonly focusedSelectionSpanRefs: readonly SpanRef[];
+  /** Most recent primary selected span, retained briefly after deselect. */
+  readonly primarySelectedSpanRef: SpanRef | null;
+  /** Anchor span used for the short post-deselect full-layout correction window. */
+  readonly postDeselectAnchorSpanRef: SpanRef | null;
+  /** Remaining committed layout passes that may still correct post-deselect shifts. */
+  readonly postDeselectRemainingCommits: number;
+  /** Monotonic snapshot version used to key one-shot managed-view corrections. */
+  readonly version: number;
+};
+
+/** Current layout inputs for focused-selection anchor preservation. */
+type FocusedSelectionAnchorInputs = {
+  /** Current trace layouts after optional focused-selection compaction. */
+  readonly traceLayouts: readonly TraceLayout[];
+  /** Current focused-selection span refs. Empty means the full layout is active. */
+  readonly focusedSelectionSpanRefs: readonly SpanRef[];
+  /** Current primary selected span, or null after deselect. */
+  readonly primarySelectedSpanRef: SpanRef | null;
+};
+
+/** Returns the one-shot managed-view correction for focused-selection layout transitions. */
+function useFocusedSelectionViewAnchorTransition(
+  inputs: FocusedSelectionAnchorInputs,
+): DeckWithManagedViewsAnchorTransition | null {
+  const snapshotRef = useRef<FocusedSelectionAnchorSnapshot>({
+    traceLayouts: null,
+    focusedSelectionSpanRefs: EMPTY_SELECTED_SPAN_REFS,
+    primarySelectedSpanRef: inputs.primarySelectedSpanRef,
+    postDeselectAnchorSpanRef: null,
+    postDeselectRemainingCommits: 0,
+    version: 0,
+  });
+
+  const transition = useMemo(
+    () => getFocusedSelectionViewAnchorTransition(snapshotRef.current, inputs),
+    [inputs.focusedSelectionSpanRefs, inputs.primarySelectedSpanRef, inputs.traceLayouts],
+  );
+
+  useLayoutEffect(() => {
+    snapshotRef.current = getNextFocusedSelectionAnchorSnapshot(snapshotRef.current, inputs);
+  }, [inputs.focusedSelectionSpanRefs, inputs.primarySelectedSpanRef, inputs.traceLayouts]);
+
+  return transition;
+}
+
+/** Builds the next committed focused-selection anchor snapshot. */
+function getNextFocusedSelectionAnchorSnapshot(
+  previous: FocusedSelectionAnchorSnapshot,
+  inputs: FocusedSelectionAnchorInputs,
+): FocusedSelectionAnchorSnapshot {
+  if (inputs.primarySelectedSpanRef != null) {
+    return {
+      traceLayouts: inputs.traceLayouts,
+      focusedSelectionSpanRefs: inputs.focusedSelectionSpanRefs,
+      primarySelectedSpanRef: inputs.primarySelectedSpanRef,
+      postDeselectAnchorSpanRef: null,
+      postDeselectRemainingCommits: 0,
+      version: previous.version + 1,
+    };
+  }
+
+  const didLeaveFocusedSelection =
+    previous.focusedSelectionSpanRefs.length > 0 &&
+    inputs.focusedSelectionSpanRefs.length === 0 &&
+    previous.primarySelectedSpanRef != null;
+  if (didLeaveFocusedSelection) {
+    return {
+      traceLayouts: inputs.traceLayouts,
+      focusedSelectionSpanRefs: inputs.focusedSelectionSpanRefs,
+      primarySelectedSpanRef: previous.primarySelectedSpanRef,
+      postDeselectAnchorSpanRef: previous.primarySelectedSpanRef,
+      postDeselectRemainingCommits: POST_DESELECT_ANCHOR_COMMIT_COUNT,
+      version: previous.version + 1,
+    };
+  }
+
+  const postDeselectRemainingCommits =
+    inputs.focusedSelectionSpanRefs.length === 0
+      ? Math.max(0, previous.postDeselectRemainingCommits - 1)
+      : 0;
+  return {
+    traceLayouts: inputs.traceLayouts,
+    focusedSelectionSpanRefs: inputs.focusedSelectionSpanRefs,
+    primarySelectedSpanRef: previous.primarySelectedSpanRef,
+    postDeselectAnchorSpanRef:
+      postDeselectRemainingCommits > 0 ? previous.postDeselectAnchorSpanRef : null,
+    postDeselectRemainingCommits,
+    version: previous.version + 1,
+  };
+}
+
+/** Computes the pending focused-selection managed-view transition from a committed snapshot. */
+function getFocusedSelectionViewAnchorTransition(
+  previous: FocusedSelectionAnchorSnapshot,
+  inputs: FocusedSelectionAnchorInputs,
+): DeckWithManagedViewsAnchorTransition | null {
+  if (!previous.traceLayouts) {
+    return null;
+  }
+
+  const didFocusedSelectionChange = !areArraysEqual(
+    previous.focusedSelectionSpanRefs,
+    inputs.focusedSelectionSpanRefs,
+  );
+  const shouldAnchorFocusedLayoutUpdate =
+    didFocusedSelectionChange &&
+    inputs.focusedSelectionSpanRefs.length > 0 &&
+    inputs.primarySelectedSpanRef != null;
+  const shouldAnchorPostDeselectLayoutUpdate =
+    inputs.focusedSelectionSpanRefs.length === 0 &&
+    inputs.primarySelectedSpanRef == null &&
+    previous.postDeselectRemainingCommits > 0;
+  if (
+    !didFocusedSelectionChange &&
+    !shouldAnchorFocusedLayoutUpdate &&
+    !shouldAnchorPostDeselectLayoutUpdate
+  ) {
+    return null;
+  }
+
+  const anchorSpanRef =
+    inputs.primarySelectedSpanRef ??
+    previous.postDeselectAnchorSpanRef ??
+    previous.primarySelectedSpanRef;
+  if (anchorSpanRef == null) {
+    return null;
+  }
+
+  const deltaY = getTraceLayoutSpanAnchorDeltaY({
+    previousTraceLayouts: previous.traceLayouts,
+    nextTraceLayouts: inputs.traceLayouts,
+    spanRef: anchorSpanRef,
+  });
+  if (deltaY == null || Math.abs(deltaY) < 1e-3) {
+    return null;
+  }
+
+  return {
+    key: [previous.version, anchorSpanRef, inputs.traceLayouts.length].join('|'),
+    deltaY,
+  };
+}
+
+export const DeckTraceGraph = forwardRef(function DeckTraceGraph(
+  props: DeckTraceGraphProps,
+  ref: React.Ref<DeckTraceGraphHandle>,
+) {
+  const { className = '', engine, reactConfig } = props;
+  const subscribeToEngine = useCallback(
+    (listener: Parameters<TraceEngine['subscribe']>[0]) => engine.subscribe(listener),
+    [engine],
+  );
+  const getEngineSnapshot = useCallback(() => engine.getSnapshot(), [engine]);
+  const engineSnapshot = useSyncExternalStore(
+    subscribeToEngine,
+    getEngineSnapshot,
+    getEngineSnapshot,
+  );
+  const {
+    traceGraph,
+    traceStyle,
+    paths,
+    settings,
+    colorScheme,
+    selectedSpanRefs,
+    extendedSelectionSpanRefs,
+    extendedSelectionMode,
+    highlightedSpanRefs,
+    selectedSameProcessDependencyRefs,
+    selectedCrossProcessDependencyRefs,
+    selectedSameProcessDependencyDirectionByRef,
+    selectedCrossProcessDependencyDirectionByRef,
+    collapseState,
+    traceGraphs,
+    primaryTraceGraph,
+    traceViewState,
+    isOverviewEnabled,
+  } = engineSnapshot;
+  const {
+    showGraphNames: showGraphNamesProp = true,
+    minimumInitialLegendViewWidth,
+    showRowSeparators = true,
+    traceSpanCardOptions,
+    extensionRegistry,
+    resolvePickedTraceObject: resolvePickedTraceObjectFromHost,
+    renderTraceEventCard,
+    processInfoMap,
+    onProcessInfoClick,
+    onHoveredSpanRefChange,
+    onToggleTopologySpanGroup,
+    onHideProcess,
+    onMoveProcess,
+    processVisibility,
+    transientHighlightedSpanRefs = EMPTY_SELECTED_SPAN_REFS,
+    getJSONForTraceObject,
+    onTimeRangeSelectionChange = NOOP_TIME_RANGE_SELECTION_CHANGE,
+    keyboardShortcuts,
+    helpLinks = [],
+    hideHelpWidgetTrigger = false,
+    externalOmniBoxSearchProvider,
+    omniBoxAnchorElement,
+    omniBoxWidgetTheme,
+    showOmniBoxWidget = true,
+    urlParameters,
+    settingsConfig,
+    controlWidgetPlacement = DEFAULT_CONTROL_WIDGET_PLACEMENT,
+    deckWidgetTheme,
+    visualizationTheme,
+    overviewEventMarkers = [],
+    timeAnchorMarker = null,
+    overviewTimeRange,
+    overviewLoadedTimeRange,
+    fitInitialViewportToLoadedTimeRange = false,
+    initialViewportFitKey: callerInitialViewportFitKey,
+    onOverviewMarkerDoubleClick,
+    getOverviewTimeContextMenuActions,
+    onTraceEventDoubleClick,
+    onTraceMemoryReportProviderChange,
+    onTraceFilterSummaryProviderChange,
+    widgets: appWidgets = [],
+    showDefaultWidgets = false,
+    showMainVerticalScrollbar = false,
+  } = reactConfig ?? {};
+  const processLabel = traceStyle.labels.processLabel;
+  const threadLabel = traceStyle.labels?.threadLabel;
+  const { minTimeMs, maxTimeMs } = traceGraph.getTimeBounds();
+
+  const resolvedTraceStyle = useMemo<TraceStyle>(
+    () => ({
+      ...traceStyle,
+      colorScheme,
+    }),
+    [traceStyle, colorScheme],
+  );
+
+  const renderProbeKeyRef = useRef<string | null>(null);
+  const renderProbeKey = traceGraphs
+    .map(
+      (graph) =>
+        `${graph.name}:${graph.processes.length}:${graph.stats.spanCount}:${graph.stats.sameProcessDependencyCount}:${graph.stats.crossProcessDependencyCount}`,
+    )
+    .join('|');
+  if (renderProbeKeyRef.current !== renderProbeKey) {
+    renderProbeKeyRef.current = renderProbeKey;
+    traceLog.probe(1, 'DeckTraceGraph render traceGraphs changed', {
+      graphCount: traceGraphs.length,
+      processCount: traceGraphs.reduce((sum, graph) => sum + graph.processes.length, 0),
+      spanCount: traceGraphs.reduce((sum, graph) => sum + graph.stats.spanCount, 0),
+      sameProcessDependencyCount: traceGraphs.reduce(
+        (sum, graph) => sum + graph.stats.sameProcessDependencyCount,
+        0,
+      ),
+      crossProcessDependencyCount: traceGraphs.reduce(
+        (sum, graph) => sum + graph.stats.crossProcessDependencyCount,
+        0,
+      ),
+      controlledSelectedSpanCount: selectedSpanRefs.length,
+      ...getHeapUsageProbeFields(),
+    })();
+  }
+  const initialViewportFitKey =
+    callerInitialViewportFitKey ?? getInitialViewportFitKey(traceGraphs);
+  const shouldAnnotateGraphNames = showGraphNamesProp && traceGraphs.length > 1;
+  const validRankCount = traceGraphs.reduce((sum, graph) => sum + graph.processes.length, 0);
+  // Stores the label Y position before a collapse/expand so we can keep the
+  // corresponding label/caret anchored after the layout recomputes.
+  const pendingAnchorRef = useRef<PendingTraceLayoutAnchor | null>(null);
+  const { isLayoutUpdatePending, scheduleLayoutUpdate } = useDeferredTraceLayoutUpdate();
+
+  const expandAllProcesses = useCallback(
+    (expand: boolean) => {
+      const updateExpansion = () => {
+        engine.dispatch({ type: 'setAllProcessesExpanded', expand });
+      };
+      scheduleLayoutUpdate(updateExpansion);
+    },
+    [engine, scheduleLayoutUpdate],
+  );
+
+  const areAllProcessesExpanded = useCallback(
+    () => collapseState.graphs.every((graphState) => graphState.collapsedProcessRefs.size === 0),
+    [collapseState],
+  );
+
+  const aggregationMode = settings.trackAggregationMode;
+  const getTraceModelMatrixForGraph = useCallback(
+    (graphIndex: number) =>
+      graphIndex === 1
+        ? createTraceComparisonModelMatrix(settings.traceOffsetMs, settings.traceScale)
+        : undefined,
+    [settings.traceOffsetMs, settings.traceScale],
+  );
+  const sourceTraceGraphs = traceGraphs;
+  const focusedSelectionSpanRefs = traceViewState.focusedSelectionSpanRefs;
+  const renderSelectedSpanRefs =
+    selectedSpanRefs.length > 0 ? selectedSpanRefs : EMPTY_SELECTED_SPAN_REFS;
+  const [omniBoxNavigatedSpanRef, setOmniBoxNavigatedSpanRef] = useState<SpanRef | null>(null);
+  const renderOutlinedSpanRefs = useMemo(() => {
+    if (transientHighlightedSpanRefs.length === 0 && omniBoxNavigatedSpanRef == null) {
+      return renderSelectedSpanRefs;
+    }
+    if (renderSelectedSpanRefs.length === 0 && omniBoxNavigatedSpanRef == null) {
+      return transientHighlightedSpanRefs;
+    }
+    const overlaySpanRefs = new Set(renderSelectedSpanRefs);
+    transientHighlightedSpanRefs.forEach((spanRef) => overlaySpanRefs.add(spanRef));
+    if (omniBoxNavigatedSpanRef != null) {
+      overlaySpanRefs.add(omniBoxNavigatedSpanRef);
+    }
+    return [...overlaySpanRefs];
+  }, [omniBoxNavigatedSpanRef, renderSelectedSpanRefs, transientHighlightedSpanRefs]);
+  const traceLayouts = traceViewState.activeLayouts;
+  const renderSnapshot = traceViewState.renderSnapshot;
+  const { derivedDataByGraph } = renderSnapshot;
+  // Canvas-originated selection should not move the viewport. Inspector and
+  // search navigation pan explicitly through zoomToSpanRef/centerOnSpan, while
+  // focused shift-click layouts preserve the clicked span's screen position.
+  const viewAnchorTransition = useFocusedSelectionViewAnchorTransition({
+    traceLayouts,
+    focusedSelectionSpanRefs,
+    primarySelectedSpanRef: renderSelectedSpanRefs[0] ?? null,
+  });
+
+  const findRankLabelAnchor = useCallback(
+    (processId: string, graphIndexHint?: number) =>
+      findTraceLayoutRankLabelAnchor({ traceLayouts, processId, graphIndexHint }),
+    [traceLayouts],
+  );
+
+  const findThreadLabelAnchor = useCallback(
+    (threadRef: ThreadRef) => findTraceLayoutThreadLabelAnchor({ traceLayouts, threadRef }),
+    [traceLayouts],
+  );
+
+  const findSpanGeometry = useCallback(
+    (spanRef: SpanRef) => findTraceLayoutSpanGeometry({ traceLayouts, spanRef }),
+    [traceLayouts],
+  );
+
+  const handleToggleStream = useCallback(
+    (threadId: TraceThreadId, threadRef: ThreadRef, graphIndex: number) => {
+      const targetThread = resolveTraceThreadRefTarget({
+        threadRef,
+        graphIndex,
+      });
+      const anchor = findThreadLabelAnchor(targetThread.threadRef);
+      if (anchor) {
+        pendingAnchorRef.current = {
+          kind: 'stream',
+          id: threadId,
+          threadRef: targetThread.threadRef,
+          graphIndex: targetThread.graphIndex,
+          labelY: anchor.labelY,
+        };
+      }
+      const toggleThread = () => {
+        engine.dispatch({
+          type: 'toggleThread',
+          graphIndex: targetThread.graphIndex,
+          threadRef: targetThread.threadRef,
+        });
+      };
+      scheduleLayoutUpdate(toggleThread);
+    },
+    [engine, findThreadLabelAnchor, scheduleLayoutUpdate],
+  );
+
+  // Capture the pre-toggle label position so we can pan the view to keep it fixed.
+  const handleToggleRank = useCallback(
+    (
+      processId: string,
+      processRef: ProcessRef,
+      graphIndexHint?: number,
+      /* processInfo?: TraceProcessInfo */
+    ) => {
+      const targetProcess = resolveTraceProcessRefTarget({
+        traceGraphs,
+        processId,
+        processRef,
+        graphIndexHint,
+      });
+      if (!targetProcess) {
+        return;
+      }
+
+      const anchor = findRankLabelAnchor(processId, targetProcess.graphIndex);
+      if (anchor) {
+        pendingAnchorRef.current = {
+          kind: 'rank',
+          id: processId,
+          graphIndex: targetProcess.graphIndex,
+          labelY: anchor.labelY,
+        };
+      }
+
+      const toggleProcess = () => {
+        engine.dispatch({
+          type: 'toggleProcess',
+          graphIndex: targetProcess.graphIndex,
+          processRef: targetProcess.processRef,
+        });
+      };
+      scheduleLayoutUpdate(toggleProcess);
+    },
+    [engine, findRankLabelAnchor, scheduleLayoutUpdate, traceGraphs],
+  );
+
+  /** Expands one process row when the requested target is currently collapsed. */
+  const handleExpandRank = useCallback(
+    (processId: string, processRef: ProcessRef, graphIndexHint?: number) => {
+      const targetProcess = resolveTraceProcessRefTarget({
+        traceGraphs,
+        processId,
+        processRef,
+        graphIndexHint,
+      });
+      if (
+        !targetProcess ||
+        !collapseState.graphs[targetProcess.graphIndex]?.collapsedProcessRefs.has(
+          targetProcess.processRef,
+        )
+      ) {
+        return;
+      }
+
+      handleToggleRank(processId, targetProcess.processRef, targetProcess.graphIndex);
+    },
+    [collapseState, handleToggleRank, traceGraphs],
+  );
+
+  useLayoutEffect(() => {
+    // After the layout recomputes, pan the view so the toggled label appears
+    // stationary in the viewport.
+    const pendingAnchor = pendingAnchorRef.current;
+    if (!pendingAnchor) {
+      return;
+    }
+    const nextAnchor = resolvePendingTraceLayoutAnchor({ pendingAnchor, traceLayouts });
+    pendingAnchorRef.current = null;
+    if (!nextAnchor) {
+      return;
+    }
+    const previousAnchorY =
+      pendingAnchor.kind === 'span' ? pendingAnchor.centerY : pendingAnchor.labelY;
+    const nextAnchorY = 'centerY' in nextAnchor ? nextAnchor.centerY : nextAnchor.labelY;
+    const deltaY = nextAnchorY - previousAnchorY;
+    if (!Number.isFinite(deltaY) || Math.abs(deltaY) < 1e-3) {
+      return;
+    }
+    const viewState = deckRef.current?.getMainViewState?.();
+    const target = viewState?.target as [number, number, number] | undefined;
+    if (!target) {
+      return;
+    }
+    deckRef.current?.panTo([target[0], target[1] + deltaY], { transition: false });
+  }, [traceLayouts]);
+
+  const verticalBounds = useMemo(() => {
+    const result: [number, number] = [0, 0];
+    for (const layout of traceLayouts) {
+      const [minY, maxY] = getVerticalBounds(layout);
+      result[0] = Math.min(result[0], minY);
+      result[1] = Math.max(result[1], maxY);
+    }
+    return result;
+  }, [traceLayouts]);
+
+  // EVENT HANDLING LOGIC
+  const deckRef = useRef<DeckWithManagedViewsRef>(null);
+  const omniBoxPreviewOriginRef = useRef<readonly [number, number] | null>(null);
+  const omniBoxPreviewedSpanRef = useRef<SpanRef | null>(null);
+
+  const { timeMeasureLayers, timeMeasureWidget, interactionMode } = useTimeMeasure(
+    minTimeMs,
+    onTimeRangeSelectionChange,
+    'top-right',
+    resolvedTraceStyle.fontFamily,
+    showDefaultWidgets,
+    visualizationTheme?.timelineAxisTextColor,
+    visualizationTheme?.measurementLabelColor,
+    visualizationTheme?.measurementLabelBackgroundColor,
+  );
+
+  // HOVER LOGIC
+
+  const [hoverPopup, setHoverPopup] = useState<DeckTraceHoverPopupState | null>(null);
+  const hoverPopupWidget = useMemo(() => {
+    if (!showDefaultWidgets) {
+      return null;
+    }
+    return new TraceHoverPopupWidget({
+      id: TRACE_HOVER_POPUP_WIDGET_ID,
+    });
+  }, [showDefaultWidgets]);
+
+  // HOVER LOGIC
+
+  const [hoveredSpan, setHoveredBlock] = useState<{
+    rankIndex: number;
+    block?: TraceRenderSpan;
+  } | null>(null);
+  const [hoveredSpanSelection, setHoveredSpanSelection] =
+    useState<DeckTraceGraphHoveredSpan | null>(null);
+  const hoveredSpanRef = hoveredSpanSelection?.spanRef ?? null;
+  const onHoveredSpanRefChangeRef = useRef(onHoveredSpanRefChange);
+  useEffect(() => {
+    onHoveredSpanRefChangeRef.current = onHoveredSpanRefChange;
+  }, [onHoveredSpanRefChange]);
+  useEffect(() => {
+    onHoveredSpanRefChange?.(hoveredSpanSelection);
+  }, [hoveredSpanSelection, onHoveredSpanRefChange]);
+  useEffect(
+    () => () => {
+      onHoveredSpanRefChangeRef.current?.(null);
+    },
+    [],
+  );
+  const suppressNextDeckClickRef = useRef(false);
+
+  const applySelectedSpanRefs = useCallback(
+    (spanRefs: readonly SpanRef[]) => {
+      const applyStartTime = performance.now();
+      const didChange = !areArraysEqual(selectedSpanRefs, spanRefs);
+      if (didChange) {
+        engine.dispatch({ type: 'setSelection', selectedSpanRefs: spanRefs });
+      }
+      logDeckTraceSelectionProbe('DeckTraceGraph applySelectedSpanRefs done', {
+        nextSelectedSpanCount: spanRefs.length,
+        didChange,
+        durationMs: performance.now() - applyStartTime,
+      });
+    },
+    [engine, selectedSpanRefs],
+  );
+  const selectionAwareHighlightedSpanRefs = useMemo(() => {
+    const shouldFadeToSelection =
+      extendedSelectionMode === 'fade' || extendedSelectionMode === 'both';
+    const shouldFadeToExtendedSelection =
+      shouldFadeToSelection && extendedSelectionSpanRefs.length > 0;
+    const merged = new Set<SpanRef>(highlightedSpanRefs ?? []);
+    if (shouldFadeToExtendedSelection) {
+      selectedSpanRefs.forEach((spanRef) => merged.add(spanRef));
+      extendedSelectionSpanRefs.forEach((spanRef) => merged.add(spanRef));
+    }
+    return merged.size > 0 ? merged : undefined;
+  }, [extendedSelectionMode, extendedSelectionSpanRefs, highlightedSpanRefs, selectedSpanRefs]);
+  const effectiveHighlightedSpanRefs = selectionAwareHighlightedSpanRefs;
+  const primaryTraceGraphRef = useRef(primaryTraceGraph);
+  const primaryTraceGraphGenerationRef = useRef(0);
+  const typeaheadSpanFadeCandidateStateRef = useRef<OmniBoxSpanFadeCandidateState | null>(null);
+  if (primaryTraceGraphRef.current !== primaryTraceGraph) {
+    primaryTraceGraphRef.current = primaryTraceGraph;
+    primaryTraceGraphGenerationRef.current += 1;
+    typeaheadSpanFadeCandidateStateRef.current = null;
+  }
+  const [typeaheadBlockFadeSpanRefs, setTypeaheadBlockFadeSpanRefs] = useState<
+    ReadonlySet<SpanRef> | undefined
+  >(undefined);
+  useEffect(() => {
+    typeaheadSpanFadeCandidateStateRef.current = null;
+    setTypeaheadBlockFadeSpanRefs(undefined);
+  }, [primaryTraceGraph]);
+  const handleOmniBoxResultsStateChange = useCallback((resultsState: OmniBoxResultsState) => {
+    setOmniBoxNavigatedSpanRef(null);
+    if (resultsState.mode === 'history' || !resultsState.isOpen) {
+      setTypeaheadBlockFadeSpanRefs(undefined);
+      return;
+    }
+    // Preserve the last settled fade set while the debounced query resolves to avoid a flash.
+    if (resultsState.isLoading) {
+      return;
+    }
+    if (!resultsState.query) {
+      typeaheadSpanFadeCandidateStateRef.current = null;
+    }
+    const candidateState = typeaheadSpanFadeCandidateStateRef.current;
+    const traceGraph = primaryTraceGraphRef.current;
+    const nextSpanRefs = getTypeaheadBlockFadeSpanRefs(
+      resultsState,
+      traceGraph,
+      candidateState?.query === resultsState.query &&
+        candidateState.traceGraphGeneration === primaryTraceGraphGenerationRef.current
+        ? candidateState.spanRefs
+        : undefined,
+    );
+    setTypeaheadBlockFadeSpanRefs((currentSpanRefs) =>
+      areSpanRefSetsEqual(currentSpanRefs, nextSpanRefs) ? currentSpanRefs : nextSpanRefs,
+    );
+  }, []);
+  const blockFadeHighlightedSpanRefs = typeaheadBlockFadeSpanRefs;
+  const blockFadeOpacityMultiplier =
+    typeaheadBlockFadeSpanRefs == null
+      ? undefined
+      : getTypeaheadBlockFadeOpacityMultiplier(settings);
+
+  const selectedSameProcessDependencySourcesByProcessId = useMemo(() => {
+    const selectedSources = buildTraceSelectedSameProcessDependencySourcesByProcessId(
+      primaryTraceGraph,
+      selectedSameProcessDependencyRefs,
+      EMPTY_SELECTED_SAME_PROCESS_DEPENDENCY_REFS,
+      {
+        selectedSameProcessDependencyDirectionByRef,
+      },
+    );
+    return Object.keys(selectedSources).length > 0
+      ? selectedSources
+      : EMPTY_SELECTED_SAME_PROCESS_DEPENDENCY_SOURCES_BY_PROCESS_ID;
+  }, [
+    primaryTraceGraph,
+    selectedSameProcessDependencyDirectionByRef,
+    selectedSameProcessDependencyRefs,
+  ]);
+  const selectedCrossProcessDependencySources = useMemo(() => {
+    const selectedSources = buildTraceSelectedCrossProcessDependencySources(
+      primaryTraceGraph,
+      selectedCrossProcessDependencyRefs,
+      EMPTY_SELECTED_CROSS_PROCESS_DEPENDENCY_REFS,
+      {
+        selectedCrossProcessDependencyDirectionByRef,
+      },
+    );
+    return selectedSources.length > 0
+      ? selectedSources
+      : EMPTY_SELECTED_CROSS_PROCESS_DEPENDENCY_SOURCES;
+  }, [
+    primaryTraceGraph,
+    selectedCrossProcessDependencyDirectionByRef,
+    selectedCrossProcessDependencyRefs,
+  ]);
+  const [animationStep, setAnimationStep] = useState(0);
+
+  const animationIntervalMs = Math.max(
+    30,
+    Math.min(1000, settings.criticalPathAnimationIntervalMs ?? 75),
+  );
+  const pathAnimationMode = settings.followCriticalPathAnimationMode ?? 'none';
+
+  const {
+    highlightedPathSpanRefs,
+    highlightedPathBlockSources,
+    highlightedPathTrail,
+    pathHighlightTrailLength,
+    shouldAnimatePaths,
+  } = useMemo(
+    () =>
+      computeTracePathHighlighting({
+        paths,
+        traceGraph: primaryTraceGraph,
+        animationStep,
+        settings: {
+          criticalPathTrailSpanLength: settings.criticalPathTrailSpanLength,
+          followCriticalPathAnimationMode: settings.followCriticalPathAnimationMode,
+        },
+      }),
+    [
+      animationStep,
+      paths,
+      settings.criticalPathTrailSpanLength,
+      settings.followCriticalPathAnimationMode,
+      primaryTraceGraph,
+    ],
+  );
+
+  useEffect(() => {
+    const shouldAnimate = shouldAnimatePaths;
+    if (!shouldAnimate) {
+      setAnimationStep(0);
+      return;
+    }
+
+    if (typeof window === 'undefined') {
+      return;
+    }
+
+    const intervalId = window.setInterval(() => {
+      setAnimationStep((previousStep) => previousStep + 1);
+    }, animationIntervalMs);
+
+    return () => window.clearInterval(intervalId);
+  }, [animationIntervalMs, selectedSpanRefs.length, shouldAnimatePaths]);
+
+  const lastFollowedPathSpanRefRef = useRef<SpanRef | null>(null);
+
+  const resolvePickedTraceObject = useCallback(
+    (object: unknown) =>
+      resolveDeckTraceGraphPickedObject(object, resolvePickedTraceObjectFromHost),
+    [resolvePickedTraceObjectFromHost],
+  );
+
+  /** Resolves a span ref from any deck.gl picking payload used by trace block layers. */
+  const resolvePickedBlockSpanRef = useCallback(
+    (object: unknown): SpanRef | null => {
+      const pickedObject = resolvePickedTraceObject(object);
+      if (typeof pickedObject === 'number') {
+        const spanRef = pickedObject;
+        return primaryTraceGraph.getSpanDetailSource(spanRef) ? spanRef : null;
+      }
+      if (!pickedObject || typeof pickedObject !== 'object') {
+        return null;
+      }
+      if ('type' in pickedObject && pickedObject.type === 'trace-span') {
+        const block = pickedObject as TraceSpan;
+        const spanRef = block.spanRef ?? null;
+        return spanRef != null && primaryTraceGraph.getSpanDetailSource(spanRef) ? spanRef : null;
+      }
+      if (isTraceRenderSpanObject(pickedObject)) {
+        return pickedObject.spanRef;
+      }
+      return null;
+    },
+    [primaryTraceGraph, resolvePickedTraceObject],
+  );
+
+  /** Applies span selection from a resolved deck.gl picking payload. */
+  const selectPickedTraceSpan = useCallback(
+    (
+      spanRef: SpanRef,
+      options?: {
+        /** Whether this selection came from an extended-selection gesture. */
+        isExtendedSelection?: boolean;
+      },
+    ) => {
+      const selectionStartTime = performance.now();
+      const isExtendedSelection = options?.isExtendedSelection === true;
+
+      engine.dispatch({ type: 'selectSpan', spanRef, isExtendedSelection });
+      logDeckTraceSelectionProbe('DeckTraceGraph selectPickedTraceSpan done', {
+        spanRef,
+        isExtendedSelection,
+        computedDependencySelection: false,
+        usedImmediateDependencyRefs: false,
+        sameProcessDependencyCount: 0,
+        crossProcessDependencyCount: 0,
+        durationMs: performance.now() - selectionStartTime,
+      });
+    },
+    [engine],
+  );
+
+  /**
+   * Applies the shared side effects for span selection interactions triggered by clicks or menu
+   * actions.
+   */
+  const applySpanSelectionInteraction = useCallback(
+    (
+      spanRef: SpanRef,
+      options?: {
+        /** Whether this interaction should apply extended-selection lane filtering semantics. */
+        isExtendedSelection?: boolean;
+      },
+    ) => {
+      const isExtendedSelection = options?.isExtendedSelection ?? false;
+      const applySelection = () => {
+        setHoveredBlock(null);
+        setHoveredSpanSelection(null);
+        selectPickedTraceSpan(spanRef, { isExtendedSelection });
+      };
+      if (isExtendedSelection) {
+        scheduleLayoutUpdate(applySelection);
+        return;
+      }
+      applySelection();
+    },
+    [scheduleLayoutUpdate, selectPickedTraceSpan],
+  );
+
+  const onSpanClickCallback = useCallback(
+    (info: PickingInfo, event?: { srcEvent?: { button?: number; shiftKey?: boolean } }) => {
+      if (!isPrimarySelectionButton(event)) {
+        return false;
+      }
+      const spanRef = resolvePickedBlockSpanRef(info.object);
+      if (spanRef == null) {
+        return false;
+      }
+      suppressNextDeckClickRef.current = true;
+      queueMicrotask(() => {
+        suppressNextDeckClickRef.current = false;
+      });
+      const isExtendedSelection = Boolean(event?.srcEvent?.shiftKey);
+      applySpanSelectionInteraction(spanRef, { isExtendedSelection });
+      return true;
+    },
+    [applySpanSelectionInteraction, resolvePickedBlockSpanRef],
+  );
+
+  const layoutBoundsRef = useRef<Bounds | null>(null);
+
+  /** Callback on first resize to center the rank */
+  const bounds = useMemo(() => {
+    const primaryLayout = traceLayouts[0];
+    if (!primaryLayout) {
+      return (
+        layoutBoundsRef.current ??
+        ([
+          [0, 0],
+          [Math.max(maxTimeMs - minTimeMs, 1), 1],
+        ] as Bounds)
+      );
+    }
+
+    const nextBounds = getTraceBounds({
+      traceLayout: primaryLayout,
+      verticalBounds,
+      minTimeMs,
+      maxTimeMs,
+    });
+    const previousBounds = layoutBoundsRef.current;
+    if (!previousBounds || !boundsAreEqual(previousBounds, nextBounds)) {
+      layoutBoundsRef.current = nextBounds;
+      return nextBounds;
+    }
+    return previousBounds;
+  }, [maxTimeMs, minTimeMs, traceLayouts, verticalBounds]);
+  const primaryMinimapBounds = traceLayouts[0]?.minimapLayout?.bounds;
+  const overviewViewModel = useMemo(
+    () =>
+      buildTracePreparedOverviewViewModel({
+        isOverviewEnabled,
+        mainBounds: bounds,
+        minimapBounds: primaryMinimapBounds,
+        originTimeMs: minTimeMs,
+        overviewTimeRange,
+        overviewLoadedTimeRange,
+      }),
+    [
+      bounds,
+      isOverviewEnabled,
+      minTimeMs,
+      overviewLoadedTimeRange?.endTimeMs,
+      overviewLoadedTimeRange?.startTimeMs,
+      overviewTimeRange?.endTimeMs,
+      overviewTimeRange?.startTimeMs,
+      primaryMinimapBounds?.[0][0],
+      primaryMinimapBounds?.[0][1],
+      primaryMinimapBounds?.[1][0],
+      primaryMinimapBounds?.[1][1],
+    ],
+  );
+  const mainHorizontalBounds = useMemo(
+    () =>
+      buildTracePreparedSceneHorizontalBounds({
+        baseBounds: isOverviewEnabled ? overviewViewModel.bounds : bounds,
+        scenes: renderSnapshot.foregroundScenes,
+      }),
+    [bounds, isOverviewEnabled, overviewViewModel.bounds, renderSnapshot.foregroundScenes],
+  );
+  const initialViewportFitBounds = useMemo<Bounds | null>(() => {
+    if (!fitInitialViewportToLoadedTimeRange) {
+      return bounds;
+    }
+    const loadedContentBounds = overviewViewModel.loadedContentBounds;
+    if (!loadedContentBounds) {
+      return null;
+    }
+    return [
+      [loadedContentBounds.minX, bounds[0][1]],
+      [loadedContentBounds.maxX, bounds[1][1]],
+    ];
+  }, [bounds, fitInitialViewportToLoadedTimeRange, overviewViewModel.loadedContentBounds]);
+
+  const zoomToSpanRef = useCallback(
+    (spanRef: SpanRef) => {
+      if (!primaryTraceGraph.getSpanDetailSource(spanRef)) {
+        return false;
+      }
+
+      applySelectedSpanRefs([spanRef]);
+      const geometry = findSpanGeometry(spanRef);
+      if (!geometry) {
+        return true;
+      }
+      deckRef.current?.centerOnSpan(geometry);
+      return true;
+    },
+    [applySelectedSpanRefs, findSpanGeometry, primaryTraceGraph],
+  );
+  /** Selects the exact span and centers it only when that exact span has visible geometry. */
+  const selectExactSpanRef = useCallback(
+    (spanRef: SpanRef) => {
+      if (!primaryTraceGraph.getSpanDetailSource(spanRef)) {
+        return;
+      }
+
+      applySelectedSpanRefs([spanRef]);
+      const geometry = findSpanGeometry(spanRef);
+      if (geometry) {
+        deckRef.current?.centerOnSpan(geometry);
+      }
+    },
+    [applySelectedSpanRefs, findSpanGeometry, primaryTraceGraph],
+  );
+  const appliedInitialViewportFitKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      appliedInitialViewportFitKeyRef.current === initialViewportFitKey ||
+      !initialViewportFitBounds ||
+      traceLayouts.length === 0 ||
+      validRankCount === 0
+    ) {
+      return;
+    }
+    deckRef.current?.resetView(initialViewportFitBounds);
+    appliedInitialViewportFitKeyRef.current = initialViewportFitKey;
+  }, [initialViewportFitBounds, initialViewportFitKey, traceLayouts.length, validRankCount]);
+
+  /**
+   * Pans the current view toward earlier times.
+   */
+  const panLeft = useCallback(() => {
+    deckRef.current?.panBy(-KEYBOARD_NAV_HORIZONTAL_PAN_PX, 0, {
+      transition: true,
+      transitionDurationMs: KEYBOARD_NAV_TRANSITION_DURATION_MS,
+    });
+  }, []);
+
+  /**
+   * Pans the current view toward later times.
+   */
+  const panRight = useCallback(() => {
+    deckRef.current?.panBy(KEYBOARD_NAV_HORIZONTAL_PAN_PX, 0, {
+      transition: true,
+      transitionDurationMs: KEYBOARD_NAV_TRANSITION_DURATION_MS,
+    });
+  }, []);
+
+  /**
+   * Pans the current view upward.
+   */
+  const panUp = useCallback(() => {
+    deckRef.current?.panBy(0, -KEYBOARD_NAV_VERTICAL_PAN_PX, {
+      transition: true,
+      transitionDurationMs: KEYBOARD_NAV_TRANSITION_DURATION_MS,
+    });
+  }, []);
+
+  /**
+   * Pans the current view downward.
+   */
+  const panDown = useCallback(() => {
+    deckRef.current?.panBy(0, KEYBOARD_NAV_VERTICAL_PAN_PX, {
+      transition: true,
+      transitionDurationMs: KEYBOARD_NAV_TRANSITION_DURATION_MS,
+    });
+  }, []);
+
+  /**
+   * Pans the current view upward by the fast keyboard navigation step.
+   */
+  const panUpFast = useCallback(() => {
+    deckRef.current?.panBy(0, -KEYBOARD_NAV_FAST_VERTICAL_PAN_PX, {
+      transition: true,
+      transitionDurationMs: KEYBOARD_NAV_TRANSITION_DURATION_MS,
+    });
+  }, []);
+
+  /**
+   * Pans the current view downward by the fast keyboard navigation step.
+   */
+  const panDownFast = useCallback(() => {
+    deckRef.current?.panBy(0, KEYBOARD_NAV_FAST_VERTICAL_PAN_PX, {
+      transition: true,
+      transitionDurationMs: KEYBOARD_NAV_TRANSITION_DURATION_MS,
+    });
+  }, []);
+
+  /**
+   * Zooms the current view in along the horizontal axis.
+   */
+  const zoomInHorizontal = useCallback(() => {
+    deckRef.current?.zoomXBy(KEYBOARD_NAV_X_ZOOM_DELTA, {
+      transition: true,
+      transitionDurationMs: KEYBOARD_NAV_TRANSITION_DURATION_MS,
+    });
+  }, []);
+
+  /**
+   * Zooms the current view out along the horizontal axis.
+   */
+  const zoomOutHorizontal = useCallback(() => {
+    deckRef.current?.zoomXBy(-KEYBOARD_NAV_X_ZOOM_DELTA, {
+      transition: true,
+      transitionDurationMs: KEYBOARD_NAV_TRANSITION_DURATION_MS,
+    });
+  }, []);
+
+  const renderOmniBoxOption = useCallback(
+    ({ isActive, option }: { isActive: boolean; option: OmniBoxOption }) => {
+      const optionData = option.data as OmniBoxOptionData | undefined;
+      if (optionData?.kind === 'external') {
+        const badgeLabel = truncateMiddle(option.label, {
+          maxLabelLength: OMNIBOX_BADGE_NAME_MAX_LENGTH,
+          ellipsisPosition: 5,
+        });
+
+        return h(
+          'div',
+          {
+            style: {
+              width: '100%',
+              height: '100%',
+              display: 'grid',
+              gridTemplateColumns: `minmax(0, ${OMNIBOX_SPAN_SEARCH_RESULT_LABEL_WIDTH_PX}px) minmax(0, 1fr) auto`,
+              alignItems: 'center',
+              gap: '10px',
+            },
+          },
+          h(
+            'span',
+            {
+              className: `rounded hover:brightness-[0.8] dark:hover:brightness-[1.2]${isActive ? ' brightness-[0.8] dark:brightness-[1.2]' : ''}`,
+              title: option.label,
+              style: {
+                display: 'inline-flex',
+                alignItems: 'center',
+                boxSizing: 'border-box',
+                height: '100%',
+                borderColor: 'hsl(var(--border))',
+                borderStyle: 'solid',
+                borderWidth: '1px',
+                backgroundColor: 'hsl(var(--background))',
+                color: 'hsl(var(--muted-foreground))',
+                fontSize: '10px',
+                fontWeight: 600,
+                lineHeight: '16px',
+                padding: '0 8px',
+                maxWidth: '100%',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              },
+            },
+            badgeLabel,
+          ),
+          h(
+            'span',
+            {
+              style: OMNIBOX_SPAN_SEARCH_RESULT_DESCRIPTION_STYLE,
+            },
+            option.description ?? '',
+          ),
+          renderOmniBoxSpanVisibilityIndicator({
+            visibility: getOmniBoxSpanVisibility({
+              reasonLabel: optionData.result.reasonLabel,
+            }),
+          }),
+        );
+      }
+      const badgeStyle =
+        optionData?.kind === 'span'
+          ? getTraceSpanBadgeStyleForRef(
+              primaryTraceGraph,
+              optionData.spanRef,
+              settings,
+              colorScheme,
+              effectiveHighlightedSpanRefs,
+            )
+          : {};
+      const badgeColor = badgeStyle.backgroundColor ?? OMNIBOX_FALLBACK_BADGE_COLOR;
+      const badgeTextColor = badgeStyle.color ?? '#ffffff';
+      const filterPresentation = getTraceSpanBadgePresentation({
+        label: option.label,
+        filtered: optionData?.kind === 'span' ? optionData.filterReason.state !== 'visible' : false,
+        filterMask:
+          optionData?.kind === 'span' ? optionData.filterMask : TRACE_SPAN_FILTER_MASK_NONE,
+        maxLabelLength: OMNIBOX_BADGE_NAME_MAX_LENGTH,
+        ellipsisPosition: 5,
+        backgroundColor: badgeColor,
+        textColor: badgeTextColor,
+      });
+
+      return h(
+        'div',
+        {
+          style: {
+            width: '100%',
+            height: '100%',
+            display: 'grid',
+            gridTemplateColumns: `minmax(0, ${OMNIBOX_SPAN_SEARCH_RESULT_LABEL_WIDTH_PX}px) minmax(0, 1fr) auto`,
+            alignItems: 'center',
+            gap: '10px',
+          },
+        },
+        h(
+          'span',
+          {
+            className: `rounded hover:brightness-[0.8] dark:hover:brightness-[1.2]${isActive ? ' brightness-[0.8] dark:brightness-[1.2]' : ''}`,
+            title: filterPresentation.tooltipText,
+            style: {
+              display: 'inline-flex',
+              alignItems: 'center',
+              boxSizing: 'border-box',
+              height: '100%',
+              borderColor: filterPresentation.badgeBorderColor,
+              borderStyle: 'solid',
+              borderWidth: '1px',
+              backgroundColor: filterPresentation.badgeBackgroundColor,
+              color: filterPresentation.badgeTextColor,
+              fontSize: '10px',
+              fontWeight: 600,
+              lineHeight: '16px',
+              padding: '0 8px',
+              maxWidth: '100%',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            },
+          },
+          filterPresentation.truncatedLabel,
+        ),
+        h(
+          'span',
+          {
+            style: OMNIBOX_SPAN_SEARCH_RESULT_DESCRIPTION_STYLE,
+          },
+          option.description ?? '',
+        ),
+        optionData?.kind === 'span'
+          ? renderOmniBoxSpanVisibilityIndicator({
+              visibility: getOmniBoxSpanVisibility({
+                traceGraph: primaryTraceGraph,
+                traceLayout: traceLayouts[0],
+                spanRef: optionData.spanRef,
+                filterReason: optionData.filterReason,
+              }),
+            })
+          : null,
+      );
+    },
+    [colorScheme, effectiveHighlightedSpanRefs, primaryTraceGraph, settings, traceLayouts],
+  );
+
+  const renderOmniBoxResultsSummary = useCallback(
+    ({ activeOptionIndex, mode, options, query }: OmniBoxResultsSummaryArgs) => {
+      if (mode !== 'search') {
+        return null;
+      }
+      const spanResultCount = getOmniBoxSpanResultCount(options);
+      const candidateState = typeaheadSpanFadeCandidateStateRef.current;
+      const builtInMatchCount =
+        candidateState?.query === query.trim() &&
+        candidateState.traceGraphGeneration === primaryTraceGraphGenerationRef.current
+          ? candidateState.matchCount
+          : spanResultCount;
+      const matchCount = builtInMatchCount + options.length - spanResultCount;
+      const matchNoun = matchCount === 1 ? 'match' : 'matches';
+      const navigationPosition = activeOptionIndex >= 0 ? activeOptionIndex + 1 : 0;
+      return h(
+        'div',
+        {
+          style: {
+            width: '100%',
+            display: 'flex',
+            justifyContent: 'space-between',
+            gap: '12px',
+          },
+        },
+        h('span', null, `Showing ${options.length} of ${matchCount} ${matchNoun}`),
+        h('span', null, `${navigationPosition} / ${options.length}`),
+      );
+    },
+    [],
+  );
+
+  /** Restores the viewport that was active before temporary OmniBox span navigation. */
+  const cancelOmniBoxNavigation = useCallback(() => {
+    const previewOrigin = omniBoxPreviewOriginRef.current;
+    omniBoxPreviewOriginRef.current = null;
+    omniBoxPreviewedSpanRef.current = null;
+    setOmniBoxNavigatedSpanRef(null);
+    if (previewOrigin) {
+      deckRef.current?.panTo([previewOrigin[0], previewOrigin[1]], { transition: false });
+    }
+  }, []);
+
+  /** Previews one visible span without changing selection or either viewport zoom axis. */
+  const navigateToOmniBoxOption = useCallback(
+    (option: OmniBoxOption) => {
+      const optionData = option.data as OmniBoxOptionData | undefined;
+      if (optionData?.kind !== 'span' || optionData.spanRef == null) {
+        cancelOmniBoxNavigation();
+        return;
+      }
+
+      const geometry = findSpanGeometry(optionData.spanRef);
+      const previewTarget = geometry ? getOmniBoxSpanPreviewTarget(geometry) : null;
+      if (!previewTarget) {
+        cancelOmniBoxNavigation();
+        return;
+      }
+
+      if (omniBoxPreviewOriginRef.current == null) {
+        const target = deckRef.current?.getMainViewState()?.target;
+        if (target && Number.isFinite(target[0]) && Number.isFinite(target[1])) {
+          omniBoxPreviewOriginRef.current = [target[0], target[1]];
+        }
+      }
+      omniBoxPreviewedSpanRef.current = optionData.spanRef;
+      setOmniBoxNavigatedSpanRef(optionData.spanRef);
+      deckRef.current?.panTo(previewTarget);
+    },
+    [cancelOmniBoxNavigation, findSpanGeometry],
+  );
+
+  const omniBoxWidget = useMemo(() => {
+    if (!showDefaultWidgets || !showOmniBoxWidget) {
+      return null;
+    }
+    return new OmniBoxWidget({
+      placement: controlWidgetPlacement,
+      anchorElement: omniBoxAnchorElement,
+      style: omniBoxWidgetTheme,
+      placeholder: OMNIBOX_SEARCH_PLACEHOLDER,
+      searchDebounceMs: OMNIBOX_SPAN_SEARCH_DEBOUNCE_MS,
+      searchRefreshKey: traceViewState.renderSnapshot,
+      defaultOpen: true,
+      closeOnSelect: true,
+      queryAfterSelect: 'preserve',
+      focusAfterSelect: 'deck',
+      focusAfterClear: 'deck',
+      rememberQueries: true,
+      queryHistoryStorageKey: OMNIBOX_QUERY_HISTORY_STORAGE_KEY,
+      showAnchorButton: true,
+      topOffsetPx: 48,
+      commandManager,
+      getOptions: (query) => {
+        const normalizedQuery = query.trim();
+        typeaheadSpanFadeCandidateStateRef.current = null;
+        if (!normalizedQuery) {
+          return [];
+        }
+
+        const searchCandidates = searchTraceSpanCandidates(
+          primaryTraceGraph,
+          normalizedQuery,
+          OMNIBOX_SPAN_SEARCH_RESULT_LIMIT,
+          { collectMatchingSpanRefs: false },
+        );
+        const matchesQuery = createTraceSpanOmniBoxSearchPredicate(normalizedQuery)!;
+        const options: OmniBoxOption[] = [];
+        for (const record of searchCandidates.records) {
+          const duration = formatTimeMs(record.primaryTiming.durationMs, { roundDigits: 3 });
+          const threadLabelForDescription = threadLabel?.trim() || 'Thread';
+          const truncatedProcessName = truncateMiddle(record.processName, {
+            maxLabelLength: OMNIBOX_DESCRIPTION_NAME_MAX_LENGTH,
+          });
+          const threadName = truncateMiddle(record.threadName, {
+            maxLabelLength: OMNIBOX_DESCRIPTION_NAME_MAX_LENGTH,
+          });
+          options.push({
+            id: String(record.spanRef),
+            label: record.blockName,
+            description: `${duration} · ${truncatedProcessName} · ${threadLabelForDescription} ${threadName}`,
+            data: {
+              spanId: record.spanId,
+              kind: 'span',
+              spanRef: record.spanRef,
+              filterMask: record.filterMask,
+              filterReason: record.filterReason,
+            } as OmniBoxBlockOptionData,
+          } satisfies OmniBoxOption);
+        }
+        typeaheadSpanFadeCandidateStateRef.current = {
+          query: normalizedQuery,
+          traceGraphGeneration: primaryTraceGraphGenerationRef.current,
+          matchCount: searchCandidates.matchCount,
+          spanRefs: new Set(searchCandidates.records.map((record) => record.spanRef)),
+        };
+        for (const result of (
+          externalOmniBoxSearchProvider?.({
+            query: normalizedQuery,
+            matchesQuery,
+            limit: OMNIBOX_EXTERNAL_SEARCH_LIMIT,
+          }) ?? []
+        ).slice(0, OMNIBOX_EXTERNAL_SEARCH_LIMIT)) {
+          options.push({
+            id: `external:${result.id}`,
+            label: result.label,
+            description: result.description,
+            data: {
+              kind: 'external',
+              result,
+            } satisfies OmniBoxExternalOptionData,
+          } satisfies OmniBoxOption);
+        }
+        return options;
+      },
+      renderOption: renderOmniBoxOption,
+      renderResultsSummary: renderOmniBoxResultsSummary,
+      onResultsStateChange: handleOmniBoxResultsStateChange,
+      onCancelNavigation: cancelOmniBoxNavigation,
+      onNavigateOption: navigateToOmniBoxOption,
+      onSelectOption: (option) => {
+        const optionData = option.data as OmniBoxOptionData | undefined;
+        if (
+          optionData?.kind !== 'span' ||
+          optionData.spanRef == null ||
+          optionData.spanRef !== omniBoxPreviewedSpanRef.current
+        ) {
+          cancelOmniBoxNavigation();
+        } else {
+          omniBoxPreviewOriginRef.current = null;
+          omniBoxPreviewedSpanRef.current = null;
+          setOmniBoxNavigatedSpanRef(null);
+        }
+        if (optionData?.kind === 'external') {
+          optionData.result.onSelect();
+          return;
+        }
+        if (optionData?.kind !== 'span' || optionData.spanRef == null) {
+          return;
+        }
+        selectExactSpanRef(optionData.spanRef);
+      },
+    });
+  }, [
+    cancelOmniBoxNavigation,
+    controlWidgetPlacement,
+    externalOmniBoxSearchProvider,
+    handleOmniBoxResultsStateChange,
+    navigateToOmniBoxOption,
+    omniBoxAnchorElement,
+    omniBoxWidgetTheme,
+    primaryTraceGraph,
+    processLabel,
+    renderOmniBoxOption,
+    renderOmniBoxResultsSummary,
+    selectExactSpanRef,
+    showDefaultWidgets,
+    showOmniBoxWidget,
+    threadLabel,
+    traceViewState.renderSnapshot,
+  ]);
+
+  useEffect(() => {
+    if (pathAnimationMode !== 'follow') {
+      lastFollowedPathSpanRefRef.current = null;
+      return;
+    }
+
+    const [primaryHighlightedBlockSource] = highlightedPathBlockSources;
+    if (!primaryHighlightedBlockSource) {
+      return;
+    }
+
+    if (lastFollowedPathSpanRefRef.current === primaryHighlightedBlockSource.spanRef) {
+      return;
+    }
+
+    lastFollowedPathSpanRefRef.current = primaryHighlightedBlockSource.spanRef;
+    zoomToSpanRef(primaryHighlightedBlockSource.spanRef);
+  }, [highlightedPathBlockSources, pathAnimationMode, zoomToSpanRef]);
+
+  const panMainViewTo = useCallback((target: [number, number]) => {
+    const viewState = deckRef.current?.getMainViewState?.();
+    const currentTarget = viewState?.target as [number, number, number] | undefined;
+    const targetY =
+      currentTarget && Number.isFinite(currentTarget[1]) ? currentTarget[1] : target[1];
+    deckRef.current?.panTo([target[0], targetY]);
+  }, []);
+
+  const centerOnTime = useCallback(
+    (timeMs: number) => {
+      const viewState = deckRef.current?.getMainViewState?.();
+      const target = viewState?.target as [number, number, number] | undefined;
+      if (!target || !Number.isFinite(timeMs)) {
+        return;
+      }
+      deckRef.current?.panTo([timeMs - minTimeMs, target[1]], { transition: false });
+    },
+    [minTimeMs],
+  );
+  const fitTimeWindow = useCallback(
+    (startTimeMs: number, endTimeMs: number) => {
+      deckRef.current?.fitTimeWindow(startTimeMs - minTimeMs, endTimeMs - minTimeMs);
+    },
+    [minTimeMs],
+  );
+
+  /** Tracks an absolute trace time at the preferred horizontal screen anchor. */
+  const trackTime = useCallback(
+    (timeMs: number) => {
+      if (!Number.isFinite(timeMs)) {
+        return;
+      }
+      deckRef.current?.trackTime(timeMs - minTimeMs);
+    },
+    [minTimeMs],
+  );
+
+  /** Fits the main view vertically to the current graph bounds. */
+  const fitYToBounds = useCallback(() => {
+    deckRef.current?.fitYToBounds(bounds);
+  }, [bounds]);
+
+  /** Tracks an absolute trace time while keeping the full graph Y extent visible. */
+  const centerOnTimeAndFitY = useCallback(
+    (timeMs: number) => {
+      if (!Number.isFinite(timeMs)) {
+        return;
+      }
+      deckRef.current?.centerOnTimeAndFitY(timeMs - minTimeMs, bounds);
+    },
+    [bounds, minTimeMs],
+  );
+
+  const handleHover = useCallback(
+    (
+      pickInfo: PickingInfo<TraceDependencyRenderSource | TraceObject | TraceRenderSpan>,
+      _event: { srcEvent?: { clientX?: number; clientY?: number } } | undefined,
+    ) => {
+      const pickedGraphIndex = getPickedGraphIndex(pickInfo) ?? 0;
+      const pickedTraceGraph = sourceTraceGraphs[pickedGraphIndex] ?? primaryTraceGraph;
+      const pickedGraphScene = renderSnapshot.foregroundScenes[pickedGraphIndex];
+      const pickedGraphModelMatrix = getTraceModelMatrixForGraph(pickedGraphIndex);
+      if (isRankMetadataLabelPick(pickInfo)) {
+        setHoveredBlock(null);
+        setHoveredSpanSelection(null);
+        const processId = getPickedRankId(pickInfo.object);
+        const rank = processId
+          ? pickedTraceGraph.processes.find((process) => process.processId === processId)
+          : undefined;
+        const processInfo = processId ? processInfoMap?.[processId] : undefined;
+        const nodeName = processInfo?.node_name;
+        const anchor = resolveTraceHoverPopupAnchor(pickInfo, pickedGraphModelMatrix);
+        setHoverPopup(
+          processId && anchor
+            ? {
+                viewId: anchor.viewId,
+                position: anchor.position,
+                object: {
+                  type: 'trace-process-info',
+                  processId,
+                  rankNum: rank?.rankNum ?? -1,
+                  processName: rank?.name ?? processId,
+                  processInfo,
+                  nodeName: typeof nodeName === 'string' ? nodeName : undefined,
+                  copyText: JSON.stringify(
+                    {
+                      processId,
+                      rankNum: rank?.rankNum,
+                      processName: rank?.name ?? processId,
+                      processInfo,
+                    },
+                    null,
+                    2,
+                  ),
+                },
+                content: null,
+                isCopyable: true,
+                traceGraph: pickedTraceGraph,
+                ownerHoverStats: resolveDeckTraceGraphOwnerHoverStats({
+                  scene: pickedGraphScene,
+                  pickedObject: pickInfo.object,
+                  hoveredObject: {
+                    type: 'trace-process-info',
+                    processId,
+                    rankNum: rank?.rankNum ?? -1,
+                  },
+                }),
+              }
+            : null,
+        );
+        return;
+      }
+
+      const objectFromInfo = pickInfo.object;
+      const pickedTraceObject = resolvePickedTraceObject(objectFromInfo);
+
+      const { object: hoveredObject, content: hoveredContent } = resolveDeckTraceGraphHoverPayload(
+        pickedTraceObject ?? objectFromInfo,
+      );
+      const enrichedHoveredObject = isTraceProcessInfoObject(hoveredObject)
+        ? (() => {
+            const rank = pickedTraceGraph.processes.find(
+              (process) => process.processId === hoveredObject.processId,
+            );
+            const processInfo = processInfoMap?.[hoveredObject.processId];
+            const nodeName = processInfo?.node_name;
+            return {
+              ...hoveredObject,
+              rankNum: rank?.rankNum ?? hoveredObject.rankNum,
+              processName: rank?.name ?? hoveredObject.processName,
+              processInfo,
+              nodeName: typeof nodeName === 'string' ? nodeName : undefined,
+              copyText: JSON.stringify(
+                {
+                  processId: hoveredObject.processId,
+                  rankNum: rank?.rankNum ?? hoveredObject.rankNum,
+                  processName: rank?.name ?? hoveredObject.processName,
+                  processInfo,
+                },
+                null,
+                2,
+              ),
+            };
+          })()
+        : hoveredObject;
+      const hoveredTraceObject = enrichedHoveredObject ?? pickedTraceObject ?? objectFromInfo;
+      const nextHoveredSpanRef =
+        resolvePickedBlockSpanRef(hoveredTraceObject) ??
+        getHoveredCrossProcessDependencySpanRef(hoveredTraceObject);
+      const nextHoveredBlock =
+        nextHoveredSpanRef == null
+          ? null
+          : pickedTraceGraph.getSpanDetailSource(nextHoveredSpanRef);
+      setHoveredBlock(
+        nextHoveredBlock
+          ? {
+              rankIndex: getProcessRefIndex(nextHoveredBlock.processRef),
+              block: nextHoveredBlock,
+            }
+          : null,
+      );
+      setHoveredSpanSelection((currentHoveredSpan) => {
+        if (nextHoveredSpanRef == null) {
+          return currentHoveredSpan == null ? currentHoveredSpan : null;
+        }
+        if (
+          currentHoveredSpan?.spanRef === nextHoveredSpanRef &&
+          currentHoveredSpan.graphIndex === pickedGraphIndex
+        ) {
+          return currentHoveredSpan;
+        }
+        return { spanRef: nextHoveredSpanRef, graphIndex: pickedGraphIndex };
+      });
+      const anchor = resolveTraceHoverPopupAnchor(pickInfo, pickedGraphModelMatrix);
+
+      setHoverPopup(
+        anchor && (enrichedHoveredObject || hoveredContent)
+          ? {
+              viewId: anchor.viewId,
+              position: anchor.position,
+              object: enrichedHoveredObject,
+              content: hoveredContent,
+              isCopyable: isTraceTooltipCopyableObject(enrichedHoveredObject),
+              traceGraph: pickedTraceGraph,
+              ownerHoverStats: resolveDeckTraceGraphOwnerHoverStats({
+                scene: pickedGraphScene,
+                pickedObject: objectFromInfo,
+                hoveredObject: enrichedHoveredObject,
+              }),
+            }
+          : null,
+      );
+    },
+    [
+      getTraceModelMatrixForGraph,
+      primaryTraceGraph,
+      processInfoMap,
+      renderSnapshot.foregroundScenes,
+      resolvePickedBlockSpanRef,
+      resolvePickedTraceObject,
+      sourceTraceGraphs,
+    ],
+  );
+
+  const hoverPopupObject = hoverPopup?.object ?? null;
+
+  const contextMenuWidget = useMemo(() => {
+    if (!showDefaultWidgets) {
+      return null;
+    }
+    return new ContextMenuWidget({
+      id: DECK_TRACE_GRAPH_CONTEXT_MENU_WIDGET_ID,
+      getMenuItems: (
+        pickInfo: PickingInfo<TraceObject | TraceRenderSpan | TraceLayoutOverflowLabelDatum>,
+        widget,
+      ) => {
+        const minimapViewport = widget?.deck
+          ?.getViewports()
+          .find((viewport) => viewport.id === 'minimap');
+        const overviewContextViewport = resolveDeckTraceGraphOverviewContextViewport({
+          pickInfo,
+          minimapViewport,
+        });
+        if (overviewContextViewport) {
+          if (!getOverviewTimeContextMenuActions) {
+            return null;
+          }
+          const timeMs = resolveDeckTraceGraphOverviewContextTimeMs({
+            pickInfo,
+            minimapViewport: overviewContextViewport,
+            originTimeMs: minTimeMs,
+            overviewTimeRange,
+          });
+          if (timeMs == null) {
+            return null;
+          }
+          const actions = getOverviewTimeContextMenuActions(timeMs);
+          return actions.length > 0 ? [...actions] : null;
+        }
+        if (isRankMetadataLabelPick(pickInfo)) {
+          return null;
+        }
+        const spanRef = resolvePickedBlockSpanRef(pickInfo.object);
+        if (spanRef == null) {
+          return null;
+        }
+        const graphIndex = getPickedGraphIndex(pickInfo) ?? 0;
+        const snapshot = engine.getSnapshot();
+        const scene = snapshot.traceViewState.renderSnapshot.foregroundScenes[graphIndex];
+        const canFoldProcess = canFoldDeckTraceGraphProcessBelowSpan({
+          spanLaneIndex: scene ? getTraceLayoutSpanLaneIndex(scene.layout, spanRef) : undefined,
+          processRef: snapshot.traceGraphs[graphIndex]?.getProcessRefBySpanRef(spanRef),
+          laneFoldToolbarRows: scene?.laneFoldToolbarRows,
+        });
+        return [
+          {
+            value: 'select-span',
+            label: 'Select Span',
+            onSelect: () => applySpanSelectionInteraction(spanRef, { isExtendedSelection: false }),
+          },
+          {
+            value: 'select-filter-dependency-chain',
+            label: 'Focus on Span',
+            onSelect: () => applySpanSelectionInteraction(spanRef, { isExtendedSelection: true }),
+          },
+          ...(canFoldProcess
+            ? [
+                {
+                  value: 'fold-process-below-span',
+                  label: 'Hide Lanes Below This Span',
+                  onSelect: () => {
+                    scheduleLayoutUpdate(() => {
+                      engine.dispatch({
+                        type: 'setSpanLaneFold',
+                        graphIndex,
+                        spanRef,
+                        mode: 'fold-process',
+                      });
+                    });
+                  },
+                },
+              ]
+            : []),
+        ];
+      },
+    });
+  }, [
+    applySpanSelectionInteraction,
+    engine,
+    minTimeMs,
+    getOverviewTimeContextMenuActions,
+    overviewTimeRange,
+    resolvePickedBlockSpanRef,
+    scheduleLayoutUpdate,
+    showDefaultWidgets,
+  ]);
+
+  const handleClick = useCallback(
+    (
+      info: PickingInfo<TraceObject | TraceRenderSpan | TraceLayoutOverflowLabelDatum>,
+      event:
+        | {
+            tapCount?: number;
+            srcEvent?: {
+              button?: number;
+              detail?: number;
+              shiftKey?: boolean;
+            };
+          }
+        | undefined,
+    ) => {
+      const clickStartTime = performance.now();
+      if (!isPrimarySelectionButton(event)) {
+        return;
+      }
+      if (isOverviewEnabled && info.viewport?.id === 'minimap') {
+        const overviewMarker = (info.object as { object?: DeckTraceGraphOverviewMarker } | null)
+          ?.object;
+        const pickedObject = info.object as TraceEvent | { object?: TraceEvent } | null;
+        const overviewTraceEvent =
+          pickedObject && 'type' in pickedObject && pickedObject.type === 'trace-event'
+            ? pickedObject
+            : pickedObject && 'object' in pickedObject
+              ? pickedObject.object
+              : undefined;
+        if (overviewTraceEvent?.type === 'trace-event' && isDeckDoubleClick(event)) {
+          onTraceEventDoubleClick?.(overviewTraceEvent);
+          return;
+        }
+        if (overviewMarker && isDeckDoubleClick(event)) {
+          onOverviewMarkerDoubleClick?.(overviewMarker);
+          return;
+        }
+        const coordinate =
+          info.coordinate ??
+          (Number.isFinite(info.x) && Number.isFinite(info.y)
+            ? (info.viewport?.unproject([info.x, info.y]) as [number, number])
+            : null);
+
+        const x = coordinate?.[0];
+        const y = coordinate?.[1];
+        if (
+          typeof x === 'number' &&
+          Number.isFinite(x) &&
+          typeof y === 'number' &&
+          Number.isFinite(y)
+        ) {
+          panMainViewTo([x, y]);
+        }
+        logDeckTraceSelectionProbe('DeckTraceGraph handleClick overview done', {
+          viewportId: info.viewport?.id ?? null,
+          didPanMainView:
+            typeof x === 'number' &&
+            Number.isFinite(x) &&
+            typeof y === 'number' &&
+            Number.isFinite(y),
+          durationMs: performance.now() - clickStartTime,
+        });
+        return;
+      }
+
+      if (isRankNodeNamePick(info)) {
+        logDeckTraceSelectionProbe('DeckTraceGraph handleClick rankNodeNamePick done', {
+          durationMs: performance.now() - clickStartTime,
+        });
+        return;
+      }
+
+      if (suppressNextDeckClickRef.current) {
+        suppressNextDeckClickRef.current = false;
+        logDeckTraceSelectionProbe('DeckTraceGraph handleClick suppressed done', {
+          durationMs: performance.now() - clickStartTime,
+        });
+        return;
+      }
+
+      const overflowLabel = getPickedTraceLaneOverflowLabel(info);
+      if (overflowLabel) {
+        const threadRef = overflowLabel.threadRef;
+        const isSeparateThread =
+          engine.getSnapshot().settings.trackAggregationMode === 'separate-threads' &&
+          threadRef != null;
+        scheduleLayoutUpdate(() => {
+          engine.dispatch({
+            type: 'adjustLaneFold',
+            graphIndex: getPickedGraphIndex(info) ?? 0,
+            processRef: overflowLabel.processRef,
+            threadRef,
+            mode: isSeparateThread ? 'unfold-thread' : 'unfold-process',
+          });
+        });
+        return;
+      }
+
+      setHoveredBlock(null);
+
+      const objectFromInfo = info.object;
+      const pickedObject = resolvePickedTraceObject(objectFromInfo) ?? hoverPopupObject;
+
+      const blockSpanRef = resolvePickedBlockSpanRef(pickedObject ?? objectFromInfo);
+      if (blockSpanRef != null) {
+        const isExtendedSelection = Boolean(event?.srcEvent?.shiftKey);
+        applySpanSelectionInteraction(blockSpanRef, { isExtendedSelection });
+        logDeckTraceSelectionProbe('DeckTraceGraph handleClick blockSelection done', {
+          spanRef: blockSpanRef,
+          isExtendedSelection,
+          durationMs: performance.now() - clickStartTime,
+        });
+      } else {
+        engine.dispatch({ type: 'clearSelection' });
+        logDeckTraceSelectionProbe('DeckTraceGraph handleClick clearSelection done', {
+          hadTooltipObject: hoverPopupObject != null,
+          durationMs: performance.now() - clickStartTime,
+        });
+      }
+    },
+    [
+      isOverviewEnabled,
+      onOverviewMarkerDoubleClick,
+      onTraceEventDoubleClick,
+      applySpanSelectionInteraction,
+      engine,
+      handleToggleRank,
+      panMainViewTo,
+      resolvePickedBlockSpanRef,
+      resolvePickedTraceObject,
+      hoverPopupObject,
+      scheduleLayoutUpdate,
+    ],
+  );
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      panLeft,
+      panRight,
+      panUp,
+      panDown,
+      panUpFast,
+      panDownFast,
+      zoomInHorizontal,
+      zoomOutHorizontal,
+      zoomToSpanRef,
+      centerOnTime,
+      fitTimeWindow,
+      trackTime,
+      fitYToBounds,
+      centerOnTimeAndFitY,
+      resetView: () => deckRef.current?.resetView(bounds),
+      expandAllProcesses,
+      areAllProcessesExpanded,
+    }),
+    [
+      areAllProcessesExpanded,
+      bounds,
+      expandAllProcesses,
+      panDown,
+      panDownFast,
+      panLeft,
+      panRight,
+      panUp,
+      panUpFast,
+      centerOnTime,
+      fitTimeWindow,
+      trackTime,
+      fitYToBounds,
+      centerOnTimeAndFitY,
+      zoomInHorizontal,
+      zoomOutHorizontal,
+      zoomToSpanRef,
+    ],
+  );
+
+  useEffect(() => {
+    const controllerTarget = {
+      panLeft,
+      panRight,
+      panUp,
+      panUpFast,
+      panDown,
+      panDownFast,
+      zoomInHorizontal,
+      zoomOutHorizontal,
+      zoomToSpanRef,
+      centerOnTime,
+      trackTime,
+      fitYToBounds,
+      centerOnTimeAndFitY,
+      resetView: () => deckRef.current?.resetView(bounds),
+      expandAllProcesses,
+      areAllProcessesExpanded,
+    };
+    imperativeDeckController.attach(controllerTarget);
+    return () => imperativeDeckController.detach(controllerTarget);
+  }, [
+    areAllProcessesExpanded,
+    bounds,
+    expandAllProcesses,
+    panDown,
+    panDownFast,
+    panLeft,
+    panRight,
+    panUp,
+    panUpFast,
+    centerOnTime,
+    trackTime,
+    fitYToBounds,
+    centerOnTimeAndFitY,
+    zoomInHorizontal,
+    zoomOutHorizontal,
+    zoomToSpanRef,
+  ]);
+
+  // CREATE DECK.GL LAYERS
+
+  const longestSpan = sourceTraceGraphs.reduce(
+    (maxSpan, graph) => Math.max(maxSpan, graph.maxTimeMs - graph.minTimeMs),
+    0,
+  );
+
+  // Only source changes rebuild this small header; pan/zoom never scans spans or reformats dates.
+  const timeAxisReference = useMemo(() => {
+    if (!sourceTraceGraphs.length) return null;
+    const origin = sourceTraceGraphs[0]!.minTimeMs;
+    const title = sourceTraceGraphs
+      .map(
+        (graph) =>
+          `${graph.name}: ${formatTimeAxisOrigin(graph.minTimeMs)} (source timestamp: ${graph.minTimeMs} ms)`,
+      )
+      .join('\n');
+    return (
+      <span
+        title={`${title}\nTicks use the primary trace elapsed axis; comparison traces may be shifted or scaled. UTC is the Unix-epoch representation of the source clock, not a clock-domain conversion.`}
+      >
+        {formatTimeAxisOrigin(origin)}
+        {sourceTraceGraphs.length > 1
+          ? ` · ${sourceTraceGraphs.length} trace origins (hover for details)`
+          : ''}
+      </span>
+    );
+  }, [sourceTraceGraphs]);
+
+  const gridLayers = useMemo(
+    () =>
+      buildDeckLayersForGrid({
+        minTimeMs: 0,
+        maxTimeMs: longestSpan,
+        horizontalBounds: mainHorizontalBounds,
+        layerIdPrefix: sourceTraceGraphs.length > 1 ? 'shared' : undefined,
+        fontFamily: resolvedTraceStyle.fontFamily,
+        textColor: visualizationTheme?.timelineAxisTextColor,
+        gridColor: visualizationTheme?.timelineAxisGridColor,
+        axisLineColor: visualizationTheme?.timelineAxisLineColor,
+        formatTick: formatElapsedTimeAxisTick,
+      }),
+    [
+      mainHorizontalBounds,
+      resolvedTraceStyle.fontFamily,
+      sourceTraceGraphs,
+      longestSpan,
+      visualizationTheme?.timelineAxisGridColor,
+      visualizationTheme?.timelineAxisLineColor,
+      visualizationTheme?.timelineAxisTextColor,
+    ],
+  );
+
+  const traceBackgroundLayers = useMemo(() => {
+    const result = sourceTraceGraphs.flatMap((_, graphIndex) => {
+      const layout = traceLayouts[graphIndex] ?? traceLayouts[0];
+      if (!layout) {
+        return [];
+      }
+      const layerIdPrefix = sourceTraceGraphs.length > 1 ? `trace-graph-${graphIndex}` : undefined;
+      const modelMatrix = getTraceModelMatrixForGraph(graphIndex);
+      const rankBackgroundColor = graphIndex > 0 ? TRACE_COLOR.SECOND_STEP_BACKGROUND : undefined;
+
+      return buildDeckBackgroundLayersForTrace({
+        processRows: layout.renderRows,
+        traceLayout: layout,
+        layerIdPrefix,
+        rankBackgroundColor,
+        modelMatrix,
+      });
+    });
+    return result;
+  }, [getTraceModelMatrixForGraph, sourceTraceGraphs, traceLayouts]);
+
+  const traceMemoryReportProvider = useCallback(() => {
+    const traceEngineDiagnostics = engine.getDiagnostics({ includeRetainedSizeEstimates: true });
+    return { traceEngineDiagnostics };
+  }, [engine]);
+  const onTraceMemoryReportProviderChangeRef = useRef(onTraceMemoryReportProviderChange);
+  useEffect(() => {
+    onTraceMemoryReportProviderChangeRef.current = onTraceMemoryReportProviderChange;
+  }, [onTraceMemoryReportProviderChange]);
+  useEffect(() => {
+    onTraceMemoryReportProviderChangeRef.current?.(traceMemoryReportProvider);
+  }, [traceMemoryReportProvider]);
+  useEffect(
+    () => () => {
+      onTraceMemoryReportProviderChangeRef.current?.(null);
+    },
+    [],
+  );
+  const traceFilterSummaryProvider = useMemo<DeckTraceGraphFilterSummaryProvider>(
+    () => ({
+      hasFilteredItems: hasTraceFilteredItems(traceGraphs),
+      buildTraceFilterSummary: () => buildTraceFilterSummary(traceGraphs),
+    }),
+    [traceGraphs],
+  );
+  const onTraceFilterSummaryProviderChangeRef = useRef(onTraceFilterSummaryProviderChange);
+  useEffect(() => {
+    onTraceFilterSummaryProviderChangeRef.current = onTraceFilterSummaryProviderChange;
+  }, [onTraceFilterSummaryProviderChange]);
+  useEffect(() => {
+    onTraceFilterSummaryProviderChangeRef.current?.(traceFilterSummaryProvider);
+  }, [traceFilterSummaryProvider]);
+  useEffect(
+    () => () => {
+      onTraceFilterSummaryProviderChangeRef.current?.(null);
+    },
+    [],
+  );
+  const { pathBlockSources, pathDependencySources } = renderSnapshot.pathData;
+  const selectionOverviewScenes = useMemo(
+    () =>
+      buildTraceSelectionOverviewScenes({
+        overviewScenes: renderSnapshot.overviewScenes,
+        sourceTraceGraphs,
+        settings,
+        colorScheme,
+        selectedSpanRefs,
+        hoveredSpanRef,
+      }),
+    [
+      renderSnapshot.overviewScenes,
+      colorScheme,
+      hoveredSpanRef,
+      selectedSpanRefs,
+      settings,
+      sourceTraceGraphs,
+    ],
+  );
+
+  const { legendLayers, initialLegendViewWidth } = useMemo(() => {
+    let preferredLegendViewWidth = 0;
+    const result = sourceTraceGraphs.flatMap((graph, graphIndex) => {
+      const layout = traceLayouts[graphIndex] ?? traceLayouts[0];
+      if (!layout) {
+        return [];
+      }
+      const layerIdPrefix = sourceTraceGraphs.length > 1 ? `trace-graph-${graphIndex}` : undefined;
+      const graphName = shouldAnnotateGraphNames ? graph.name : undefined;
+      const modelMatrix = getTraceModelMatrixForGraph(graphIndex);
+      const estimatedLegendViewWidth = estimateLegendViewWidth({
+        processRows: layout.renderRows,
+        processInfoMap: processInfoMap || {},
+        graphName,
+        fontFamily: resolvedTraceStyle.fontFamily,
+        settings,
+        traceLayout: layout,
+      });
+      preferredLegendViewWidth = Math.max(
+        preferredLegendViewWidth,
+        reserveTraceProcessRowActionLegendWidth(
+          estimatedLegendViewWidth,
+          minimumInitialLegendViewWidth,
+        ),
+      );
+
+      return buildDeckLayersForLegend({
+        processRows: layout.renderRows,
+        settings,
+        processInfoMap: processInfoMap || {},
+        onProcessInfoClick,
+        onToggleStream:
+          aggregationMode === 'separate-threads'
+            ? (threadId, stream, threadRef) => {
+                void stream;
+                handleToggleStream(threadId, threadRef, graphIndex);
+              }
+            : undefined,
+        traceLayout: layout,
+        colorScheme,
+        fontFamily: resolvedTraceStyle.fontFamily,
+        threadTextColor: visualizationTheme?.threadLabelColor,
+        layerIdPrefix,
+        graphName,
+        renderProcessLabels: false,
+        modelMatrix,
+      });
+    });
+    return {
+      legendLayers: result,
+      initialLegendViewWidth: preferredLegendViewWidth,
+    };
+  }, [
+    shouldAnnotateGraphNames,
+    colorScheme,
+    handleToggleStream,
+    minimumInitialLegendViewWidth,
+    onProcessInfoClick,
+    visualizationTheme?.threadLabelColor,
+    processInfoMap,
+    aggregationMode,
+    resolvedTraceStyle.fontFamily,
+    settings,
+    sourceTraceGraphs,
+    traceLayouts,
+  ]);
+
+  const instantAndCounterLayers = useMemo(() => {
+    const result = sourceTraceGraphs.flatMap((_, graphIndex) => {
+      const layout = traceLayouts[graphIndex] ?? traceLayouts[0];
+      if (!layout) {
+        return [];
+      }
+      const derivedData = derivedDataByGraph[graphIndex];
+      if (!derivedData) {
+        throw new Error('Missing render snapshot derived data for graph ' + graphIndex + '.');
+      }
+      const layerIdPrefix = sourceTraceGraphs.length > 1 ? `trace-graph-${graphIndex}` : undefined;
+      const modelMatrix = getTraceModelMatrixForGraph(graphIndex);
+
+      return buildDeckLayersForInstantsAndCounter({
+        settings,
+        layerIdPrefix,
+        modelMatrix,
+        derivedData,
+      });
+    });
+    return result;
+  }, [settings, derivedDataByGraph, getTraceModelMatrixForGraph, sourceTraceGraphs, traceLayouts]);
+
+  const criticalPathLayers = useMemo(() => {
+    const result = sourceTraceGraphs.flatMap((_, graphIndex) => {
+      const layout = traceLayouts[graphIndex] ?? traceLayouts[0];
+      if (!layout) {
+        return [];
+      }
+      const layerIdPrefix = sourceTraceGraphs.length > 1 ? `trace-graph-${graphIndex}` : undefined;
+      const modelMatrix = getTraceModelMatrixForGraph(graphIndex);
+
+      return buildDeckLayerForCriticalPath({
+        pathBlockSources,
+        pathDependencySources,
+        pathHighlightSpanRefs: highlightedPathSpanRefs,
+        pathHighlightTrail: highlightedPathTrail,
+        pathHighlightTrailLength,
+        onSpanClick: onSpanClickCallback,
+        traceLayout: layout,
+        settings,
+        colorScheme,
+        highlightedSpanRefs: effectiveHighlightedSpanRefs,
+        layerIdPrefix,
+        modelMatrix,
+      });
+    });
+    return result;
+  }, [
+    pathBlockSources,
+    pathDependencySources,
+    effectiveHighlightedSpanRefs,
+    highlightedPathSpanRefs,
+    highlightedPathTrail,
+    pathHighlightTrailLength,
+    onSpanClickCallback,
+    settings,
+    colorScheme,
+    getTraceModelMatrixForGraph,
+    sourceTraceGraphs,
+    traceLayouts,
+  ]);
+
+  const projectedOverviewEventMarkers = useMemo(
+    () =>
+      overviewEventMarkers
+        .filter((marker) => Number.isFinite(marker.timeMs))
+        .map((marker) => ({
+          id: marker.id,
+          x: marker.timeMs - minTimeMs,
+          radiusScale: marker.radiusScale,
+          fillColor: marker.fillColor,
+          lineColor: marker.lineColor,
+          object: marker,
+        })),
+    [minTimeMs, overviewEventMarkers],
+  );
+  const overviewDisplayBounds = useMemo(
+    () => buildManagedOverviewDisplayBounds(overviewViewModel.bounds),
+    [overviewViewModel.bounds],
+  );
+
+  const overviewLayers = useMemo(() => {
+    if (!isOverviewEnabled) {
+      return null;
+    }
+    return buildOverviewLayers({
+      bounds: overviewViewModel.bounds,
+      displayBounds: overviewDisplayBounds,
+      highlightViewportId: 'main',
+      loadedContentBounds: overviewViewModel.loadedContentBounds,
+      formatTick: formatElapsedTimeAxisTick,
+      fontFamily: resolvedTraceStyle.fontFamily,
+      textColor: visualizationTheme?.timelineAxisTextColor,
+      gridColor: visualizationTheme?.timelineAxisGridColor,
+      axisLineColor: visualizationTheme?.timelineAxisLineColor,
+      eventMarkers: projectedOverviewEventMarkers,
+    });
+  }, [
+    isOverviewEnabled,
+    overviewDisplayBounds,
+    overviewViewModel,
+    projectedOverviewEventMarkers,
+    resolvedTraceStyle.fontFamily,
+    visualizationTheme?.timelineAxisGridColor,
+    visualizationTheme?.timelineAxisLineColor,
+    visualizationTheme?.timelineAxisTextColor,
+  ]);
+  const timeAnchorLayers = useMemo(
+    () =>
+      buildDeckLayersForTimeAnchor({
+        marker: timeAnchorMarker,
+        originTimeMs: minTimeMs,
+        mainBounds: bounds,
+        overviewBounds: overviewDisplayBounds,
+      }),
+    [bounds, minTimeMs, overviewDisplayBounds, timeAnchorMarker],
+  );
+
+  const isRunEventViewEnabled =
+    Boolean(settings.showGlobalEvents) &&
+    sourceTraceGraphs.some((graph) => graph.events.numRows > 0);
+
+  // SETUP VIEWS
+
+  const viewLayerFilter = useMemo<LayerFilter>(() => {
+    const shouldShowOnlyProcessMetadataInLegend = aggregationMode === 'combine-threads';
+    const filter = makeLayerFilter({
+      header: { include: ['header'] },
+      'legend-background': { include: ['rank-background'] },
+      legend: { include: ['legend'] },
+      'run-events': { include: ['trace-global-events'] },
+      'run-events-legend': { include: [] },
+      'main-top-axis': { include: ['main-top-axis-line'] },
+      'row-separators': { include: ['rank-row-separators'] },
+      main: {
+        exclude: [
+          'header',
+          'legend',
+          'main-top-axis-line',
+          'minimap',
+          'rank-label',
+          'rank-row-separators',
+          'trace-global-events',
+        ],
+      },
+      minimap: {
+        include: ['minimap'],
+        exclude: [
+          'dependency',
+          'dependencies',
+          'rank-label',
+          'rank-node-name',
+          'block-labels',
+          'block-names',
+          'overflow-labels',
+        ],
+      },
+    });
+    return (context) => {
+      if (context.viewport.id === 'legend' && shouldShowOnlyProcessMetadataInLegend) {
+        return isRankMetadataLabelPick(context);
+      }
+      if (context.isPicking && isRankMetadataLabelPick(context)) {
+        return true;
+      }
+      if (context.isPicking && context.viewport.id === 'minimap') {
+        const layerId = context.layer?.id ?? '';
+        return (
+          layerId === 'minimap-model-timeline-events' ||
+          layerId === 'minimap-time-anchor' ||
+          layerId.includes('collapsed-activity') ||
+          layerId.includes('process-activity-summary')
+        );
+      }
+      if (
+        context.viewport.id === 'minimap' &&
+        context.layer?.id?.includes('minimap-time-grids-tick-labels')
+      ) {
+        return true;
+      }
+      return filter(context);
+    };
+  }, [aggregationMode]);
+
+  const layerFilter = viewLayerFilter;
+
+  const hoverPopupContent = useMemo(() => {
+    if (!hoverPopup || interactionMode) {
+      return null;
+    }
+
+    return (
+      <div className="pointer-events-none relative max-w-[500px] rounded-sm bg-muted text-foreground shadow-md">
+        {hoverPopup.object ? (
+          <TraceTooltip
+            object={hoverPopup.object}
+            traceGraph={hoverPopup.traceGraph}
+            ownerHoverStats={hoverPopup.ownerHoverStats}
+            traceSpanCardOptions={traceSpanCardOptions}
+            paths={paths}
+            getJSON={getJSONForTraceObject}
+            traceLabels={resolvedTraceStyle.labels}
+            traceStyle={resolvedTraceStyle}
+            traceSettings={settings}
+            onProcessInfoClick={onProcessInfoClick}
+            renderTraceEventCard={renderTraceEventCard}
+          />
+        ) : (
+          <div className="p-3 text-xs">{hoverPopup.content}</div>
+        )}
+        {hoverPopup.isCopyable && (
+          <CopyShortcutHint className="absolute left-0 top-[-1.5rem] rounded-sm bg-muted px-1.5 py-1 text-xs drop-shadow" />
+        )}
+      </div>
+    );
+  }, [
+    hoverPopup,
+    interactionMode,
+    onProcessInfoClick,
+    paths,
+    primaryTraceGraph,
+    getJSONForTraceObject,
+    resolvedTraceStyle,
+    renderTraceEventCard,
+    settings,
+    traceSpanCardOptions,
+  ]);
+
+  useEffect(() => {
+    if (!hoverPopupWidget) {
+      return;
+    }
+    hoverPopupWidget.setTraceHoverPopupProps({
+      isVisible: hoverPopup != null && !interactionMode,
+      viewId: hoverPopup?.viewId ?? null,
+      position: hoverPopup?.position ?? [0, 0],
+      reactContent: hoverPopupContent,
+    });
+  }, [hoverPopup, hoverPopupContent, hoverPopupWidget, interactionMode]);
+
+  const helpWidget = useMemo(() => {
+    if (!showDefaultWidgets) {
+      return null;
+    }
+    const documentedUrlParameters = urlParameters?.filter((parameter) => Boolean(parameter)) ?? [];
+    const hasHelpLinks = helpLinks.length > 0;
+    const hasUrlParameters = documentedUrlParameters.length > 0;
+
+    if (!keyboardShortcuts && !hasHelpLinks && !hasUrlParameters) {
+      return null;
+    }
+
+    const keyboardPanelShortcuts = [...DEFAULT_SHORTCUTS, ...(keyboardShortcuts ?? [])];
+    const helpPanels = [
+      new KeyboardShortcutsPanel({ keyboardShortcuts: keyboardPanelShortcuts }),
+      ...(hasUrlParameters
+        ? [new URLParametersPanel({ urlParameters: documentedUrlParameters })]
+        : []),
+      new CommandDocumentationPanel({ manager: commandManager }),
+      ...(hasHelpLinks ? [new DocumentationLinksPanel({ links: helpLinks })] : []),
+    ];
+
+    return new ModalWidget({
+      id: 'tracevis-help',
+      commandId: TRACEVIS_HELP_COMMAND_ID,
+      title: 'Help',
+      showTitleBar: false,
+      hideTrigger: hideHelpWidgetTrigger,
+      triggerLabel: 'Help',
+      placement: controlWidgetPlacement,
+      openShortcuts: DEFAULT_SHORTCUTS,
+      shortcuts: keyboardShortcuts ?? [],
+      container: {
+        kind: 'tabs',
+        props: {
+          panels: helpPanels,
+        },
+      },
+    });
+  }, [
+    controlWidgetPlacement,
+    helpLinks,
+    hideHelpWidgetTrigger,
+    keyboardShortcuts,
+    showDefaultWidgets,
+    urlParameters,
+  ]);
+
+  const studioSettingsWidget = useMemo(() => {
+    if (!showDefaultWidgets) {
+      return null;
+    }
+    if (
+      !settingsConfig?.showStudioSettingsWidget ||
+      !settingsConfig.visualizationSchema ||
+      !settingsConfig.onSettingsChange
+    ) {
+      return null;
+    }
+
+    const label = settingsConfig.label ?? 'Settings';
+    return createStudioSettingsWidget({
+      id: 'tracevis-studio-settings',
+      title: label,
+      triggerLabel: label,
+      placement: settingsConfig.placement ?? controlWidgetPlacement,
+      schema: settingsConfig.visualizationSchema,
+      applicationSchema: settingsConfig.applicationSchema,
+      settings: settingsConfig.settings,
+      onSettingsChange: settingsConfig.onSettingsChange,
+    });
+  }, [controlWidgetPlacement, settingsConfig, showDefaultWidgets]);
+
+  const overviewWidget = useMemo(() => {
+    if (!showDefaultWidgets) {
+      return null;
+    }
+    if (!settingsConfig?.settings || !settingsConfig.onSettingsChange) {
+      return null;
+    }
+    const showOverview = settingsConfig.settings.showOverview;
+    if (typeof showOverview !== 'boolean') {
+      return null;
+    }
+    const overviewShortcut = keyboardShortcuts?.find(
+      (shortcut) => shortcut.commandId === TRACEVIS_TOGGLE_OVERVIEW_COMMAND_ID,
+    );
+    return new CommandToggleWidget({
+      id: 'tracevis-overview-toggle',
+      placement: 'top-right',
+      // Keep ownership stable when toggling the minimap so deck does not append this control after the legend toggle.
+      viewId: 'main',
+      icon: OVERVIEW_TOGGLE_ICON,
+      label: 'Show overview minimap',
+      onLabel: 'Hide overview minimap',
+      onColor: '#3b82f6',
+      commandId: TRACEVIS_TOGGLE_OVERVIEW_COMMAND_ID,
+      shortcutKeyHTML: overviewShortcut ? formatShortcutKeyHTML(overviewShortcut) : undefined,
+      tooltipPlacement: 'top-end',
+      initialChecked: showOverview,
+      onChange: (checked) =>
+        settingsConfig.onSettingsChange?.({
+          ...settingsConfig.settings,
+          showOverview: checked,
+        }),
+    });
+  }, [keyboardShortcuts, settingsConfig, showDefaultWidgets]);
+
+  const laneFoldToolbarWidget = useMemo(() => {
+    if (!renderSnapshot.foregroundScenes.some((scene) => scene.laneFoldToolbarRows.length > 0)) {
+      return null;
+    }
+    return new TraceLaneFoldToolbarWidget({
+      scenes: renderSnapshot.foregroundScenes,
+      onAdjustment: (row, adjustment) => {
+        dispatchTraceLaneFoldToolbarAdjustment({
+          engine,
+          row,
+          adjustment,
+          trackAggregationMode: aggregationMode,
+          scheduleLayoutUpdate,
+        });
+      },
+    });
+  }, [aggregationMode, engine, renderSnapshot.foregroundScenes, scheduleLayoutUpdate]);
+
+  const processRowActionWidget = useMemo(
+    () =>
+      new TraceProcessRowActionWidget({
+        scenes: renderSnapshot.foregroundScenes,
+        graphNames: shouldAnnotateGraphNames ? sourceTraceGraphs.map((graph) => graph.name) : [],
+        fontFamily: resolvedTraceStyle.fontFamily,
+        hasNodeNameLabels: Object.values(processInfoMap ?? {}).some(
+          (processInfo) => processInfo.node_name,
+        ),
+        onToggleProcess: (row) => {
+          handleToggleRank(row.processId, row.processRef, row.graphIndex);
+        },
+        onHideProcess: onHideProcess ? (row) => onHideProcess(row.processId) : undefined,
+        onMoveProcess: onMoveProcess
+          ? (sourceRow, targetRow) => onMoveProcess(sourceRow.processId, targetRow.processId)
+          : undefined,
+        onPanBy: (deltaY) => {
+          deckRef.current?.panBy(0, deltaY, { transition: false });
+        },
+        processVisibility,
+      }),
+    [
+      handleToggleRank,
+      onHideProcess,
+      onMoveProcess,
+      processInfoMap,
+      processVisibility,
+      renderSnapshot.foregroundScenes,
+      resolvedTraceStyle.fontFamily,
+      shouldAnnotateGraphNames,
+      sourceTraceGraphs,
+    ],
+  );
+
+  const widgets = useMemo(
+    () =>
+      [
+        processRowActionWidget,
+        laneFoldToolbarWidget,
+        helpWidget,
+        studioSettingsWidget,
+        overviewWidget,
+        timeMeasureWidget,
+        omniBoxWidget,
+        hoverPopupWidget,
+        contextMenuWidget,
+        showDefaultWidgets ? new ToastWidget() : null,
+        ...appWidgets,
+      ].filter((widget) => widget !== null) satisfies Widget[],
+    [
+      appWidgets,
+      processRowActionWidget,
+      laneFoldToolbarWidget,
+      timeMeasureWidget,
+      helpWidget,
+      hoverPopupWidget,
+      contextMenuWidget,
+      overviewWidget,
+      omniBoxWidget,
+      showDefaultWidgets,
+      studioSettingsWidget,
+    ],
+  );
+  const visualizationSurfaceStyle = useMemo(
+    () => ({
+      // The inner fullscreen host inherits this token even when promoted to the top layer.
+      '--tracevis-canvas-background':
+        visualizationTheme?.canvasBackgroundColor ??
+        LIGHT_TRACE_VISUALIZATION_THEME.canvasBackgroundColor,
+      backgroundColor:
+        visualizationTheme?.canvasBackgroundColor ??
+        LIGHT_TRACE_VISUALIZATION_THEME.canvasBackgroundColor,
+    }),
+    [visualizationTheme?.canvasBackgroundColor],
+  );
+
+  return (
+    <div
+      className={`flex-1 w-full overflow-visible ${className}`}
+      style={visualizationSurfaceStyle}
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      <div className="relative h-full w-full">
+        <DeckTraceRenderer
+          deckRef={deckRef}
+          bounds={bounds}
+          mainHorizontalBounds={mainHorizontalBounds}
+          overviewViewModel={overviewViewModel}
+          traceBackgroundLayers={traceBackgroundLayers}
+          gridLayers={gridLayers}
+          legendLayers={legendLayers}
+          initialLegendViewWidth={initialLegendViewWidth}
+          timeAxisReference={timeAxisReference}
+          timeMeasureLayers={timeMeasureLayers}
+          overviewScenes={selectionOverviewScenes}
+          foregroundScenes={renderSnapshot.foregroundScenes}
+          instantAndCounterLayers={instantAndCounterLayers}
+          criticalPathLayers={criticalPathLayers}
+          extensionUnderlayLayers={extensionRegistry?.underlayLayers ?? EMPTY_EXTENSION_LAYERS}
+          extensionOverlayLayers={extensionRegistry?.overlayLayers ?? EMPTY_EXTENSION_LAYERS}
+          overviewLayers={overviewLayers}
+          timeAnchorLayers={timeAnchorLayers}
+          layerFilter={layerFilter}
+          deckTheme={deckWidgetTheme}
+          widgets={widgets}
+          showMainVerticalScrollbar={showMainVerticalScrollbar}
+          showDefaultWidgets={showDefaultWidgets}
+          enableDeckGpuTimeStats={settings.enableDeckGpuTimeStats}
+          viewAnchorTransition={viewAnchorTransition}
+          showRowSeparators={showRowSeparators}
+          onHover={handleHover}
+          onClick={handleClick}
+          isOverviewEnabled={isOverviewEnabled}
+          isRunEventViewEnabled={isRunEventViewEnabled}
+          interactionMode={interactionMode}
+          settings={settings}
+          hoveredSpan={hoveredSpan}
+          selectedSpanRefs={renderSelectedSpanRefs}
+          outlinedSpanRefs={renderOutlinedSpanRefs}
+          selectedDependencies={EMPTY_SELECTED_SAME_PROCESS_DEPENDENCIES}
+          selectedCrossProcessDependencies={EMPTY_SELECTED_CROSS_PROCESS_DEPENDENCIES}
+          selectedSameProcessDependencySourcesByProcessId={
+            selectedSameProcessDependencySourcesByProcessId
+          }
+          selectedCrossProcessDependencySources={selectedCrossProcessDependencySources}
+          onSpanClick={onSpanClickCallback}
+          onToggleProcess={handleToggleRank}
+          onToggleTopologySpanGroup={onToggleTopologySpanGroup}
+          onExpandProcess={handleExpandRank}
+          colorScheme={colorScheme}
+          fontFamily={resolvedTraceStyle.fontFamily}
+          rowSeparatorColor={visualizationTheme?.rowSeparatorColor}
+          selectedProcessBackgroundColor={visualizationTheme?.selectedProcessBackgroundColor}
+          outsideSpanLabelColor={visualizationTheme?.outsideSpanLabelColor}
+          highlightedSpanRefs={effectiveHighlightedSpanRefs}
+          blockFadeHighlightedSpanRefs={blockFadeHighlightedSpanRefs}
+          blockFadeOpacityMultiplier={blockFadeOpacityMultiplier}
+        />
+        {isLayoutUpdatePending ? <TraceLayoutBusyOverlay /> : null}
+      </div>
+    </div>
+  );
+});

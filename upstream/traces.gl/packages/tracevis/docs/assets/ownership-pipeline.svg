@@ -1,0 +1,157 @@
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  width="400"
+  height="984"
+  viewBox="0 0 400 984"
+  role="img"
+  aria-labelledby="ownership-title ownership-description"
+>
+  <title id="ownership-title">Trace Layers end-to-end ownership pipeline</title>
+  <desc id="ownership-description">
+    Read from top to bottom. Source payload (JSON, Arrow IPC, rows) flows through Source ingester,
+    TraceChunkData (parser-local tables and ids), TraceChunkStore (stable chunk and owner refs),
+    TraceChunk (finalized store payload), and TraceDataset (immutable Arrow snapshot). TraceDataset
+    feeds TraceViewSnapshot (visibility masks) and also feeds TraceGraph (runtime query facade)
+    directly along the right-hand arrow. TraceViewSnapshot also feeds TraceGraph. TraceGraph flows
+    through TraceEngine (layout + selection owner), TraceViewState (TraceLayout + prepared scenes),
+    deck.gl layers, and DeckTraceGraph (React integration).
+  </desc>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --node-fill: #f1f8f5;
+      --node-stroke: #5d8274;
+      --text: #17392c;
+      --detail: #425e53;
+      --edge: #426c5d;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --node-fill: #102a21;
+        --node-stroke: #5d9e85;
+        --text: #edf9f3;
+        --detail: #bbd4c7;
+        --edge: #8cc9ac;
+      }
+    }
+    .node {
+      fill: var(--node-fill);
+      stroke: var(--node-stroke);
+      stroke-width: 1.5;
+    }
+    .label {
+      fill: var(--text);
+      font:
+        600 16px system-ui,
+        sans-serif;
+      text-anchor: middle;
+    }
+    .detail {
+      fill: var(--detail);
+      font:
+        15px system-ui,
+        sans-serif;
+      text-anchor: middle;
+    }
+    .edge {
+      fill: none;
+      stroke: var(--edge);
+      stroke-width: 1.75;
+      marker-end: url(#ownership-arrow);
+    }
+    .arrow {
+      fill: var(--edge);
+    }
+  </style>
+  <defs>
+    <marker
+      id="ownership-arrow"
+      viewBox="0 0 8 8"
+      refX="7"
+      refY="4"
+      markerWidth="8"
+      markerHeight="8"
+      markerUnits="userSpaceOnUse"
+      orient="auto"
+    >
+      <path class="arrow" d="M 0 0 L 8 4 L 0 8 Z" />
+    </marker>
+  </defs>
+  <g aria-hidden="true">
+    <path class="edge" data-from="source" data-to="ingester" d="M 180 76 V 98" />
+    <path class="edge" data-from="ingester" data-to="chunkData" d="M 180 144 V 166" />
+    <path class="edge" data-from="chunkData" data-to="store" d="M 180 228 V 250" />
+    <path class="edge" data-from="store" data-to="chunk" d="M 180 312 V 334" />
+    <path class="edge" data-from="chunk" data-to="dataset" d="M 180 396 V 418" />
+    <path class="edge" data-from="dataset" data-to="snapshot" d="M 180 480 V 502" />
+    <path
+      class="edge"
+      data-from="dataset"
+      data-to="graph"
+      d="M 340 450 H 364 Q 376 450 376 462 V 606 Q 376 618 364 618 H 342"
+    />
+    <path class="edge" data-from="snapshot" data-to="graph" d="M 180 564 V 586" />
+    <path class="edge" data-from="graph" data-to="engine" d="M 180 648 V 670" />
+    <path class="edge" data-from="engine" data-to="viewState" d="M 180 732 V 754" />
+    <path class="edge" data-from="viewState" data-to="layers" d="M 180 816 V 838" />
+    <path class="edge" data-from="layers" data-to="react" d="M 180 884 V 906" />
+    <g id="source">
+      <rect class="node" x="20" y="16" width="320" height="60" rx="8" />
+      <text class="label" x="180" y="41">Source payload</text>
+      <text class="detail" x="180" y="61">JSON, Arrow IPC, rows</text>
+    </g>
+    <g id="ingester">
+      <rect class="node" x="20" y="100" width="320" height="44" rx="8" />
+      <text class="label" x="180" y="128">Source ingester</text>
+    </g>
+    <g id="chunkData">
+      <rect class="node" x="20" y="168" width="320" height="60" rx="8" />
+      <text class="label" x="180" y="193">TraceChunkData</text>
+      <text class="detail" x="180" y="213">parser-local tables and ids</text>
+    </g>
+    <g id="store">
+      <rect class="node" x="20" y="252" width="320" height="60" rx="8" />
+      <text class="label" x="180" y="277">TraceChunkStore</text>
+      <text class="detail" x="180" y="297">stable chunk and owner refs</text>
+    </g>
+    <g id="chunk">
+      <rect class="node" x="20" y="336" width="320" height="60" rx="8" />
+      <text class="label" x="180" y="361">TraceChunk</text>
+      <text class="detail" x="180" y="381">finalized store payload</text>
+    </g>
+    <g id="dataset">
+      <rect class="node" x="20" y="420" width="320" height="60" rx="8" />
+      <text class="label" x="180" y="445">TraceDataset</text>
+      <text class="detail" x="180" y="465">immutable Arrow snapshot</text>
+    </g>
+    <g id="snapshot">
+      <rect class="node" x="20" y="504" width="320" height="60" rx="8" />
+      <text class="label" x="180" y="529">TraceViewSnapshot</text>
+      <text class="detail" x="180" y="549">visibility masks</text>
+    </g>
+    <g id="graph">
+      <rect class="node" x="20" y="588" width="320" height="60" rx="8" />
+      <text class="label" x="180" y="613">TraceGraph</text>
+      <text class="detail" x="180" y="633">runtime query facade</text>
+    </g>
+    <g id="engine">
+      <rect class="node" x="20" y="672" width="320" height="60" rx="8" />
+      <text class="label" x="180" y="697">TraceEngine</text>
+      <text class="detail" x="180" y="717">layout + selection owner</text>
+    </g>
+    <g id="viewState">
+      <rect class="node" x="20" y="756" width="320" height="60" rx="8" />
+      <text class="label" x="180" y="781">TraceViewState</text>
+      <text class="detail" x="180" y="801">TraceLayout + prepared scenes</text>
+    </g>
+    <g id="layers">
+      <rect class="node" x="20" y="840" width="320" height="44" rx="8" />
+      <text class="label" x="180" y="868">deck.gl layers</text>
+    </g>
+    <g id="react">
+      <rect class="node" x="20" y="908" width="320" height="60" rx="8" />
+      <text class="label" x="180" y="933">DeckTraceGraph</text>
+      <text class="detail" x="180" y="953">React integration</text>
+    </g>
+  </g>
+</svg>

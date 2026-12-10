@@ -1,0 +1,380 @@
+@import '@deck.gl/widgets/stylesheet.css';
+@import './inspector.css';
+
+.tracevis-context-span-badge {
+  border-width: 1px;
+  border-style: solid;
+  font-family: inherit;
+}
+.tracevis-context-span-badge > button,
+.tracevis-context-span-badge > span {
+  color: inherit;
+  font: inherit;
+}
+
+/* Shared eight-pixel hit target, hairline divider, and centered drag grip. */
+.tracevis-panel-resize-handle {
+  position: relative;
+  z-index: 10;
+  align-self: stretch;
+  flex: 0 0 8px;
+  width: 8px;
+  margin-inline: -4px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  appearance: none;
+  background: transparent;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+.tracevis-panel-resize-handle[data-resize-docked] {
+  position: absolute;
+  inset-block: 0;
+  /* Center the hit target and its divider on the panel boundary, not four pixels inside it. */
+  left: -4px;
+  margin: 0;
+}
+.tracevis-panel-resize-handle::before {
+  position: absolute;
+  inset-block: 0;
+  left: 50%;
+  width: 1px;
+  background: var(--ui-line);
+  content: '';
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+.tracevis-panel-resize-handle::after {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 4px;
+  height: 34px;
+  border-radius: 5px;
+  background: var(--ui-brand);
+  opacity: 0;
+  content: '';
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  transition: opacity 150ms ease;
+}
+.tracevis-panel-resize-handle:is(
+    :hover,
+    :focus-visible,
+    [data-separator='active'],
+    [data-resize-active]
+  )::before {
+  width: 2px;
+  background: var(--ui-brand);
+}
+.tracevis-panel-resize-handle:is(
+    :hover,
+    :focus-visible,
+    [data-separator='active'],
+    [data-resize-active]
+  )::after {
+  opacity: 1;
+}
+
+.tracevis-panel-resize-handle[data-resize-horizontal] {
+  width: auto;
+  height: 8px;
+  margin: -4px 0;
+  cursor: row-resize;
+}
+.tracevis-panel-resize-handle[data-resize-horizontal]::before {
+  inset-block: auto;
+  top: 50%;
+  left: 0;
+  width: 100%;
+  height: 1px;
+  transform: translateY(-50%);
+}
+.tracevis-panel-resize-handle[data-resize-horizontal]::after {
+  width: 34px;
+  height: 4px;
+}
+.tracevis-panel-resize-handle[data-resize-horizontal]:is(
+    :hover,
+    :focus-visible,
+    [data-separator='active']
+  )::before {
+  height: 2px;
+}
+
+/* Traversal and critical-path sections share control, selection, and spacing semantics. */
+.tracevis-exploration-panel {
+  color: var(--ui-ink);
+  background: var(--ui-surface);
+  border: 1px solid var(--ui-line);
+  border-radius: 6px;
+}
+.tracevis-exploration-panel > div,
+.tracevis-exploration-panel [role='listitem'] + [role='listitem'] {
+  border-top: 1px solid var(--ui-line);
+}
+.tracevis-exploration-panel .font-mono {
+  white-space: nowrap;
+}
+.tracevis-traversal-branches {
+  /* Respond to inspector width rather than the surrounding browser viewport. */
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+}
+.tracevis-traversal-branches > div {
+  padding-block: 4px;
+}
+.tracevis-exploration-panel button {
+  appearance: none;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  border-radius: 0;
+  font-family: inherit;
+}
+.tracevis-exploration-panel > button {
+  min-height: 36px;
+  padding: 8px;
+  color: var(--ui-muted);
+}
+.tracevis-exploration-panel > button > .font-semibold {
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.tracevis-exploration-panel button:hover {
+  background: var(--ui-canvas);
+}
+.tracevis-exploration-panel button[aria-current='true'] {
+  background: var(--ui-brand-soft);
+}
+.tracevis-exploration-panel button:focus-visible,
+.tracevis-exploration-select:focus-visible {
+  outline: 2px solid var(--ui-brand);
+  outline-offset: -2px;
+}
+.tracevis-exploration-select {
+  color: var(--ui-ink);
+  background-color: var(--ui-surface);
+  border: 1px solid var(--ui-line);
+  font-family: inherit;
+  cursor: pointer;
+  min-width: 56px;
+}
+.tracevis-exploration-panel .tracevis-exploration-action {
+  min-height: 28px;
+  border: 1px solid var(--ui-line);
+  border-radius: 4px;
+  color: var(--ui-brand);
+  background: var(--ui-brand-soft);
+}
+
+:root {
+  color-scheme: light;
+  --ui-canvas: #f6f7fb;
+  --ui-surface: #ffffff;
+  --ui-ink: #18202f;
+  --ui-muted: #667085;
+  --ui-line: #e4e7ec;
+  --ui-brand: #5663df;
+  --ui-focus-outline: rgb(153, 200, 255);
+  --ui-brand-soft: #eef0ff;
+  --ui-success: #16805b;
+  --ui-in-progress: #eab308;
+  --ui-in-progress-indicator: #8a6500;
+  --ui-warning: #a06b16;
+  --ui-danger: #c15c4a;
+  --ui-danger-soft: #fff8f8;
+  --ui-danger-line: #f0c7cb;
+  --ui-danger-strong: #a72f3c;
+  --ui-info: #2563eb;
+  --ui-info-soft: #eff6ff;
+  --ui-rail: #172032;
+  --ui-rail-foreground: #d7dcec;
+  --ui-rail-active: #2b3650;
+  --ui-rail-active-foreground: #ffffff;
+  --ui-rail-indicator: #8290ff;
+  --ui-scrollbar-thumb: color-mix(in srgb, var(--ui-muted) 42%, transparent);
+  --ui-scrollbar-thumb-hover: color-mix(in srgb, var(--ui-muted) 70%, transparent);
+  --ui-header-height: 3.25rem;
+  --ui-rail-width: 4rem;
+  --ui-panel-width: 16.5rem;
+  --ui-widget-stack-top-offset: 64px;
+  --ui-widget-vertical-spacing: 12px;
+  --ui-panel-radius: 0.5625rem;
+  --ui-control-radius: 0.375rem;
+  --ui-panel-shadow: 0 1px 2px rgb(16 24 40 / 3%);
+  --ui-top-bar-shadow: linear-gradient(
+    to bottom,
+    rgb(0 0 0 / 13%),
+    rgb(0 0 0 / 6%) 3px,
+    transparent 7px
+  );
+  --ui-segment-track: #f2f4f7;
+  --ui-segment-selected: #ffffff;
+  --ui-segment-selected-foreground: #344054;
+
+  --background: 225 33% 97%;
+  --foreground: 220 32% 14%;
+  --card: 0 0% 100%;
+  --card-foreground: 220 32% 14%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 220 32% 14%;
+  --primary: 235 69% 61%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 225 33% 97%;
+  --secondary-foreground: 220 32% 14%;
+  --muted: 225 33% 97%;
+  --muted-foreground: 220 14% 46%;
+  --accent: 235 100% 97%;
+  --accent-foreground: 235 69% 61%;
+  --destructive: 8 48% 53%;
+  --destructive-foreground: 0 0% 100%;
+  --border: 220 16% 91%;
+  --input: 220 16% 91%;
+  --ring: 235 69% 61%;
+  --radius: var(--ui-control-radius);
+  --chart-monochrome: oklch(0.225 0 0);
+  --chart-1: oklch(0.646 0.222 41.116);
+  --chart-2: oklch(0.6 0.118 184.704);
+  --chart-3: oklch(0.398 0.07 227.392);
+  --chart-4: oklch(0.828 0.189 84.429);
+  --chart-5: oklch(0.769 0.188 70.08);
+}
+
+.dark {
+  color-scheme: dark;
+  --ui-canvas: #111722;
+  --ui-surface: #1a2230;
+  --ui-ink: #e8ebf2;
+  --ui-muted: #9199ab;
+  --ui-line: #303846;
+  --ui-brand: #8290ff;
+  --ui-focus-outline: rgb(153, 200, 255);
+  --ui-brand-soft: #2d345b;
+  --ui-success: #4bc28a;
+  --ui-in-progress: #facc15;
+  --ui-in-progress-indicator: #facc15;
+  --ui-warning: #d4a650;
+  --ui-danger: #ef8f80;
+  --ui-danger-soft: #2c1d23;
+  --ui-danger-line: #6f3841;
+  --ui-danger-strong: #ffc2c8;
+  --ui-info: #93c5fd;
+  --ui-info-soft: #172554;
+  --ui-rail: #0c121d;
+  --ui-rail-foreground: #d7dcec;
+  --ui-rail-active: #2b3650;
+  --ui-rail-active-foreground: #ffffff;
+  --ui-rail-indicator: #8290ff;
+  --ui-scrollbar-thumb: color-mix(in srgb, var(--ui-muted) 52%, transparent);
+  --ui-scrollbar-thumb-hover: color-mix(in srgb, var(--ui-muted) 82%, transparent);
+  --ui-segment-track: #111722;
+  --ui-segment-selected: #303a4c;
+  --ui-segment-selected-foreground: #eef1f7;
+
+  --background: 216 33% 10%;
+  --foreground: 222 25% 93%;
+  --card: 217 30% 15%;
+  --card-foreground: 222 25% 93%;
+  --popover: 217 30% 15%;
+  --popover-foreground: 222 25% 93%;
+  --primary: 234 100% 75%;
+  --primary-foreground: var(--foreground);
+  --secondary: 217 30% 15%;
+  --secondary-foreground: 222 25% 93%;
+  --muted: 217 30% 15%;
+  --muted-foreground: 222 12% 62%;
+  --accent: 235 34% 27%;
+  --accent-foreground: 234 100% 75%;
+  --destructive: 8 78% 72%;
+  --destructive-foreground: 216 33% 10%;
+  --border: 217 19% 23%;
+  --input: 217 19% 23%;
+  --ring: 234 100% 75%;
+  --chart-monochrome: oklch(0.915 0 0);
+  --chart-1: oklch(0.488 0.243 264.376);
+  --chart-2: oklch(0.696 0.17 162.48);
+  --chart-3: oklch(0.769 0.188 70.08);
+  --chart-4: oklch(0.627 0.265 303.9);
+  --chart-5: oklch(0.645 0.246 16.439);
+}
+
+@tailwind components;
+@tailwind utilities;
+
+/* Keep the default affordance consistent for raw and shared buttons. :where() keeps this
+   lower-specificity than explicit interaction cursors such as inspector resize handles. */
+:where(button:not(:disabled)) {
+  cursor: pointer;
+}
+
+.tracevis-track-manager {
+  --tracevis-track-manager-text: var(--menu-text, hsl(var(--foreground)));
+  --tracevis-track-manager-muted: color-mix(
+    in srgb,
+    var(--tracevis-track-manager-text) 68%,
+    transparent
+  );
+  --tracevis-track-manager-border: color-mix(
+    in srgb,
+    var(--tracevis-track-manager-text) 18%,
+    transparent
+  );
+  --tracevis-track-manager-surface: var(
+    --menu-background,
+    var(--button-background, hsl(var(--background)))
+  );
+  --tracevis-track-manager-hover: var(--menu-item-hover, hsl(var(--accent)));
+  color: var(--tracevis-track-manager-text);
+}
+
+.tracevis-track-manager__muted {
+  color: var(--tracevis-track-manager-muted);
+}
+
+.tracevis-track-manager__control {
+  border-color: transparent;
+  background: transparent;
+  color: var(--tracevis-track-manager-muted);
+}
+
+.tracevis-track-manager__control:hover:not(:disabled) {
+  background: var(--tracevis-track-manager-hover);
+  color: var(--tracevis-track-manager-text);
+}
+
+.tracevis-track-manager__control:focus-visible,
+.tracevis-track-manager__input:focus-visible {
+  --tw-ring-color: color-mix(in srgb, var(--tracevis-track-manager-text) 45%, transparent);
+}
+
+.tracevis-track-manager__input {
+  border-color: var(--tracevis-track-manager-border);
+  background: color-mix(
+    in srgb,
+    var(--tracevis-track-manager-text) 4%,
+    var(--tracevis-track-manager-surface)
+  );
+  color: var(--tracevis-track-manager-text);
+  caret-color: var(--tracevis-track-manager-text);
+}
+
+.tracevis-track-manager__input::placeholder {
+  color: var(--tracevis-track-manager-muted);
+}
+
+.tracevis-track-manager__row {
+  border-color: var(--tracevis-track-manager-border);
+  background: color-mix(
+    in srgb,
+    var(--tracevis-track-manager-text) 5%,
+    var(--tracevis-track-manager-surface)
+  );
+}
+
+.tracevis-track-manager__row[data-drag-state='source'],
+.tracevis-track-manager__row[data-drag-state='target'] {
+  border-color: color-mix(in srgb, var(--tracevis-track-manager-text) 48%, transparent);
+  background: var(--tracevis-track-manager-hover);
+}

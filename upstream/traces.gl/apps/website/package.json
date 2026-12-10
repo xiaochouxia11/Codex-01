@@ -1,0 +1,30 @@
+{
+  "name": "tracevis-website",
+  "version": "0.0.0",
+  "private": true,
+  "scripts": {
+    "prebuild": "node ../../scripts/distribution-notices.mjs --write website",
+    "build": "docusaurus build && node scripts/normalize-llm-output.mjs && node scripts/attach-demo.mjs && node scripts/check-llm-output.mjs && node ../../scripts/distribution-notices.mjs --check website-build",
+    "clear": "docusaurus clear",
+    "serve": "docusaurus serve",
+    "prestart": "node ../../scripts/distribution-notices.mjs --write website",
+    "start": "docusaurus start",
+    "types": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cmfcmf/docusaurus-search-local": "^2.0.1",
+    "@docusaurus/core": "^3.10.2",
+    "@docusaurus/module-type-aliases": "^3.10.2",
+    "@docusaurus/plugin-content-docs": "^3.10.2",
+    "@docusaurus/preset-classic": "^3.10.2",
+    "@docusaurus/tsconfig": "^3.10.2",
+    "@docusaurus/types": "^3.10.2",
+    "@mdx-js/react": "^3.1.1",
+    "@signalwire/docusaurus-plugin-llms-txt": "^1.2.2",
+    "clsx": "^2.1.1",
+    "prism-react-renderer": "^2.4.1",
+    "react": "19.0.0",
+    "react-dom": "19.0.0",
+    "typescript": "5.7.3"
+  }
+}

@@ -1,0 +1,9 @@
+dist
+node_modules
+coverage
+package-lock.json
+THIRD_PARTY_DEPENDENCIES.md
+apps/website/build
+apps/website/.docusaurus
+apps/website/static/notices
+third-party/licenses

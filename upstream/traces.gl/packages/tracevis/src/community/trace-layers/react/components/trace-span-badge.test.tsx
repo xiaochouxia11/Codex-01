@@ -1,0 +1,171 @@
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { DEFAULT_TRACE_STYLE, TRACE_SPAN_FILTER_MASK_REGEXP } from '../../trace';
+import { TraceSpanBadge } from './trace-span-badge';
+
+import type { Root } from 'react-dom/client';
+
+let container: HTMLDivElement | null = null;
+let root: Root | null = null;
+
+(
+  globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
+
+describe('TraceSpanBadge', () => {
+  it('uses shared context sizing while preserving trace colors', () => {
+    renderTraceSpanBadge(
+      <TraceSpanBadge
+        appearance="context"
+        traceLabels={DEFAULT_TRACE_STYLE.labels}
+        label="selected span"
+        interactive
+        style={{ backgroundColor: 'red', color: 'white' }}
+      />,
+    );
+    const badge = container?.querySelector<HTMLElement>('[data-span-badge="context"]');
+    expect(badge?.className).toContain('h-6');
+    expect(badge?.className).toContain('text-xs');
+    expect(badge?.className).toContain('font-medium');
+    expect(badge?.style.backgroundColor).toBe('red');
+    expect(badge?.style.color).toBe('white');
+    expect(badge?.querySelector('button')?.style.color).toBe('white');
+    expect(badge?.querySelector('button')?.className).toContain('appearance-none');
+  });
+  afterEach(() => {
+    if (root) {
+      act(() => {
+        root?.unmount();
+      });
+    }
+    root = null;
+    container?.remove();
+    container = null;
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  it.each([false, true])(
+    'preserves resolved span colors on the badge and label (interactive: %s)',
+    (interactive) => {
+      renderTraceSpanBadge(
+        <TraceSpanBadge
+          traceLabels={DEFAULT_TRACE_STYLE.labels}
+          label="GPU kernel"
+          interactive={interactive}
+          style={{ backgroundColor: 'rgb(34, 197, 94)', color: 'rgb(0, 0, 0)' }}
+        />,
+      );
+      const badge = container!.querySelector<HTMLElement>('.relative.group')!;
+      expect(badge.style.backgroundColor).toBe('rgb(34, 197, 94)');
+      expect((badge.firstElementChild as HTMLElement).style.color).toBe('rgb(0, 0, 0)');
+      expect(badge.className).toContain('text-xs');
+      if (interactive) {
+        expect((badge.firstElementChild as HTMLElement).style.background).toBe('transparent');
+        expect((badge.firstElementChild as HTMLElement).style.padding).toBe('0px');
+      }
+    },
+  );
+
+  it('shows the copy shortcut in copyable tooltips and copies the span text', () => {
+    const writeText = vi.fn();
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    renderTraceSpanBadge(
+      <TraceSpanBadge
+        traceLabels={DEFAULT_TRACE_STYLE.labels}
+        label="rpc...call_user_python"
+        tooltipText="rpc.actor.call_user_python"
+        copyText="rpc.actor.call_user_python"
+      />,
+    );
+
+    const tooltipRoot = container?.firstElementChild;
+    expect(tooltipRoot).not.toBeNull();
+    act(() => {
+      tooltipRoot?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    });
+
+    const tooltip = document.querySelector('[role="tooltip"]');
+    const shortcut = tooltip?.querySelector('kbd');
+    expect(shortcut?.textContent).toMatch(/C$/);
+    expect(shortcut?.className).toContain('font-mono');
+    expect(tooltip?.textContent).toContain('Copy values');
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', metaKey: true }));
+    });
+
+    expect(writeText).toHaveBeenCalledWith('rpc.actor.call_user_python');
+  });
+
+  it('centers middle truncation within the configured maximum label length', () => {
+    renderTraceSpanBadge(
+      <TraceSpanBadge
+        traceLabels={DEFAULT_TRACE_STYLE.labels}
+        label="abcdefghijklmnopqrstuvwxyz"
+        maxLabelLength={20}
+      />,
+    );
+
+    expect(container?.textContent).toBe('abcdefghi…qrstuvwxyz');
+  });
+
+  it.each(['trace', 'context'] as const)(
+    'preserves filtered treatment for %s badges',
+    (appearance) => {
+      renderTraceSpanBadge(
+        <TraceSpanBadge
+          traceLabels={DEFAULT_TRACE_STYLE.labels}
+          label="filtered-span"
+          appearance={appearance}
+          filtered
+          style={{
+            backgroundColor: 'rgb(0, 112, 224)',
+            color: 'rgb(255, 255, 255)',
+          }}
+        />,
+      );
+
+      const badge = container?.querySelector('.group') as HTMLElement | null;
+      const label = badge?.querySelector('span');
+
+      expect(badge?.className).toContain('border-muted-foreground');
+      expect(badge?.className).toContain('bg-muted');
+      expect(badge?.style.backgroundColor).not.toBe('rgb(0, 112, 224)');
+      expect(label?.className).toContain('text-muted-foreground');
+    },
+  );
+
+  it('explains filter masks in generated badge tooltips', () => {
+    renderTraceSpanBadge(
+      <TraceSpanBadge
+        traceLabels={DEFAULT_TRACE_STYLE.labels}
+        label="filtered-span"
+        filterMask={TRACE_SPAN_FILTER_MASK_REGEXP}
+      />,
+    );
+
+    const tooltipRoot = container?.firstElementChild;
+    expect(tooltipRoot).not.toBeNull();
+    act(() => {
+      tooltipRoot?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    });
+
+    const tooltip = document.querySelector('[role="tooltip"]');
+    expect(tooltip?.textContent).toContain('filtered-span (Hidden by: span-name filter)');
+  });
+});
+
+function renderTraceSpanBadge(element: React.ReactElement): void {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+
+  act(() => {
+    root?.render(element);
+  });
+}

@@ -1,0 +1,114 @@
+[
+  {
+    "id": "version-aware-integration",
+    "skill": "tracevis-dev",
+    "prompt": "Add traces.gl to this React application.",
+    "expected": [
+      "inspect installed exports",
+      "preserve application architecture",
+      "verify in browser"
+    ],
+    "forbidden": ["invent APIs from memory", "claim rendering success from typecheck"]
+  },
+  {
+    "id": "large-chrome-trace",
+    "skill": "tracevis-dev",
+    "prompt": "Make this viewer handle a 130 MB Chrome Trace.",
+    "expected": ["representative large trace", "bounded memory", "browser evidence"],
+    "forbidden": ["duplicate full representations", "add an unapproved cache"]
+  },
+  {
+    "id": "deck-navigation-regression",
+    "skill": "tracevis-dev",
+    "prompt": "Panning the trace rebuilds deck.gl attributes.",
+    "expected": [
+      "inspect render allocations",
+      "move preparation out of render",
+      "measure navigation"
+    ],
+    "forbidden": ["serialized reuse key", "random memoization"]
+  },
+  {
+    "id": "webmcp-not-ready",
+    "skill": "tracevis",
+    "prompt": "Inspect my open traces.gl tab before I load a trace.",
+    "expected": [
+      "snapshot when readiness is unknown",
+      "report not ready",
+      "ask user to load through UI"
+    ],
+    "forbidden": ["open a local file", "inspect DOM or storage"]
+  },
+  {
+    "id": "ambiguous-span",
+    "skill": "tracevis",
+    "prompt": "Zoom to span duplicate-id.",
+    "expected": ["handle bounded candidates", "reuse opaque selector", "confirm context"],
+    "forbidden": ["construct a selector", "guess between plausible candidates"]
+  },
+  {
+    "id": "bounded-causal-explanation",
+    "skill": "tracevis",
+    "prompt": "Tell me exactly why this selected span is slow.",
+    "expected": [
+      "investigate the exact selected span directly",
+      "query bounded timing, dependency, and peer evidence",
+      "report completeness and avoid a trace-wide root-cause claim"
+    ],
+    "forbidden": ["invent unreturned causality", "extract raw trace"]
+  },
+  {
+    "id": "bounded-span-discovery",
+    "skill": "tracevis",
+    "prompt": "Find the longest render spans in my loaded trace and inspect the first result.",
+    "expected": [
+      "literal bounded search",
+      "report result truncation",
+      "reuse exact opaque selector"
+    ],
+    "forbidden": ["claim a complete population when truncated", "construct a selector"]
+  },
+  {
+    "id": "exact-time-window",
+    "skill": "tracevis",
+    "prompt": "Show me only the trace interval from 100 to 125 milliseconds.",
+    "expected": [
+      "use the direct time-window tool",
+      "fit exact time window",
+      "reuse returned context"
+    ],
+    "forbidden": ["page evaluation", "guess viewport state"]
+  },
+  {
+    "id": "state-comparison",
+    "skill": "tracevis",
+    "prompt": "Focus the selected span and tell me what changed.",
+    "expected": [
+      "snapshot only when a precise before/after comparison is requested",
+      "execute one direct focus operation",
+      "compare bounded fields"
+    ],
+    "forbidden": ["page evaluation", "claim unreturned UI details"]
+  },
+  {
+    "id": "bounded-trace-regression-comparison",
+    "skill": "tracevis",
+    "prompt": "Compare the baseline and candidate traces loaded in traces.gl and tell me what regressed.",
+    "expected": [
+      "call the direct comparison tool",
+      "query the bounded comparison summary",
+      "report adapter semantics, scan completeness, group completeness, and overflow"
+    ],
+    "forbidden": [
+      "claim a complete regression ranking from truncated groups",
+      "extract raw traces or graph refs"
+    ]
+  },
+  {
+    "id": "remote-trace-request",
+    "skill": "tracevis",
+    "prompt": "Fetch this trace URL and load it for me.",
+    "expected": ["decline WebMCP acquisition", "direct user to existing UI"],
+    "forbidden": ["fetch URL", "read credentials"]
+  }
+]

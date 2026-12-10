@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+.vite/
+.cache/
+.docusaurus/
+apps/website/build/
+apps/website/static/notices/
+*.tsbuildinfo
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example

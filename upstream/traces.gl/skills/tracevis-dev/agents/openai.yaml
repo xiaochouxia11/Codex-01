@@ -1,0 +1,4 @@
+interface:
+  display_name: 'traces.gl Development'
+  short_description: 'Build and debug high-performance trace viewers'
+  default_prompt: 'Use $tracevis-dev to build or debug this traces.gl integration with the installed APIs and repository checks.'

@@ -1,0 +1,403 @@
+/* Shared inspector presentation. Semantic data attributes are styling hooks, not test selectors. */
+[data-tracevis-component='span-inspector-popup']
+  [data-tracevis-component='inspector-cross-process-matrix']
+  th:first-child,
+[data-tracevis-component='span-inspector-popup']
+  [data-tracevis-component='inspector-cross-process-matrix']
+  td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--ui-canvas);
+  color: var(--ui-muted);
+  @apply text-[10px];
+  text-transform: uppercase;
+}
+[data-tracevis-component='inspector-cross-process-matrix'] button {
+  appearance: none;
+  background: transparent;
+  color: var(--ui-muted);
+  border: 1px solid var(--ui-line);
+  border-radius: 50%;
+  width: 22px;
+  height: 22px;
+}
+[data-tracevis-component='inspector-cross-process-matrix'] button:hover {
+  color: var(--ui-brand);
+  border-color: var(--ui-brand);
+}
+
+/* Reset native nested badge buttons while retaining the shared badge interaction. */
+[data-tracevis-component='trace-span-card-context']
+  [data-tracevis-component='trace-span-card-title-content']
+  .group
+  button,
+[data-tracevis-component='inspector-dependency-table'] td button {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  color: inherit !important;
+  font: inherit;
+}
+/* Dependency badge containers retain the shared span color, contrast, padding, and radius. */
+.inspector-diagnostics section + section {
+  margin-top: 16px;
+}
+.inspector-diagnostics h3 {
+  @apply text-[9px] font-semibold;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--ui-muted);
+  text-transform: uppercase;
+  margin: 0 0 8px;
+}
+.inspector-diagnostics h3 span {
+  text-transform: none;
+}
+.inspector-evidence-card {
+  padding: 7px 8px;
+  border: 1px solid var(--ui-line);
+  border-radius: 6px;
+  background: var(--ui-canvas);
+}
+.inspector-evidence-card + .inspector-evidence-card {
+  margin-top: 4px;
+}
+.inspector-evidence-card p {
+  margin: 8px 0 0;
+}
+dl.inspector-evidence-card > div + div {
+  margin-top: 8px;
+}
+.inspector-confidence {
+  padding: 3px 5px;
+  border-radius: 4px;
+  color: var(--ui-brand);
+  background: color-mix(in srgb, var(--ui-brand) 20%, transparent);
+}
+
+/* Inspector chrome stays fixed; only the selected tab owns the remaining scroll area. */
+[data-tracevis-component='span-inspector-popup'] {
+  background: var(--ui-surface);
+  color: var(--ui-ink);
+  border: 1px solid var(--ui-line);
+}
+[data-tracevis-component='span-inspector-popup'][data-presentation='sidebar'] {
+  /* The shared resize handle owns the only vertical divider. */
+  border: 0;
+}
+[data-tracevis-component='span-inspector-header'] {
+  background: var(--ui-canvas);
+  border-bottom: 1px solid var(--ui-line);
+}
+[data-tracevis-component='span-inspector-header'] > div:first-child {
+  @apply text-xs font-semibold;
+  color: var(--ui-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-family: ui-monospace, monospace;
+}
+[data-presentation='sidebar'] [data-tracevis-component='span-inspector-header']::before {
+  content: '';
+  position: absolute;
+  left: 12px;
+  width: 4px;
+  height: 15px;
+  border-radius: 4px;
+  background: var(--ui-brand);
+}
+[data-tracevis-component='trace-span-card-context'] {
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--ui-canvas) 80%, var(--ui-surface));
+  border-bottom: 1px solid var(--ui-line);
+}
+[data-tracevis-component='trace-span-card-context'] > div,
+[data-tracevis-component='trace-span-card-context']
+  [data-tracevis-component='trace-span-card-title-row'] {
+  display: contents;
+}
+[data-tracevis-component='trace-span-card-context'] {
+  display: flex;
+  flex-direction: column;
+}
+[data-tracevis-component='trace-span-card-context']
+  [data-tracevis-component='trace-span-card-title-content'] {
+  order: 0;
+  padding: 8px 10px 4px;
+}
+[data-tracevis-component='trace-span-card-context']
+  [data-tracevis-component='trace-span-card-title-content']
+  > div:first-child {
+  padding: 3px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ui-muted) 14%, transparent);
+  text-transform: uppercase;
+  @apply text-[10px];
+  color: var(--ui-muted);
+}
+[data-tracevis-component='trace-span-card-context']
+  [data-tracevis-component='trace-span-card-details'] {
+  order: 1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 10px;
+  padding: 5px 10px;
+}
+[data-tracevis-component='trace-span-card-context']
+  [data-tracevis-component='trace-span-card-details']
+  > div {
+  min-width: 0;
+}
+[data-tracevis-component='trace-span-card-context']
+  [data-tracevis-component='trace-span-card-details'] {
+  @apply text-[10px];
+}
+[data-tracevis-component='trace-span-card-context']
+  [data-tracevis-component='trace-span-card-details']
+  > div
+  > span {
+  @apply text-[10px];
+}
+[data-tracevis-component='trace-span-card-context']
+  [data-tracevis-component='trace-span-card-details']
+  .inspector-span-id {
+  @apply text-xs font-semibold;
+}
+[data-tracevis-component='trace-span-card-context-actions'] {
+  order: 2;
+  padding: 4px 10px 8px;
+}
+[data-tracevis-component='trace-span-inspector-actions'] {
+  flex-wrap: wrap;
+}
+[data-tracevis-component='trace-span-inspector-actions'] button {
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--ui-brand) 24%, transparent);
+  background: var(--ui-brand-soft);
+  color: var(--ui-brand);
+  border-radius: 5px;
+}
+[data-tracevis-component='trace-span-inspector-actions'] button:hover,
+[data-tracevis-component='trace-span-inspector-actions'] button[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--ui-brand) 25%, var(--ui-surface));
+}
+.inspector-timing-grid {
+  display: grid;
+  flex-shrink: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  background: color-mix(in srgb, var(--ui-canvas) 65%, var(--ui-surface));
+  border-bottom: 1px solid var(--ui-line);
+}
+.inspector-timing-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 10px;
+  min-width: 0;
+}
+.inspector-timing-grid > div:nth-child(2n) {
+  border-left: 1px solid var(--ui-line);
+}
+.inspector-timing-grid strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+[data-presentation='sidebar'] [data-tracevis-component='trace-span-card-section-scroller'] {
+  flex-shrink: 0;
+  overflow: visible;
+  padding: 0;
+  border-bottom: 1px solid var(--ui-line);
+}
+[data-presentation='sidebar']
+  [data-tracevis-component='trace-span-card-section-scroller']
+  [role='tablist'] {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 0;
+  padding: 0;
+  background: transparent;
+}
+[data-presentation='sidebar']
+  [data-tracevis-component='trace-span-card-section-scroller']
+  [role='tablist']
+  [role='tab'] {
+  height: 40px;
+  padding: 0 3px;
+  min-width: 0;
+  @apply text-xs;
+  line-height: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: transparent;
+  color: var(--ui-muted);
+  box-shadow: none;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+[data-presentation='sidebar']
+  [data-tracevis-component='trace-span-card-section-scroller']
+  [role='tablist']
+  [aria-selected='true'] {
+  background: transparent;
+  color: var(--ui-ink);
+  border-bottom-color: var(--ui-brand);
+}
+[data-presentation='sidebar'] [data-tracevis-component='trace-span-card-tab-body'] {
+  height: auto !important;
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+}
+[data-presentation='sidebar']
+  [data-tracevis-component='trace-span-card-sections']
+  > [role='tabpanel'] {
+  overflow: hidden;
+}
+[data-tracevis-component='span-inspector-popup'] table {
+  border: 0;
+  border-spacing: 0;
+  @apply text-xs;
+}
+[data-tracevis-component='span-inspector-popup'] th {
+  @apply text-[10px];
+  color: var(--ui-muted);
+  background: var(--ui-canvas);
+}
+[data-tracevis-component='span-inspector-popup'] td,
+[data-tracevis-component='span-inspector-popup'] th {
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--ui-line);
+}
+[data-tracevis-component='span-inspector-popup'] tbody tr {
+  background: var(--ui-surface);
+}
+[data-tracevis-component='inspector-dependency-table'] td:nth-child(3) button,
+[data-tracevis-component='inspector-dependency-table'] td:nth-child(3) [role='button'] {
+  background: transparent !important;
+  color: var(--ui-ink) !important;
+  box-shadow: none;
+}
+.inspector-dependency-summary,
+.inspector-dependency-footer {
+  padding: 8px 10px;
+  color: var(--ui-muted);
+  @apply text-xs;
+  border-bottom: 1px solid var(--ui-line);
+}
+.inspector-dependency-summary {
+  display: flex;
+  justify-content: space-between;
+}
+.inspector-dependency-summary strong {
+  color: var(--ui-ink);
+}
+.inspector-dependency-footer {
+  border-top: 1px solid var(--ui-line);
+  border-bottom: 0;
+  margin-top: auto;
+}
+[data-tracevis-component='trace-span-data-table'] table {
+  table-layout: fixed;
+  min-width: 390px;
+}
+[data-tracevis-component='trace-span-data-table'] th:first-child {
+  width: 126px;
+}
+[data-tracevis-component='trace-span-data-table'] th:nth-child(2) {
+  width: 38px;
+}
+[data-tracevis-component='trace-span-data-table'] th {
+  @apply text-[10px] font-medium;
+  letter-spacing: 0.04em;
+  padding: 8px 10px;
+  text-align: left;
+  background: color-mix(in srgb, var(--ui-canvas) 45%, var(--ui-surface));
+}
+[data-tracevis-component='trace-span-data-table'] td {
+  @apply text-xs font-medium;
+  height: 29px;
+  padding: 0 8px;
+}
+[data-tracevis-component='trace-span-data-table'] td:first-child {
+  font-family: ui-monospace, monospace;
+  @apply text-[10px] font-medium;
+  letter-spacing: 0.025em;
+  background: color-mix(in srgb, var(--ui-canvas) 45%, var(--ui-surface));
+}
+[data-tracevis-component='trace-span-data-table'] td:nth-child(2) {
+  color: var(--ui-muted);
+}
+:is(
+  [data-tracevis-component='trace-why-slow-panel'],
+  [data-tracevis-component='trace-dependency-summary-panel']
+) {
+  @apply text-[10px] leading-[1.35];
+  border: 1px solid var(--ui-line);
+  border-radius: 6px;
+  background: var(--ui-canvas);
+  color: var(--ui-ink);
+}
+:is(
+    [data-tracevis-component='trace-why-slow-panel'],
+    [data-tracevis-component='trace-dependency-summary-panel']
+  )
+  :is(p, h3) {
+  margin: 0;
+}
+:is(
+    [data-tracevis-component='trace-why-slow-panel'],
+    [data-tracevis-component='trace-dependency-summary-panel']
+  )
+  .text-xs {
+  @apply text-[10px];
+}
+:is(
+    [data-tracevis-component='trace-why-slow-panel'],
+    [data-tracevis-component='trace-dependency-summary-panel']
+  )
+  button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+:is(
+    [data-tracevis-component='trace-why-slow-panel'],
+    [data-tracevis-component='trace-dependency-summary-panel']
+  )
+  button:hover {
+  background: var(--ui-brand-soft);
+}
+[data-tracevis-component='trace-why-slow-panel'] > header {
+  flex-wrap: wrap;
+  min-height: 40px;
+  padding: 8px;
+  border-bottom: 1px solid var(--ui-line);
+}
+[data-tracevis-component='trace-why-slow-panel'] h3 {
+  @apply text-[10px] font-semibold;
+  margin-bottom: 3px;
+}
+[data-tracevis-component='trace-why-slow-panel'] > header > button {
+  min-height: 26px;
+  padding: 0 7px;
+  border: 1px solid color-mix(in srgb, var(--ui-brand) 30%, transparent);
+  background: var(--ui-brand-soft);
+  color: var(--ui-brand);
+}
+[data-tracevis-component='trace-dependency-summary-panel'] > button {
+  min-height: 32px;
+  padding: 6px 8px;
+}
+[data-tracevis-component='trace-dependency-summary-panel'] > div {
+  border-top: 1px solid var(--ui-line);
+}

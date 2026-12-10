@@ -1,0 +1,102 @@
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  width="360"
+  height="484"
+  viewBox="0 0 360 484"
+  role="img"
+  aria-labelledby="architecture-title architecture-description"
+>
+  <title id="architecture-title">traces.gl architecture at a glance</title>
+  <desc id="architecture-description">
+    Read from top to bottom. Chrome Trace / Perfetto flows into Ingestion, then Arrow-backed
+    runtime, TraceEngine, Prepared scene, deck.gl layers, and React viewer.
+  </desc>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --node-fill: #f1f8f5;
+      --node-stroke: #5d8274;
+      --text: #17392c;
+      --edge: #426c5d;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --node-fill: #102a21;
+        --node-stroke: #5d9e85;
+        --text: #edf9f3;
+        --edge: #8cc9ac;
+      }
+    }
+    .node {
+      fill: var(--node-fill);
+      stroke: var(--node-stroke);
+      stroke-width: 1.5;
+    }
+    .label {
+      fill: var(--text);
+      font:
+        600 16px system-ui,
+        sans-serif;
+      text-anchor: middle;
+    }
+    .edge {
+      fill: none;
+      stroke: var(--edge);
+      stroke-width: 1.75;
+      marker-end: url(#architecture-arrow);
+    }
+    .arrow {
+      fill: var(--edge);
+    }
+  </style>
+  <defs>
+    <marker
+      id="architecture-arrow"
+      viewBox="0 0 8 8"
+      refX="7"
+      refY="4"
+      markerWidth="8"
+      markerHeight="8"
+      markerUnits="userSpaceOnUse"
+      orient="auto"
+    >
+      <path class="arrow" d="M 0 0 L 8 4 L 0 8 Z" />
+    </marker>
+  </defs>
+  <g aria-hidden="true">
+    <path class="edge" data-from="source" data-to="ingest" d="M 180 60 V 82" />
+    <path class="edge" data-from="ingest" data-to="runtime" d="M 180 128 V 150" />
+    <path class="edge" data-from="runtime" data-to="engine" d="M 180 196 V 218" />
+    <path class="edge" data-from="engine" data-to="scene" d="M 180 264 V 286" />
+    <path class="edge" data-from="scene" data-to="deck" d="M 180 332 V 354" />
+    <path class="edge" data-from="deck" data-to="app" d="M 180 400 V 422" />
+    <g id="source">
+      <rect class="node" x="20" y="16" width="320" height="44" rx="8" />
+      <text class="label" x="180" y="44">Chrome Trace / Perfetto</text>
+    </g>
+    <g id="ingest">
+      <rect class="node" x="20" y="84" width="320" height="44" rx="8" />
+      <text class="label" x="180" y="112">Ingestion</text>
+    </g>
+    <g id="runtime">
+      <rect class="node" x="20" y="152" width="320" height="44" rx="8" />
+      <text class="label" x="180" y="180">Arrow-backed runtime</text>
+    </g>
+    <g id="engine">
+      <rect class="node" x="20" y="220" width="320" height="44" rx="8" />
+      <text class="label" x="180" y="248">TraceEngine</text>
+    </g>
+    <g id="scene">
+      <rect class="node" x="20" y="288" width="320" height="44" rx="8" />
+      <text class="label" x="180" y="316">Prepared scene</text>
+    </g>
+    <g id="deck">
+      <rect class="node" x="20" y="356" width="320" height="44" rx="8" />
+      <text class="label" x="180" y="384">deck.gl layers</text>
+    </g>
+    <g id="app">
+      <rect class="node" x="20" y="424" width="320" height="44" rx="8" />
+      <text class="label" x="180" y="452">React viewer</text>
+    </g>
+  </g>
+</svg>
