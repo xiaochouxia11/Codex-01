@@ -1,8 +1,8 @@
 # openai/snap-o 同步记录
 
 - 上游：https://github.com/openai/snap-o
-- 上游提交：3c2c5c559a7c388586deb1ae9a1cfb41a21dd76a
-- 上游 tree：93fde1daff34710f16adc41eee819968e7c6516b
+- 上游提交：91cc72a18bbd865eb6e9fced1d8996b4374b6208
+- 上游 tree：cd790cc33c1d2f742e419681ca3d1e497fc274fd
 - 目录：upstream/snap-o/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
