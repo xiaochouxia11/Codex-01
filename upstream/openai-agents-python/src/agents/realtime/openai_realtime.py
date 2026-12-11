@@ -102,6 +102,10 @@ from agents.util._types import MaybeAwaitable
 from .. import _debug
 from ..exceptions import UserError
 from ..logger import log_model_and_tool_action_warning, logger
+from ..models._openai_websocket import (
+    await_openai_websocket_handshake,
+    get_openai_websocket_logger,
+)
 from ..run_context import RunContextWrapper, TContext
 from ..tracing import get_trace_provider
 from ..usage import Usage
@@ -555,6 +559,19 @@ class TransportConfig(TypedDict):
     Set a different byte limit to match application needs, or None to disable the limit."""
 
 
+def _check_native_connection_available(
+    model: OpenAIRealtimeWebSocketModel, options: RealtimeModelConfig
+) -> None:
+    if isinstance(model, OpenAIRealtimeSIPModel) and not options.get("call_id"):
+        raise UserError("OpenAIRealtimeSIPModel requires `call_id` in the model configuration.")
+    if (
+        model._connection_attempt_active
+        or model._websocket is not None
+        or model._websocket_task is not None
+    ):
+        raise AssertionError("Already connected")
+
+
 class OpenAIRealtimeWebSocketModel(RealtimeModel):
     """A model that uses OpenAI's WebSocket API."""
 
@@ -596,12 +613,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
 
     async def connect(self, options: RealtimeModelConfig) -> None:
         """Establish a connection to the model and keep it alive."""
-        if (
-            self._connection_attempt_active
-            or self._websocket is not None
-            or self._websocket_task is not None
-        ):
-            raise AssertionError("Already connected")
+        _check_native_connection_available(self, options)
         previous_model = self.model
         self._connection_attempt_active = True
 
@@ -670,6 +682,10 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             self.model = previous_model
             raise
         finally:
+            api_key = None
+            headers = {}
+            url = ""
+            options = {}
             self._connection_attempt_active = False
 
     async def _create_websocket_connection(
@@ -691,6 +707,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         connect_kwargs: dict[str, Any] = {
             "user_agent_header": _USER_AGENT,
             "additional_headers": headers,
+            "logger": get_openai_websocket_logger(),
             "max_size": 8 * 1024 * 1024,
         }
 
@@ -704,7 +721,14 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             if "max_size" in transport_config:
                 connect_kwargs["max_size"] = transport_config["max_size"]
 
-        return await websockets.connect(url, **connect_kwargs)
+        try:
+            return await await_openai_websocket_handshake(
+                lambda: websockets.connect(url, **connect_kwargs)
+            )
+        finally:
+            headers = {}
+            connect_kwargs = {}
+            url = ""
 
     async def _send_tracing_config(
         self, tracing_config: RealtimeModelTracingConfig | Literal["auto"] | None
@@ -1101,12 +1125,15 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             source_audio_items = ((current_item_id, current_item_content_index or 0),)
 
         if current_item_id is None or elapsed_ms is None:
-            logger.debug(
-                "Skipping interrupt. Item id: %s, elapsed ms: %s, content index: %s",
-                current_item_id,
-                elapsed_ms,
-                current_item_content_index,
-            )
+            if _debug.DONT_LOG_MODEL_DATA:
+                logger.debug("Skipping interrupt because playback position is unavailable")
+            else:
+                logger.debug(
+                    "Skipping interrupt. Item id: %a, elapsed ms: %s, content index: %s",
+                    current_item_id[:128] if current_item_id is not None else None,
+                    elapsed_ms,
+                    current_item_content_index,
+                )
         else:
             current_item_content_index = current_item_content_index or 0
             if elapsed_ms >= 0:
@@ -1147,13 +1174,16 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                     except Exception as exc:
                         errors.append(("truncate_audio", exc))
             else:
-                logger.debug(
-                    "Didn't interrupt bc elapsed ms is < 0. Item id: %s, "
-                    "elapsed ms: %s, content index: %s",
-                    current_item_id,
-                    elapsed_ms,
-                    current_item_content_index,
-                )
+                if _debug.DONT_LOG_MODEL_DATA:
+                    logger.debug("Skipping interrupt because elapsed time is negative")
+                else:
+                    logger.debug(
+                        "Didn't interrupt bc elapsed ms is < 0. Item id: %a, "
+                        "elapsed ms: %s, content index: %s",
+                        current_item_id[:128],
+                        elapsed_ms,
+                        current_item_content_index,
+                    )
 
         if current_item_id is not None and elapsed_ms is not None:
             if response_scoped and event.response_id is not None:
@@ -1497,14 +1527,17 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                             playback_item_id, playback_content_index
                         )
                     ):
-                        logger.debug(
-                            "Skipping truncate because playback appears complete. Item id: %s, "
-                            "elapsed ms: %s, content index: %s, audio length ms: %s",
-                            playback_item_id,
-                            effective_elapsed_ms,
-                            playback_content_index,
-                            max_audio_ms,
-                        )
+                        if _debug.DONT_LOG_MODEL_DATA:
+                            logger.debug("Skipping truncate because playback appears complete")
+                        else:
+                            logger.debug(
+                                "Skipping truncate because playback appears complete. Item id: %a, "
+                                "elapsed ms: %s, content index: %s, audio length ms: %s",
+                                playback_item_id[:128],
+                                effective_elapsed_ms,
+                                playback_content_index,
+                                max_audio_ms,
+                            )
                     else:
                         if max_audio_ms is not None:
                             truncated_ms = min(truncated_ms, max_audio_ms)
@@ -1986,10 +2019,6 @@ class OpenAIRealtimeSIPModel(OpenAIRealtimeWebSocketModel):
         return model._get_session_config(merged_settings)
 
     async def connect(self, options: RealtimeModelConfig) -> None:
-        call_id = options.get("call_id")
-        if not call_id:
-            raise UserError("OpenAIRealtimeSIPModel requires `call_id` in the model configuration.")
-
         sip_options = options.copy()
         await super().connect(sip_options)
 

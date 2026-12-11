@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from .sandbox.session.base_sandbox_session import BaseSandboxSession
+    from .tool_context import ToolContext
 
 T = TypeVar("T")
 
@@ -79,6 +80,10 @@ class AgentToolInvocation:
 
     tool_arguments: str
     """The raw JSON arguments for the nested invocation."""
+
+    @classmethod
+    def _from_tool_context(cls, context: ToolContext[Any]) -> AgentToolInvocation:
+        return cls(context.tool_name, context.tool_call_id, context.tool_arguments)
 
 
 def _reconciled_result_owned_item_refs(
@@ -525,6 +530,13 @@ class RunResultBase(abc.ABC):
         )
         return original_items + replay_items
 
+    def _restore_agent_tool_invocation(self, context: ToolContext[Any]) -> None:
+        from .tool_context import ToolContext
+
+        # Keep the plain wrapper restored from JSON. It owns the nested approvals.
+        if not isinstance(self.context_wrapper, ToolContext):
+            self._resumed_agent_tool_invocation = AgentToolInvocation._from_tool_context(context)
+
     @property
     def agent_tool_invocation(self) -> AgentToolInvocation | None:
         """Immutable metadata for results produced by `Agent.as_tool()`.
@@ -533,14 +545,9 @@ class RunResultBase(abc.ABC):
         """
         from .tool_context import ToolContext
 
-        if not isinstance(self.context_wrapper, ToolContext):
-            return None
-
-        return AgentToolInvocation(
-            tool_name=self.context_wrapper.tool_name,
-            tool_call_id=self.context_wrapper.tool_call_id,
-            tool_arguments=self.context_wrapper.tool_arguments,
-        )
+        if isinstance(self.context_wrapper, ToolContext):
+            return AgentToolInvocation._from_tool_context(self.context_wrapper)
+        return getattr(self, "_resumed_agent_tool_invocation", None)
 
     @property
     def last_response_id(self) -> str | None:
@@ -714,6 +721,7 @@ class RunResultStreaming(RunResultBase):
     # Store the asyncio tasks that we're waiting on
     run_loop_task: asyncio.Task[Any] | None = field(default=None, repr=False)
     _input_guardrails_task: asyncio.Task[Any] | None = field(default=None, repr=False)
+    _initial_input_guardrails_pending: bool = field(default=False, init=False, repr=False)
     _triggered_input_guardrail_result: InputGuardrailResult | None = field(default=None, repr=False)
     _output_guardrails_task: asyncio.Task[Any] | None = field(default=None, repr=False)
     _stored_exception: BaseException | None = field(default=None, repr=False)
@@ -970,8 +978,12 @@ class RunResultStreaming(RunResultBase):
             ```
 
         Note: After calling cancel(), you should continue consuming stream_events()
-        to allow the cancellation to complete properly.
+        to allow the cancellation to complete properly. Once immediate cancellation has
+        been requested, further calls to cancel() have no effect.
         """
+        if self._cancel_mode == "immediate":
+            return
+
         # Store the cancel mode for the background task to check
         self._cancel_mode = mode
 
@@ -1326,6 +1338,9 @@ class RunResultStreaming(RunResultBase):
             previous_response_id=self._previous_response_id,
             auto_previous_response_id=self._auto_previous_response_id,
         )
+        if self._initial_input_guardrails_pending:
+            # Resume skips the original input checks. Only close this detached snapshot.
+            state._terminal_unrecoverable = True
         if (
             isinstance(self._state, RunState)
             and self._last_processed_response is not None

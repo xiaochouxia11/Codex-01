@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import json
 import weakref
@@ -92,6 +93,7 @@ from ..util._json import _to_dump_compatible
 from ..version import __version__
 from ._openai_retry import get_openai_retry_advice
 from ._openai_websocket import (
+    await_openai_websocket_handshake,
     get_openai_websocket_logger,
     merge_openai_client_websocket_headers,
     prepare_openai_client_websocket_base_url,
@@ -99,6 +101,7 @@ from ._openai_websocket import (
 )
 from ._response_terminal import response_error_event_failure_error, response_terminal_failure_error
 from ._retry_runtime import (
+    iter_error_chain,
     should_disable_provider_managed_retries,
     should_disable_websocket_pre_event_retries,
 )
@@ -181,6 +184,19 @@ def _materialize_responses_tool_params(
     for tool in materialized:
         typed_tools.append(_require_responses_tool_param(tool))
     return typed_tools
+
+
+def _tools_for_logging(tools: Sequence[ResponsesToolParam]) -> list[Mapping[str, object]]:
+    """Leave wire payloads intact when redacting hosted MCP credentials for debug logs."""
+    return [
+        {
+            key: "[REDACTED]" if key in {"authorization", "headers"} else value
+            for key, value in tool.items()
+        }
+        if tool.get("type") == "mcp"
+        else tool
+        for tool in tools
+    ]
 
 
 async def _refresh_openai_client_api_key_if_supported(client: Any) -> None:
@@ -431,16 +447,6 @@ class ResponsesWebSocketError(RuntimeError):
         return value if isinstance(value, str) else None
 
 
-def _iter_retry_error_chain(error: Exception):
-    current: Exception | None = error
-    seen: set[int] = set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        yield current
-        next_error = current.__cause__ or current.__context__
-        current = next_error if isinstance(next_error, Exception) else None
-
-
 def _get_wrapped_websocket_replay_safety(error: Exception) -> str | None:
     replay_safety = getattr(error, "_openai_agents_ws_replay_safety", None)
     return replay_safety if replay_safety in {"safe", "unsafe"} else None
@@ -450,10 +456,9 @@ def _mark_websocket_close_invalidation(error: Exception) -> None:
     setattr(error, "_openai_agents_ws_close_invalidated", True)  # noqa: B010
 
 
-def _did_websocket_close_invalidate(error: Exception) -> bool:
+def _did_websocket_close_invalidate(errors: Sequence[Exception]) -> bool:
     return any(
-        getattr(candidate, "_openai_agents_ws_close_invalidated", False)
-        for candidate in _iter_retry_error_chain(error)
+        getattr(candidate, "_openai_agents_ws_close_invalidated", False) for candidate in errors
     )
 
 
@@ -478,16 +483,16 @@ def _is_websocket_disconnect_error(error: Exception) -> bool:
     )
 
 
-def _is_never_sent_websocket_error(error: Exception) -> bool:
-    for candidate in _iter_retry_error_chain(error):
+def _is_never_sent_websocket_error(errors: Sequence[Exception]) -> bool:
+    for candidate in errors:
         if _is_websocket_disconnect_error(candidate):
             if "client closed" not in str(candidate).lower():
                 return True
     return False
 
 
-def _is_ambiguous_websocket_replay_error(error: Exception) -> bool:
-    for candidate in _iter_retry_error_chain(error):
+def _is_ambiguous_websocket_replay_error(errors: Sequence[Exception]) -> bool:
+    for candidate in errors:
         message = str(candidate)
         if message.startswith(
             "Responses websocket connection closed before a terminal response event."
@@ -496,8 +501,8 @@ def _is_ambiguous_websocket_replay_error(error: Exception) -> bool:
     return False
 
 
-def _get_websocket_timeout_phase(error: Exception) -> str | None:
-    for candidate in _iter_retry_error_chain(error):
+def _get_websocket_timeout_phase(errors: Sequence[Exception]) -> str | None:
+    for candidate in errors:
         if not isinstance(candidate, TimeoutError):
             continue
         message = str(candidate)
@@ -1025,7 +1030,7 @@ class OpenAIResponsesModel(Model):
                 ensure_ascii=False,
             )
             tools_json = json.dumps(
-                converted_tools_payload,
+                _tools_for_logging(converted_tools_payload),
                 indent=2,
                 ensure_ascii=False,
             )
@@ -1187,7 +1192,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
             OpenAIResponsesWebSocketOptions, dict(websocket_options or {})
         )
         self._ws_connection: Any | None = None
-        self._ws_connection_identity: tuple[str, tuple[tuple[str, str], ...]] | None = None
+        self._ws_connection_identity: bytes | None = None
         self._ws_connection_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
         self._ws_request_lock: asyncio.Lock | None = None
         self._ws_request_lock_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = (
@@ -1208,7 +1213,8 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         return super()._supports_default_prompt_cache_key()
 
     def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:
-        if _did_websocket_close_invalidate(request.error):
+        errors = tuple(iter_error_chain(request.error, include_context=not request.has_hosted_mcp))
+        if _did_websocket_close_invalidate(errors):
             return ModelRetryAdvice(
                 suggested=False,
                 reason=str(request.error),
@@ -1219,7 +1225,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         wrapped_replay_safety = _get_wrapped_websocket_replay_safety(request.error)
         if wrapped_replay_safety == "unsafe":
             response_started = _did_start_websocket_response(request.error)
-            if stateful_request or response_started:
+            if stateful_request or request.has_hosted_mcp or response_started:
                 return ModelRetryAdvice(
                     suggested=False,
                     replay_safety="unsafe",
@@ -1236,7 +1242,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                 replay_safety="safe",
                 reason=str(request.error),
             )
-        if _is_ambiguous_websocket_replay_error(request.error):
+        if _is_ambiguous_websocket_replay_error(errors):
             if stateful_request:
                 return ModelRetryAdvice(
                     suggested=False,
@@ -1247,7 +1253,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                 suggested=True,
                 reason=str(request.error),
             )
-        timeout_phase = _get_websocket_timeout_phase(request.error)
+        timeout_phase = _get_websocket_timeout_phase(errors)
         if timeout_phase is not None:
             if timeout_phase in {"request lock wait", "connect"}:
                 return ModelRetryAdvice(
@@ -1265,7 +1271,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                 suggested=True,
                 reason=str(request.error),
             )
-        if _is_never_sent_websocket_error(request.error):
+        if _is_never_sent_websocket_error(errors):
             return ModelRetryAdvice(
                 suggested=True,
                 replay_safety="safe",
@@ -1352,12 +1358,14 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
             prompt=prompt,
         )
 
+        events = self._iter_websocket_response_events(create_kwargs)
+        create_kwargs = {}
         if stream:
-            return self._iter_websocket_response_events(create_kwargs)
+            return events
 
         final_response: Response | None = None
         terminal_event_type: str | None = None
-        async for event in self._iter_websocket_response_events(create_kwargs):
+        async for event in events:
             event_type = getattr(event, "type", None)
             if isinstance(event, ResponseCompletedEvent):
                 final_response = event.response
@@ -1546,6 +1554,9 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                         raise wrapped_disconnect from exc
                     raise
         finally:
+            create_kwargs = {}
+            request_headers = {}
+            ws_url = ""
             request_lock.release()
 
     def _should_wrap_pre_event_websocket_disconnect(self, exc: Exception) -> bool:
@@ -1684,39 +1695,44 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         request_close_generation: int | None = None,
     ) -> Any:
         running_loop = asyncio.get_running_loop()
-        identity = (
-            ws_url,
-            tuple(sorted((str(key).lower(), str(value)) for key, value in headers.items())),
-        )
+        identity = hashlib.sha256(
+            json.dumps(
+                [ws_url, sorted((str(key).lower(), str(value)) for key, value in headers.items())]
+            ).encode()
+        ).digest()
 
-        if (
-            request_close_generation is not None
-            and self._ws_client_close_generation != request_close_generation
-        ):
-            raise _websocket_close_invalidation_error()
-
-        if self._ws_connection is not None and self._ws_connection_identity == identity:
+        try:
             if (
-                self._ws_connection_loop_ref is not None
-                and self._ws_connection_loop_ref() is running_loop
-                and self._is_websocket_connection_reusable(self._ws_connection)
+                request_close_generation is not None
+                and self._ws_client_close_generation != request_close_generation
             ):
-                return self._ws_connection
-        if self._ws_connection is not None:
-            await self._drop_websocket_connection()
-        if (
-            request_close_generation is not None
-            and self._ws_client_close_generation != request_close_generation
-        ):
-            raise _websocket_close_invalidation_error()
-        self._ws_connection = await self._open_websocket_connection(
-            ws_url,
-            headers,
-            connect_timeout=connect_timeout,
-        )
-        self._ws_connection_identity = identity
-        self._ws_connection_loop_ref = weakref.ref(running_loop)
-        return self._ws_connection
+                raise _websocket_close_invalidation_error()
+
+            if self._ws_connection is not None and self._ws_connection_identity == identity:
+                if (
+                    self._ws_connection_loop_ref is not None
+                    and self._ws_connection_loop_ref() is running_loop
+                    and self._is_websocket_connection_reusable(self._ws_connection)
+                ):
+                    return self._ws_connection
+            if self._ws_connection is not None:
+                await self._drop_websocket_connection()
+            if (
+                request_close_generation is not None
+                and self._ws_client_close_generation != request_close_generation
+            ):
+                raise _websocket_close_invalidation_error()
+            self._ws_connection = await self._open_websocket_connection(
+                ws_url,
+                headers,
+                connect_timeout=connect_timeout,
+            )
+            self._ws_connection_identity = identity
+            self._ws_connection_loop_ref = weakref.ref(running_loop)
+            return self._ws_connection
+        finally:
+            headers = {}
+            ws_url = ""
 
     def _is_websocket_connection_reusable(self, connection: Any) -> bool:
         try:
@@ -1840,10 +1856,12 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         if "max_size" in self._websocket_options:
             connect_kwargs["max_size"] = self._websocket_options["max_size"]
 
-        return await connect(
-            ws_url,
-            **connect_kwargs,
-        )
+        try:
+            return await await_openai_websocket_handshake(lambda: connect(ws_url, **connect_kwargs))
+        finally:
+            headers = {}
+            connect_kwargs = {}
+            ws_url = ""
 
 
 @dataclass

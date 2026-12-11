@@ -86,6 +86,7 @@ from ..stream_events import (
     RawResponsesStreamEvent,
 )
 from ..tool import (
+    HostedMCPTool,
     ProgrammaticToolCallingTool,
     Tool,
     dispose_resolved_computers,
@@ -1365,11 +1366,14 @@ async def start_streaming(
                 previous_response_id=previous_response_id,
                 auto_previous_response_id=auto_previous_response_id,
             )
-            all_input_guardrails = (
-                starting_agent.input_guardrails + (run_config.input_guardrails or [])
-                if current_turn == 0 and not is_resumed_state
-                else []
-            )
+            if current_turn == 0 and not is_resumed_state:
+                all_input_guardrails = starting_agent.input_guardrails + (
+                    run_config.input_guardrails or []
+                )
+                # Input preparation can change the configured checks before the first turn.
+                streamed_result._initial_input_guardrails_pending = bool(all_input_guardrails)
+            else:
+                all_input_guardrails = []
             sequential_guardrails = [g for g in all_input_guardrails if not g.run_in_parallel]
             parallel_guardrails = [g for g in all_input_guardrails if g.run_in_parallel]
             current_bindings = bind_public_agent(current_agent)
@@ -1386,6 +1390,7 @@ async def start_streaming(
                     context_wrapper,
                     streamed_result,
                     None,
+                    completes_initial_input=not parallel_guardrails,
                 )
                 for result in streamed_result.input_guardrail_results[
                     existing_input_guardrail_count:
@@ -1909,6 +1914,7 @@ async def start_streaming(
                         context_wrapper,
                         streamed_result,
                         current_span,
+                        completes_initial_input=not parallel_guardrails,
                     )
                     for result in streamed_result.input_guardrail_results:
                         if result.output.tripwire_triggered:
@@ -1937,6 +1943,7 @@ async def start_streaming(
                             context_wrapper,
                             streamed_result,
                             current_span,
+                            completes_initial_input=True,
                         )
                     )
                     track_input_guardrail_task(streamed_result._input_guardrails_task)
@@ -2447,6 +2454,13 @@ async def _record_stream_usage_on_error(
         raise
 
 
+def _has_hosted_mcp(tools: list[Tool], items: list[TResponseInputItem]) -> bool:
+    # A forwarded approval can trigger remote work even without a tool definition on this turn.
+    return any(isinstance(tool, HostedMCPTool) for tool in tools) or any(
+        isinstance(item, Mapping) and item.get("type") == "mcp_approval_response" for item in items
+    )
+
+
 def _prepare_request_input(
     items: list[TResponseInputItem],
     settings: ModelSettings,
@@ -2794,6 +2808,7 @@ async def run_single_turn_streamed(
         timeout=model_settings.timeout,
         failed_retry_attempts_out=stream_failed_retry_attempts,
         reported_usage=reported_usage,
+        has_hosted_mcp=_has_hosted_mcp(all_tools, filtered.input),
         replay_unsafe_request=any(
             isinstance(tool, ProgrammaticToolCallingTool) for tool in all_tools
         ),
@@ -3262,6 +3277,7 @@ async def get_new_response(
             previous_response_id=previous_response_id,
             conversation_id=conversation_id,
             timeout=model_settings.timeout,
+            has_hosted_mcp=_has_hosted_mcp(all_tools, filtered.input),
             replay_unsafe_request=any(
                 isinstance(tool, ProgrammaticToolCallingTool) for tool in all_tools
             ),
