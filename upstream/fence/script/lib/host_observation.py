@@ -9,10 +9,13 @@ import ipaddress
 import json
 import os
 import pathlib
+import platform
 import re
 import selectors
 import signal
+import socket
 import stat
+import struct
 import subprocess
 import tempfile
 import time
@@ -37,38 +40,24 @@ PUBLIC_COUNTER_MAXIMUMS = {
 }
 STABILITY_ATTEMPTS = 3
 STABILITY_INTERVAL_SECONDS = 0.05
-TCP4_TABLE_HEADER = (
-    "sl",
-    "local_address",
-    "rem_address",
-    "st",
-    "tx_queue",
-    "rx_queue",
-    "tr",
-    "tm->when",
-    "retrnsmt",
-    "uid",
-    "timeout",
-    "inode",
-)
-TCP6_TABLE_HEADER = (
-    "sl",
-    "local_address",
-    "remote_address",
-    "st",
-    "tx_queue",
-    "rx_queue",
-    "tr",
-    "tm->when",
-    "retrnsmt",
-    "uid",
-    "timeout",
-    "inode",
-)
-TCP_TABLE_HEADERS = {
-    "ipv4": TCP4_TABLE_HEADER,
-    "ipv6": TCP6_TABLE_HEADER,
-}
+
+# Linux UAPI (netlink.h, sock_diag.h, inet_diag.h). Match src/local_control.rs.
+NETLINK_SOCK_DIAG = 4
+SOCK_DIAG_BY_FAMILY = 20
+TCP_FAMILIES = {"ipv4": 2, "ipv6": 10}
+TCP_LISTEN_STATE = 10
+TCP_DIAG_SEQUENCE = 1
+MAX_TCP_DIAG_DATAGRAM_BYTES = 32 * 1024
+MAX_TCP_DIAG_ROWS = 4096
+NETLINK_HEADER = struct.Struct("=IHHII")
+NLM_F_REQUEST = 1
+NLM_F_DUMP = 0x300
+NLM_F_MULTI = 2
+NLM_F_DUMP_INTR = 16
+NLMSG_ERROR = 2
+NLMSG_DONE = 3
+NLMSG_OVERRUN = 4
+
 UNIX_TABLE_HEADER = (
     b"Num",
     b"RefCount",
@@ -120,9 +109,7 @@ SCHEMA4_PROBE_RESULTS = {
     "unavailable",
 }
 SCHEMA4_REVIEWED_OS_ID = "ubuntu"
-SCHEMA4_REVIEWED_OS_VERSION_ID = "24.04"
-MIN_REVIEWED_UBUNTU_LTS_YEAR = 24
-MAX_REVIEWED_UBUNTU_LTS_YEAR = 40
+MAX_OS_RELEASE_BYTES = 4096
 SCHEMA4_REVIEWED_ARCHITECTURE = "x86_64"
 SCHEMA4_REVIEWED_RUNNER_PRINCIPAL = "runner"
 SCHEMA4_REVIEWED_RUNNER_GROUPS = frozenset(
@@ -233,53 +220,35 @@ DERIVED_UNAVAILABLE_REASONS = {
 
 UNREVIEWED_EXECUTABLE_PATH = "unreviewed_executable_path"
 UNREVIEWED_CGROUP = "unreviewed_cgroup"
-SNAPD_RULE_PATH = pathlib.Path(__file__).resolve().parents[2] / "src/hosted_runner/snapd_activation.json"
-SNAPD_ACTIVATION = json.loads(SNAPD_RULE_PATH.read_text(encoding="utf-8"))
-SYSTEMD_EXECUTABLE = "/usr/lib/systemd/systemd"
-SNAPD_EXECUTABLE = SNAPD_ACTIVATION["executable"]
-SNAPD_SOCKET_NAMES = frozenset(SNAPD_ACTIVATION["socket_name_sha256"])
+HOST_RULES = pathlib.Path(__file__).resolve().parents[2] / "src/hosted_runner"
+UBUNTU_LAYOUTS = json.loads((HOST_RULES / "ubuntu_releases.json").read_text(encoding="utf-8"))
+SERVICE_RULES = json.loads((HOST_RULES / "service_fingerprints.json").read_text(encoding="utf-8"))
+COMMON_SERVICES = SERVICE_RULES["common"]
+SYSTEMD_EXECUTABLE = COMMON_SERVICES["systemd"]["executable"]
+SYSTEMD_CGROUP = COMMON_SERVICES["systemd"]["cgroup"]
+REVIEWED_EXECUTABLE_PATHS = frozenset(service["executable"] for service in COMMON_SERVICES.values())
+
+# An activation daemon is only recognized on its own filesystem stream.
+SNAPD_EXECUTABLE = SERVICE_RULES["snapd"]["executable"]
+SNAPD_SOCKET_NAMES = frozenset(SERVICE_RULES["sockets"]["snapd"])
 ACPID_SOCKET_PATH = "/run/acpid.socket"
-ACPID_SOCKET_NAME = hashlib.sha256(b"fence-unix-name-v1\0" + ACPID_SOCKET_PATH.encode()).hexdigest()
-ACPID_EXECUTABLE = "/usr/sbin/acpid"
-ACPID_CGROUP = "/system.slice/acpid.service"
+ACPID_SOCKET_NAME = SERVICE_RULES["sockets"]["acpid"]
+ACPID_EXECUTABLE = SERVICE_RULES["acpid"]["executable"]
+ACPID_CGROUP = SERVICE_RULES["acpid"]["cgroup"]
+UUIDD_SOCKET_NAME = SERVICE_RULES["sockets"]["uuidd"]
+UUIDD = (SERVICE_RULES["uuidd"]["executable"], SERVICE_RULES["uuidd"]["cgroup"])
 SOCKET_DAEMONS = {
-    **dict.fromkeys(SNAPD_SOCKET_NAMES, (SNAPD_EXECUTABLE, SNAPD_ACTIVATION["cgroup"])),
+    **dict.fromkeys(SNAPD_SOCKET_NAMES, (SNAPD_EXECUTABLE, SERVICE_RULES["snapd"]["cgroup"])),
     ACPID_SOCKET_NAME: (ACPID_EXECUTABLE, ACPID_CGROUP),
+    UUIDD_SOCKET_NAME: UUIDD,
 }
+UBUNTU26_MANAGER_PATH = b"/run/systemd/io.systemd.Manager"
 UBUNTU26_ROOT_SERVICES = {
-    "/usr/lib/systemd/systemd-logind": "/system.slice/systemd-logind.service",
-    "/usr/sbin/sshd": "/system.slice/ssh.service",
+    SERVICE_RULES[name]["executable"]: SERVICE_RULES[name]["cgroup"] for name in ("logind", "sshd")
 }
 UBUNTU26_SERVICE_PATHS_BY_DIGEST = {
     hashlib.sha256(b"fence-executable-path-v1\0" + os.fsencode(path)).hexdigest(): path
     for path in UBUNTU26_ROOT_SERVICES
-}
-REVIEWED_EXECUTABLE_PATHS = frozenset(
-    {
-        "/usr/bin/containerd",
-        "/usr/bin/dbus-daemon",
-        "/usr/bin/dockerd",
-        "/usr/lib/systemd/systemd",
-        "/usr/lib/systemd/systemd-journald",
-        "/usr/lib/systemd/systemd-networkd",
-        "/usr/lib/systemd/systemd-resolved",
-        "/usr/lib/systemd/systemd-udevd",
-        "/usr/sbin/multipathd",
-    }
-)
-REVIEWED_CGROUPS = {
-    "/",
-    "/init.scope",
-    "/system.slice/containerd.service",
-    "/system.slice/dbus.service",
-    "/system.slice/docker.service",
-    "/system.slice/multipathd.service",
-    "/system.slice/systemd-journald.service",
-    "/system.slice/systemd-networkd.service",
-    "/system.slice/systemd-resolved.service",
-    "/system.slice/systemd-udevd.service",
-    "/system.slice/walinuxagent.service",
-    "/azure.slice/walinuxagent.service",
 }
 
 
@@ -317,16 +286,51 @@ def sudo_policy_sha256(name, contents):
 
 
 def supported_ubuntu_lts_version(value):
-    if not isinstance(value, str):
-        return False
-    match = re.fullmatch(r"([0-9]{2})\.04", value)
-    if match is None:
-        return False
-    year = int(match.group(1))
-    return (
-        MIN_REVIEWED_UBUNTU_LTS_YEAR <= year <= MAX_REVIEWED_UBUNTU_LTS_YEAR
-        and year % 2 == 0
+    return isinstance(value, str) and UBUNTU_LAYOUTS.get(value) in ("base", "ubuntu26")
+
+
+def reviewed_ubuntu_version(contents):
+    if len(contents) > MAX_OS_RELEASE_BYTES:
+        return None
+    try:
+        text = contents.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    fields = {}
+    for line in text.replace("\r\n", "\n").split("\n"):
+        key, separator, value = line.partition("=")
+        if not separator or key not in ("ID", "VERSION_ID"):
+            continue
+        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+            value = value[1:-1]
+        if '"' in value or key in fields:
+            return None
+        fields[key] = value
+    version = fields.get("VERSION_ID")
+    if fields.get("ID") == SCHEMA4_REVIEWED_OS_ID and supported_ubuntu_lts_version(version):
+        return version
+    return None
+
+
+def matches_ubuntu_runner(version, requested_runner):
+    return supported_ubuntu_lts_version(version) and requested_runner in (
+        None, "ubuntu-latest", f"ubuntu-{version}"
     )
+
+
+def read_ubuntu_version(requested_runner=None):
+    try:
+        system = reviewed_ubuntu_version(_bounded_read("/usr/lib/os-release", MAX_OS_RELEASE_BYTES))
+        host = reviewed_ubuntu_version(_bounded_read("/etc/os-release", MAX_OS_RELEASE_BYTES))
+    except (OSError, ValueError):
+        raise SystemExit("could not read the Ubuntu release") from None
+    if (
+        system != host
+        or platform.machine() != SCHEMA4_REVIEWED_ARCHITECTURE
+        or not matches_ubuntu_runner(system, requested_runner)
+    ):
+        raise SystemExit("unsupported or inconsistent Ubuntu runner identity")
+    return system
 
 
 def public_host_identity(value, reviewed, unreviewed):
@@ -524,7 +528,7 @@ def _reviewed_executable_path(path):
 def reviewed_cgroup(value):
     if not isinstance(value, str):
         return False
-    if value in REVIEWED_CGROUPS:
+    if value in ("/", SYSTEMD_CGROUP):
         return True
     for prefix in ("/system.slice/", "/azure.slice/"):
         if value.startswith(prefix):
@@ -574,7 +578,7 @@ def _process_start_time(process_root):
 
 
 def _socket_owner_executable(target, pid, live):
-    if target not in (SNAPD_EXECUTABLE, ACPID_EXECUTABLE) and not (
+    if target not in (SNAPD_EXECUTABLE, ACPID_EXECUTABLE, UUIDD[0]) and not (
         pid == "1" and target == SYSTEMD_EXECUTABLE
     ):
         return None
@@ -814,11 +818,15 @@ def _scan_process_owners(proc_root, relevant_listener_inodes, ubuntu26=False, da
             complete = identity_complete
             if inode in daemon_inodes:
                 verified = before["_socket_owner_executable"]
-                is_daemon = (verified, before_cgroup[0]) == daemon_inodes[inode]
-                is_manager = verified == SYSTEMD_EXECUTABLE and before_cgroup[0] == "/init.scope"
-                complete = before["uid"] == 0 and cgroup_reviewed and (is_manager or is_daemon)
+                candidate = {**identity, "canonical_executable": verified}
+                is_daemon = _socket_daemon_owner(candidate, daemon_inodes[inode])
+                is_manager = (
+                    before["uid"] == 0 and verified == SYSTEMD_EXECUTABLE
+                    and before_cgroup[0] == SYSTEMD_CGROUP
+                )
+                complete = cgroup_reviewed and (is_manager or is_daemon)
                 if complete and is_daemon:
-                    socket_identity = {**identity, "canonical_executable": verified}
+                    socket_identity = candidate
             key = _owner_key(socket_identity)
             owner = owners.setdefault(inode, {}).setdefault(
                 key,
@@ -977,7 +985,7 @@ def _socket_daemon_owner(owner, daemon):
         owner["canonical_executable"] == executable
         and owner["executable_basename"] == os.path.basename(executable)
         and owner["unified_cgroup"] == cgroup
-        and owner["uid"] == 0
+        and (1 <= owner["uid"] < 1000 if daemon == UUIDD else owner["uid"] == 0)
     )
 
 
@@ -990,7 +998,7 @@ def _unix_owners_reviewed(listener):
         owner for owner in owners
         if owner["canonical_executable"] == SYSTEMD_EXECUTABLE
         and owner["executable_basename"] == "systemd" and owner["uid"] == 0
-        and owner["unified_cgroup"] == "/init.scope" and owner["processes"] == 1
+        and owner["unified_cgroup"] == SYSTEMD_CGROUP and owner["processes"] == 1
     ]
     daemons = [owner for owner in owners if _socket_daemon_owner(owner, daemon)]
     return (
@@ -1072,30 +1080,10 @@ def parse_unix_table(contents):
     return listeners, malformed
 
 
-def _decode_proc_address(value, family):
-    raw = bytes.fromhex(value)
-    if family == "ipv4":
-        if len(raw) != 4:
-            raise ValueError("invalid IPv4 address")
-        return ipaddress.IPv4Address(raw[::-1])
-    if len(raw) != 16:
-        raise ValueError("invalid IPv6 address")
-    reordered = b"".join(raw[index : index + 4][::-1] for index in range(0, 16, 4))
-    return ipaddress.IPv6Address(reordered)
-
-
-def _decode_proc_endpoint(value, family):
-    address_hex, port_hex = value.split(":", 1)
-    if re.fullmatch(r"[0-9A-Fa-f]{1,4}", port_hex) is None:
-        raise ValueError("invalid proc endpoint port")
-    address = _decode_proc_address(address_hex, family)
-    port = int(port_hex, 16)
-    if port > 65535:
-        raise ValueError("invalid proc endpoint port")
-    return address, port
-
-
 def _bind_class(address):
+    # Match Rust's native IPv6 classification even for IPv4-mapped addresses.
+    if address.version == 6 and address.ipv4_mapped is not None:
+        return "other_local"
     if address.is_unspecified:
         return "wildcard"
     if address.is_loopback:
@@ -1103,78 +1091,115 @@ def _bind_class(address):
     return "other_local"
 
 
-def parse_tcp_table(contents, family):
-    listeners = []
-    malformed = 0
-    if family not in TCP_TABLE_HEADERS:
-        raise ValueError("TCP table family is invalid")
-    lines = contents.decode("ascii", errors="strict").splitlines()
-    if not lines or tuple(lines[0].split()) != TCP_TABLE_HEADERS[family]:
-        raise ValueError("TCP table header is invalid")
-    for line in lines[1:]:
-        fields = line.split()
-        if len(fields) < 10:
-            malformed += 1
-            continue
-        try:
-            if (
-                re.fullmatch(r"[0-9]{1,10}:", fields[0]) is None
-                or re.fullmatch(r"[0-9A-Fa-f]{2}", fields[3]) is None
-                or re.fullmatch(
-                    r"[0-9A-Fa-f]{1,8}:[0-9A-Fa-f]{1,8}", fields[4]
-                )
-                is None
-                or re.fullmatch(
-                    r"[0-9A-Fa-f]{1,2}:[0-9A-Fa-f]{1,8}", fields[5]
-                )
-                is None
-                or re.fullmatch(r"[0-9A-Fa-f]{1,8}", fields[6]) is None
-                or re.fullmatch(r"[0-9]{1,20}", fields[7]) is None
-                or re.fullmatch(r"[0-9]{1,20}", fields[8]) is None
-                or re.fullmatch(r"[0-9]{1,20}", fields[9]) is None
-            ):
-                raise ValueError("invalid TCP row prefix")
-            address, port = _decode_proc_endpoint(fields[1], family)
-            _decode_proc_endpoint(fields[2], family)
-            uid = int(fields[7], 10)
-            inode = int(fields[9], 10)
-        except (ValueError, IndexError):
-            malformed += 1
-            continue
-        if fields[3].upper() != "0A":
-            continue
-        listeners.append(
-            {
-                "family": family,
-                "bind_class": _bind_class(address),
-                "port": port,
-                "inode": inode,
-                "socket_uid": uid,
-            }
-        )
-    return listeners, malformed
+def _tcp_diag_request(family, port_id):
+    # nlmsghdr + inet_diag_req_v2. Request only TCP_LISTEN, with no address,
+    # port or owner filter. Each socket carries exactly one dump.
+    return struct.pack(
+        "=IHHIIBB2xI40x8s",
+        72, SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, TCP_DIAG_SEQUENCE,
+        port_id, TCP_FAMILIES[family], socket.IPPROTO_TCP, 1 << TCP_LISTEN_STATE,
+        b"\xff" * 8,  # INET_DIAG_NOCOOKIE
+    )
 
 
-def _filesystem_socket_state(raw_name, runner_access):
+def _parse_tcp_diag_datagram(data, family, port_id, rows):
+    if not data:
+        raise ValueError("empty diagnostic datagram")
+    while data:
+        if len(data) < NETLINK_HEADER.size:
+            raise ValueError("short diagnostic header")
+        length, kind, flags, sequence, recipient = NETLINK_HEADER.unpack_from(data)
+        aligned = (length + 3) & ~3
+        if (length < NETLINK_HEADER.size or aligned > len(data)
+                or sequence != TCP_DIAG_SEQUENCE or recipient != port_id):
+            raise ValueError("invalid diagnostic header")
+        payload, data = data[NETLINK_HEADER.size:length], data[aligned:]
+        if kind == NLMSG_ERROR and len(payload) < 20:
+            raise ValueError("short diagnostic error")
+        if flags & NLM_F_DUMP_INTR or kind in (NLMSG_ERROR, NLMSG_OVERRUN):
+            raise OSError("incomplete diagnostic dump")
+        if not flags & NLM_F_MULTI:
+            raise ValueError("missing multipart flag")
+        if kind == NLMSG_DONE:
+            if payload != bytes(4) or data:
+                raise ValueError("invalid diagnostic completion")
+            return True
+        if kind != SOCK_DIAG_BY_FAMILY:
+            raise OSError("unexpected diagnostic message")
+        if len(rows) >= MAX_TCP_DIAG_ROWS:
+            raise OverflowError("TCP listener count exceeded")
+        # inet_diag_msg, possibly followed by optional attributes.
+        if len(payload) < 72 or payload[0] != TCP_FAMILIES[family] or payload[1] != TCP_LISTEN_STATE:
+            raise ValueError("invalid TCP listener")
+        address = ipaddress.ip_address(payload[8:12] if family == "ipv4" else payload[8:24])
+        uid, inode = struct.unpack_from("=II", payload, 64)
+        rows.append({
+            "family": family,
+            "bind_class": _bind_class(address),
+            "port": int.from_bytes(payload[4:6], "big"),
+            "inode": inode,
+            "socket_uid": uid,
+        })
+    return False
+
+
+def _read_tcp_listeners(family, deadline):
+    if not hasattr(socket, "AF_NETLINK"):
+        raise OSError("socket diagnostics unavailable")
+    kernel = (0, 0)
+    rows = []
+    remaining = MAX_PROC_NET_TABLE_BYTES
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG) as sock:
+        sock.bind((0, 0))
+        port_id = sock.getsockname()[0]
+        request = _tcp_diag_request(family, port_id)
+        sock.setblocking(False)
+        if sock.sendto(request, kernel) != len(request):
+            raise OSError("short diagnostic request")
+        while True:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise TimeoutError("TCP listener deadline exceeded")
+            sock.settimeout(timeout)
+            data, ancillary, flags, sender = sock.recvmsg(MAX_TCP_DIAG_DATAGRAM_BYTES)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("TCP listener deadline exceeded")
+            if sender != kernel or ancillary or flags & socket.MSG_CTRUNC:
+                raise ValueError("invalid diagnostic datagram")
+            remaining -= len(data)
+            if flags & socket.MSG_TRUNC or remaining < 0:
+                raise OverflowError("TCP listener dump exceeded byte limit")
+            if _parse_tcp_diag_datagram(data, family, port_id, rows):
+                return rows
+
+
+def _filesystem_socket_identity(raw_name):
     if not raw_name.startswith(b"/"):
-        return "unknown", "unavailable"
+        return "unavailable"
     try:
         metadata = os.stat(raw_name, follow_symlinks=False)
     except FileNotFoundError:
-        return "unknown", "absent_unreachable"
+        return "absent"
     except (OSError, ValueError):
-        return "unknown", "unavailable"
+        return "unavailable"
     if not stat.S_ISSOCK(metadata.st_mode):
-        return "unknown", "not_socket"
-    owner_class = "root" if metadata.st_uid == 0 else "nonroot"
-    if runner_access is None:
-        return owner_class, "unavailable"
+        return "not_socket"
+    return "root" if metadata.st_uid == 0 else "nonroot"
+
+
+def _filesystem_socket_access(raw_name, identity, runner_access):
+    if identity == "absent":
+        return "absent_unreachable"
+    if identity == "not_socket":
+        return "not_socket"
+    if identity not in {"root", "nonroot"} or runner_access is None:
+        return "unavailable"
     accessible = runner_access(raw_name)
     if accessible is True:
-        return owner_class, "reachable"
+        return "reachable"
     if accessible is False:
-        return owner_class, "unreachable"
-    return owner_class, "unavailable"
+        return "unreachable"
+    return "unavailable"
 
 
 def _read_listener_tables(proc_root):
@@ -1190,23 +1215,29 @@ def _read_listener_tables(proc_root):
         unix_rows = []
 
     tcp_rows = []
-    for filename, family in (("tcp", "ipv4"), ("tcp6", "ipv6")):
+    seen_inodes = {row["inode"] for row in unix_rows}
+    bounds = set()
+    deadline = time.monotonic() + 1
+    for family in TCP_FAMILIES:
         try:
-            rows, malformed = parse_tcp_table(
-                _bounded_read(proc_root / f"net/{filename}", MAX_PROC_NET_TABLE_BYTES),
-                family,
-            )
-            malformed_rows += malformed
+            rows = _read_tcp_listeners(family, deadline)
+            for row in rows:
+                if not row["inode"] or row["inode"] in seen_inodes:
+                    raise ValueError("invalid TCP listener identity")
+                seen_inodes.add(row["inode"])
             tcp_rows.extend(rows)
-        except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError):
+        except OverflowError:
+            bounds.add("tcp_listeners")
+        except (OSError, ValueError) as error:
+            malformed_rows += int(isinstance(error, ValueError))
             unavailable.add(f"{family}_table")
-    return unix_rows, tcp_rows, malformed_rows, unavailable
+    return unix_rows, tcp_rows, malformed_rows, unavailable, bounds
 
 
 def _collect_snapshot(
     proc_root=pathlib.Path("/proc"), filesystem_socket_access=None, ubuntu26=False
 ):
-    unix_rows, tcp_rows, malformed_rows, table_unavailable = _read_listener_tables(
+    unix_rows, tcp_rows, malformed_rows, table_unavailable, table_bounds = _read_listener_tables(
         proc_root
     )
     relevant_listener_inodes = {
@@ -1227,6 +1258,7 @@ def _collect_snapshot(
         _,
         _,
     ) = _scan_process_owners(proc_root, relevant_listener_inodes, ubuntu26, daemon_inodes)
+    bounds.update(table_bounds)
     unavailable = set(table_unavailable) | set(process_unavailable)
 
     unix_listeners = []
@@ -1234,6 +1266,7 @@ def _collect_snapshot(
     unresolved_unix_private = []
     unresolved_unix = 0
     inaccessible_root_filesystem = 0
+    filesystem_candidates = 0
     for row in unix_rows:
         row_owners, owners_truncated = _bounded_owners(
             owners, row["inode"], bounds
@@ -1279,50 +1312,40 @@ def _collect_snapshot(
         if row["name_kind"] == "unnamed":
             continue
 
-        file_owner_class, access_state = _filesystem_socket_state(
-            row["raw_name"], filesystem_socket_access
+        # Match the native agent's selection before probing as the runner.
+        identity = _filesystem_socket_identity(row["raw_name"])
+        retained = row["name_sha256"] == ACPID_SOCKET_NAME or (
+            ubuntu26 and row["raw_name"] == UBUNTU26_MANAGER_PATH
         )
-        root_identity = (
-            has_root_owner
-            or row["inode"] in unresolved_root_inodes
-            or file_owner_class == "root"
-        )
+        possible_root = has_root_owner or row["inode"] in unresolved_root_inodes
+        if not retained and not possible_root and identity in {"nonroot", "absent"}:
+            continue
+        if filesystem_candidates >= MAX_UNIX_LISTENERS:
+            bounds.add("unix_listeners")
+            continue
+        filesystem_candidates += 1
+
+        if retained and identity != "root":
+            access_state = "unavailable"
+        else:
+            access_state = _filesystem_socket_access(row["raw_name"], identity, filesystem_socket_access)
+        if access_state == "reachable":
+            unix_listeners.append(_reported_unix_listener(row, row_owners, ownership_complete))
+            continue
+        excluded = _excluded_unix_listener(row, row_owners, ownership_complete, access_state, True)
         if access_state in {"unreachable", "absent_unreachable"}:
-            unreachable_unix.append(
-                _excluded_unix_listener(
-                    row,
-                    row_owners,
-                    ownership_complete,
-                    access_state,
-                    root_identity,
-                )
-            )
-            if root_identity:
-                inaccessible_root_filesystem += 1
-            continue
-        if access_state != "reachable":
+            unreachable_unix.append(excluded)
+            inaccessible_root_filesystem += 1
+        else:
             unresolved_unix += 1
-            unresolved_unix_private.append(
-                _excluded_unix_listener(
-                    row,
-                    row_owners,
-                    ownership_complete,
-                    access_state,
-                    root_identity,
-                )
-            )
-            continue
-        if not root_identity:
-            continue
-        unix_listeners.append(
-            _reported_unix_listener(row, row_owners, ownership_complete)
-        )
+            unresolved_unix_private.append(excluded)
     unreachable_unix.sort(key=_excluded_unix_sort_key)
     unresolved_unix_private.sort(key=_excluded_unix_sort_key)
     _check_snapd_owner_pins(unix_listeners)
-    acpi = [row for row in unix_listeners if row["name_sha256"] == ACPID_SOCKET_NAME]
-    for row in acpi:
-        row["ownership_complete"] &= len(acpi) == 1 and _unix_owners_reviewed(row)
+    for name in (ACPID_SOCKET_NAME, UUIDD_SOCKET_NAME):
+        listeners = [row for row in unix_listeners if row["name_sha256"] == name]
+        for row in listeners:
+            row["ownership_complete"] &= len(listeners) == 1 and _unix_owners_reviewed(row)
     unix_listeners.sort(
         key=lambda item: (
             item["socket_type"],
@@ -1502,18 +1525,7 @@ def _aggregate_listeners(listeners, public_fields, sort_key):
     return sorted(aggregated.values(), key=sort_key)
 
 
-def _summarize_public_snapshot(snapshot):
-    unavailable = set(snapshot["unavailable_inputs"])
-    if snapshot["malformed_row_count"]:
-        unavailable.add("malformed_rows")
-    reachability_failures = {"proc", "unix_table", "malformed_rows"}
-    reachability_complete = (
-        snapshot["unresolved_unix_listener_count"] == 0
-        and unavailable.isdisjoint(reachability_failures)
-    )
-    if not reachability_complete:
-        unavailable.add("unix_reachability")
-    ownership_failures = ACQUISITION_UNAVAILABLE_REASONS | {"malformed_rows"}
+def _observed_owners_complete(snapshot):
     identities_reviewed = all(
         _owner_identity_reviewed(process)
         for process in snapshot["root_container_processes"]
@@ -1528,10 +1540,8 @@ def _summarize_public_snapshot(snapshot):
         listener["name_sha256"] for listener in snapshot["unix_listeners"]
         if listener["name_sha256"] in SOCKET_DAEMONS
     ]
-    ownership_complete = (
-        reachability_complete
-        and unavailable.isdisjoint(ownership_failures)
-        and identities_reviewed
+    return (
+        identities_reviewed
         and len(set(daemon_names)) == len(daemon_names)
         and all(
             listener["ownership_complete"]
@@ -1540,6 +1550,25 @@ def _summarize_public_snapshot(snapshot):
                 *snapshot["tcp_listeners"],
             ]
         )
+    )
+
+
+def _summarize_public_snapshot(snapshot):
+    unavailable = set(snapshot["unavailable_inputs"])
+    if snapshot["malformed_row_count"]:
+        unavailable.add("malformed_rows")
+    reachability_failures = {"proc", "unix_table", "malformed_rows"}
+    reachability_complete = (
+        snapshot["unresolved_unix_listener_count"] == 0
+        and unavailable.isdisjoint(reachability_failures)
+    )
+    if not reachability_complete:
+        unavailable.add("unix_reachability")
+    ownership_failures = ACQUISITION_UNAVAILABLE_REASONS | {"malformed_rows"}
+    ownership_complete = (
+        reachability_complete
+        and unavailable.isdisjoint(ownership_failures)
+        and _observed_owners_complete(snapshot)
     )
     if not ownership_complete:
         unavailable.add("socket_ownership")
@@ -1691,6 +1720,17 @@ def observe_local_control_inventory(
             first
         ) == _security_relevant_private_stability_key(second):
             public = _public_snapshot(second)
+            # Retry only a failed TCP read within the existing pair budget.
+            # An incomplete owner, malformed row or exceeded bound stays fatal.
+            if (
+                attempt < STABILITY_ATTEMPTS
+                and second["_unavailable_inputs"]
+                and set(second["_unavailable_inputs"]) <= {"ipv4_table", "ipv6_table"}
+                and not public["bounds_exceeded"]
+                and public["reachability_complete"]
+                and _observed_owners_complete(public)
+            ):
+                continue
             status = {
                 "within_bounds": "stable",
                 "bounds_exceeded": "bounds_exceeded",
@@ -2197,8 +2237,11 @@ def validate_schema4_observation(observation):
     host = observation["host"]
     validate_local_control_inventory(
         observation["local_control_inventory"],
-        ubuntu26=(host["os_id"], host["os_version_id"], host["architecture"])
-        == ("ubuntu", "26.04", "x86_64"),
+        ubuntu26=(
+            host["os_id"] == SCHEMA4_REVIEWED_OS_ID
+            and host["architecture"] == SCHEMA4_REVIEWED_ARCHITECTURE
+            and UBUNTU_LAYOUTS.get(host["os_version_id"]) == "ubuntu26"
+        ),
     )
     encoded = json.dumps(observation, sort_keys=True, separators=(",", ":")).encode()
     if len(encoded) > MAX_SCHEMA4_OUTPUT_BYTES:
@@ -2524,10 +2567,6 @@ def validate_local_control_inventory(inventory, ubuntu26=False):
 
 
 class HostObservationTests(unittest.TestCase):
-    @staticmethod
-    def _tcp_header(family="ipv4"):
-        return (" ".join(TCP_TABLE_HEADERS[family]) + "\n").encode()
-
     def test_every_sudo_source_digest_covers_its_complete_contents(self):
         first = b"# generated by image tooling\nrunner ALL=(ALL) NOPASSWD:ALL\n"
         second = b"# generated later\nrunner ALL=(ALL) NOPASSWD:ALL\n"
@@ -2536,13 +2575,55 @@ class HostObservationTests(unittest.TestCase):
                 self.assertEqual(sudo_policy_sha256(name, first), hashlib.sha256(first).hexdigest())
                 self.assertNotEqual(sudo_policy_sha256(name, first), sudo_policy_sha256(name, second))
 
-    def test_only_bounded_even_year_ubuntu_lts_versions_are_supported(self):
-        for version in ("24.04", "26.04", "40.04"):
-            with self.subTest(version=version):
-                self.assertTrue(supported_ubuntu_lts_version(version))
+    def test_release_identity_agrees_with_fence(self):
+        fixtures = pathlib.Path(__file__).resolve().parents[2] / "tests/fixtures/ubuntu-os-release.json"
+        for case in json.loads(fixtures.read_text(encoding="utf-8")):
+            with self.subTest(contents=case["contents"]):
+                self.assertEqual(reviewed_ubuntu_version(case["contents"].encode()), case["version"])
+
+    def test_only_reviewed_lts_versions_select_a_layout(self):
+        expected = {f"{year}.04": "base" for year in range(24, 41, 2)}
+        expected["26.04"] = "ubuntu26"
+        self.assertEqual(UBUNTU_LAYOUTS, expected)
         for version in ("22.04", "25.04", "42.04", "24.10", "024.04", "24.04.1", None):
             with self.subTest(version=version):
                 self.assertFalse(supported_ubuntu_lts_version(version))
+
+    def test_observer_requires_matching_release_files_and_runner(self):
+        base = b"ID=ubuntu\nVERSION_ID=24.04\n"
+        newer = b'VERSION_ID="26.04"\nID=ubuntu\n'
+
+        def read(system, host, label=None, arch="x86_64"):
+            with mock.patch.object(platform, "machine", return_value=arch), mock.patch.object(
+                os.sys.modules[__name__], "_bounded_read", side_effect=[system, host]
+            ) as files:
+                result = read_ubuntu_version(label)
+                self.assertEqual(files.call_args_list, [
+                    mock.call("/usr/lib/os-release", MAX_OS_RELEASE_BYTES),
+                    mock.call("/etc/os-release", MAX_OS_RELEASE_BYTES),
+                ])
+                return result
+
+        for data, version in ((base, "24.04"), (newer, "26.04")):
+            for label in (None, "ubuntu-latest", f"ubuntu-{version}"):
+                self.assertEqual(read(data, data, label), version)
+        for args in (
+            (base, newer),
+            (base, base.replace(b"24.04", b"28.04")),
+            (base, base, "ubuntu-26.04"),
+            (newer, newer, "ubuntu-24.04"),
+            (base, base, "ubuntu-latest", "aarch64"),
+            (b"", b""),
+            (base, base + b"ID=ubuntu\n"),
+            (base + b"#\xff", base),
+            (base, base + b"#" * MAX_OS_RELEASE_BYTES),
+            (PermissionError("private"), base),
+            (newer, ValueError("private")),
+        ):
+            with self.subTest(args=args):
+                with self.assertRaises(SystemExit) as failure:
+                    read(*args)
+                self.assertNotIn("private", str(failure.exception))
 
     @staticmethod
     def _private_owner(
@@ -2634,6 +2715,9 @@ class HostObservationTests(unittest.TestCase):
         self.assertEqual(inventory_diagnostic(observe()),
             "attempts=1; unavailable=socket_ownership; bounds=none; "
             "inventory_detail=tcp/no_owner_observed; tcp_owner_hint=unknown")
+        snapshot["_unavailable_inputs"] = ["ipv6_table"]
+        partial = observe()
+        self.assertEqual((partial["status"], partial["attempts"]), ("unavailable", 1))
         snapshot["_unavailable_inputs"] = ["process_identity_drift"]
         self.assertEqual(inventory_diagnostic(observe()),
             "attempts=1; unavailable=process_identity_drift,socket_ownership; bounds=none")
@@ -2674,26 +2758,11 @@ class HostObservationTests(unittest.TestCase):
             "acpi/no_owner_observed,container/identity_not_reviewed,snap/no_owner_observed,unix/no_owner_observed")
 
     def _collect_tcp(self, scan, socket_uid=0):
-        tcp = self._tcp_header() + (
-            "0: 0100007F:1F90 00000000:0000 0A "
-            "00000000:00000000 00:00000000 00000000 "
-            f"{socket_uid} 0 42\n"
-        ).encode()
-        unix = b"Num RefCount Protocol Flags Type St Inode Path\n"
-
-        def bounded_read(path, _maximum):
-            name = pathlib.Path(path).name
-            if name == "tcp":
-                return tcp
-            if name == "tcp6":
-                return self._tcp_header("ipv6")
-            return unix
-
-        with mock.patch.object(
-            os.sys.modules[__name__], "_scan_process_owners", return_value=scan
-        ), mock.patch.object(
-            os.sys.modules[__name__], "_bounded_read", side_effect=bounded_read
-        ):
+        row = {"family": "ipv4", "bind_class": "loopback", "port": 8080,
+               "socket_uid": socket_uid, "inode": 42}
+        helper = os.sys.modules[__name__]
+        with mock.patch.object(helper, "_scan_process_owners", return_value=scan), \
+             mock.patch.object(helper, "_read_listener_tables", return_value=([], [row], 0, set(), set())):
             return _collect_snapshot(pathlib.Path("/proc"))
 
     @staticmethod
@@ -2742,47 +2811,139 @@ class HostObservationTests(unittest.TestCase):
         )
         self.assertEqual(malformed, 1)
 
-    def test_tcp_parser_validates_header_rows_and_socket_uid(self):
-        table = self._tcp_header() + (
-            b"0: 0100007F:1F90 00000000:0000 0A "
-            b"00000000:00000000 00:00000000 00000000 1001 0 42\n"
-            b"1: truncated 0 0A\n"
-            b"2: malformed 00000000:0000 01 "
-            b"00000000:00000000 00:00000000 00000000 1001 0 43\n"
-            b"3: 0100007F:1F91 invalid-remote 0A "
-            b"00000000:00000000 00:00000000 00000000 1001 0 44\n"
-            b"4: 0100007F:1F92 00000000:0000 0A "
-            b"invalid-queue 00:00000000 00000000 1001 0 45\n"
-            b"BAD: 0100007F:1F93 00000000:0000 0A "
-            b"00000000:00000000 00:00000000 00000000 1001 0 46\n"
-        )
-        rows, malformed = parse_tcp_table(table, "ipv4")
-        self.assertEqual(malformed, 5)
-        self.assertEqual(
-            rows,
-            [
-                {
-                    "family": "ipv4",
-                    "bind_class": "loopback",
-                    "port": 8080,
-                    "inode": 42,
-                    "socket_uid": 1001,
-                }
-            ],
-        )
-        with self.assertRaises(ValueError):
-            parse_tcp_table(table.split(b"\n", 1)[1], "ipv4")
-        ipv6, malformed = parse_tcp_table(
-            self._tcp_header("ipv6")
-            + b"0: 00000000000000000000000000000000:01BB "
-            + b"00000000000000000000000000000000:0000 0A "
-            + b"00000000:00000000 00:00000000 00000000 0 0 43\n",
-            "ipv6",
-        )
-        self.assertEqual(malformed, 0)
-        self.assertEqual((ipv6[0]["bind_class"], ipv6[0]["port"]), ("wildcard", 443))
-        with self.assertRaises(ValueError):
-            parse_tcp_table(self._tcp_header(), "ipv6")
+    @staticmethod
+    def _diag_message(kind, payload, flags=2, sequence=1, port_id=42):
+        return struct.pack("=IHHII", 16 + len(payload), kind, flags, sequence, port_id) + payload
+
+    def _diag_listener(self, case, inode, state=10):
+        payload = bytearray(72)
+        payload[0] = 2 if case["family"] == "ipv4" else 10
+        payload[1] = state
+        struct.pack_into("!H", payload, 4, 8080)
+        address = ipaddress.ip_address(case["address"]).packed
+        payload[8:8 + len(address)] = address
+        struct.pack_into("=II", payload, 64, case["socket_uid"], inode)
+        return self._diag_message(20, payload)
+
+    @staticmethod
+    def _diag_socket(*replies):
+        sock = mock.MagicMock()
+        sock.__enter__.return_value = sock
+        sock.getsockname.return_value = (42, 0)
+        sock.sendto.return_value = 72
+        sock.recvmsg.side_effect = [
+            (reply, [], 0, (0, 0)) if isinstance(reply, bytes) else reply for reply in replies
+        ]
+        return sock
+
+    def test_tcp_dumps_exclude_unrelated_connections_before_applying_bounds(self):
+        fixtures = pathlib.Path(__file__).resolve().parents[2] / "tests/fixtures/tcp-listeners.json"
+        cases = json.loads(fixtures.read_text(encoding="utf-8"))
+        done = self._diag_message(3, bytes(4))
+        sockets = []
+        expected = []
+        for family in ("ipv4", "ipv6"):
+            messages = []
+            for inode, case in enumerate(cases, 1):
+                if case["family"] == family:
+                    messages.append(self._diag_listener(case, inode))
+                    expected.append({
+                        "family": family, "bind_class": case["bind_class"], "port": 8080,
+                        "socket_uid": case["socket_uid"], "inode": inode,
+                    })
+            sockets.append(self._diag_socket(b"".join(messages), done))
+
+        # The all-connections tables can exceed the bound even with very few listeners.
+        def read_table(path, limit):
+            if path.name != "unix":
+                raise ValueError("unrelated connections exceeded the table bound")
+            return b" ".join(UNIX_TABLE_HEADER) + b"\n"
+
+        with mock.patch.object(os.sys.modules[__name__], "_bounded_read", side_effect=read_table), \
+             mock.patch.object(socket, "AF_NETLINK", 16, create=True), \
+             mock.patch.object(socket, "socket", side_effect=sockets):
+            _, rows, malformed, unavailable, bounds = _read_listener_tables(pathlib.Path("/proc"))
+        self.assertEqual((malformed, unavailable, bounds), (0, set(), set()))
+        self.assertEqual(rows, expected)
+        for sock, af in zip(sockets, (2, 10)):
+            request, destination = sock.sendto.call_args.args
+            self.assertEqual(destination, (0, 0))
+            self.assertEqual(struct.unpack_from("=IHHIIBB2xI", request), (72, 20, 0x301, 1, 42, af, 6, 1 << 10))
+            self.assertEqual(request[24:], bytes(40) + b"\xff" * 8)
+
+    def test_tcp_dumps_reject_invalid_or_incomplete_replies_after_a_valid_row(self):
+        case = {"family": "ipv4", "address": "127.0.0.1", "socket_uid": 1001}
+        listener = self._diag_listener(case, 42)
+        done = self._diag_message(3, bytes(4))
+        for error, reply in [
+            (TimeoutError, TimeoutError()),
+            (OSError, self._diag_message(3, bytes(4), flags=2 | 16)),
+            (OSError, self._diag_message(2, bytes(20), flags=0)),
+            (OSError, self._diag_message(4, b"", flags=0)),
+            (ValueError, self._diag_message(3, bytes(4), sequence=2)),
+            (ValueError, self._diag_message(3, bytes(4), port_id=7)),
+            (ValueError, self._diag_message(3, bytes(4), flags=0)),
+            (ValueError, self._diag_message(3, b"\1\0\0\0")),
+            (ValueError, self._diag_message(20, bytes(71))),
+            (ValueError, self._diag_listener(dict(case, family="ipv6", address="::1"), 43)),
+            (ValueError, self._diag_listener(case, 43, state=1)),
+            (ValueError, self._diag_listener(case, 43, state=6)),
+            (ValueError, done[:-1]),
+            (ValueError, done + listener),
+            (ValueError, (done, [], 0, (7, 0))),
+            (OverflowError, (done, [], socket.MSG_TRUNC, (0, 0))),
+        ]:
+            sock = self._diag_socket(listener, reply)
+            with mock.patch.object(socket, "AF_NETLINK", 16, create=True), \
+                 mock.patch.object(socket, "socket", return_value=sock), \
+                 self.assertRaises(error):
+                _read_tcp_listeners("ipv4", time.monotonic() + 1)
+
+    def test_tcp_dumps_share_a_deadline_and_enforce_independent_family_limits(self):
+        helper = os.sys.modules[__name__]
+        case = {"family": "ipv4", "address": "127.0.0.1", "socket_uid": 1001}
+        listener = self._diag_listener(case, 42)
+        done = self._diag_message(3, bytes(4))
+        for limit, maximum, reply in [
+            ("MAX_TCP_DIAG_ROWS", 1, self._diag_listener(case, 43)),
+            ("MAX_PROC_NET_TABLE_BYTES", len(listener), done),
+        ]:
+            sock = self._diag_socket(listener, reply)
+            with mock.patch.object(socket, "AF_NETLINK", 16, create=True), \
+                 mock.patch.object(socket, "socket", return_value=sock), \
+                 mock.patch.object(helper, limit, maximum), self.assertRaises(OverflowError):
+                _read_tcp_listeners("ipv4", time.monotonic() + 1)
+
+        with mock.patch.object(helper, "_bounded_read", return_value=b" ".join(UNIX_TABLE_HEADER)), \
+             mock.patch.object(helper, "_read_tcp_listeners", side_effect=[TimeoutError(), OverflowError()]) as read:
+            _, rows, malformed, unavailable, bounds = _read_listener_tables(pathlib.Path("/proc"))
+        self.assertEqual((rows, malformed, unavailable, bounds), ([], 0, {"ipv4_table"}, {"tcp_listeners"}))
+        self.assertEqual([call.args[0] for call in read.call_args_list], ["ipv4", "ipv6"])
+        self.assertEqual(read.call_args_list[0].args[1], read.call_args_list[1].args[1])
+
+    def test_tcp_dumps_never_publish_partial_or_ambiguous_inventory(self):
+        helper = os.sys.modules[__name__]
+        scan = ({}, set(), set(), [], set(), set(), 1, 0)
+        for reply, status, attempts in [
+            (TimeoutError(), "unavailable", STABILITY_ATTEMPTS),
+            (OverflowError(), "bounds_exceeded", 1),
+            (ValueError(), "unavailable", 1),
+            ([{"inode": 0}], "unavailable", 1),
+            ([{"inode": 42}, {"inode": 42}], "unavailable", 1),
+        ]:
+            with mock.patch.object(helper, "_bounded_read", return_value=b" ".join(UNIX_TABLE_HEADER)), \
+                 mock.patch.object(helper, "_read_tcp_listeners", side_effect=[[], reply]), \
+                 mock.patch.object(helper, "_scan_process_owners", return_value=scan):
+                failed = _collect_snapshot()
+            result = observe_local_control_inventory(sample=lambda: failed, sleeper=lambda _: None)
+            self.assertEqual((result["status"], result["attempts"]), (status, attempts))
+            self.assertEqual(validate_local_control_inventory(result)["snapshot"]["tcp_listeners"], [])
+
+        interrupted = self._private_snapshot(_unavailable_inputs=["ipv4_table"])
+        complete = self._private_snapshot()
+        samples = iter([interrupted, interrupted, complete, complete])
+        result = observe_local_control_inventory(sample=lambda: next(samples), sleeper=lambda _: None)
+        self.assertEqual((result["status"], result["attempts"]), ("stable", 2))
 
     def test_tcp_root_inclusion_and_owner_completeness(self):
         owner = self._private_owner()
@@ -3172,6 +3333,8 @@ class HostObservationTests(unittest.TestCase):
         for path, pid, expected in (
             (SNAPD_EXECUTABLE, "72", SNAPD_EXECUTABLE),
             (ACPID_EXECUTABLE, "72", ACPID_EXECUTABLE),
+            ("/usr/sbin/uuidd", "72", "/usr/sbin/uuidd"),
+            ("/usr/sbin/uuidd (deleted)", "72", None),
             (SYSTEMD_EXECUTABLE, "1", SYSTEMD_EXECUTABLE),
             (SYSTEMD_EXECUTABLE, "2", None),
             (SNAPD_EXECUTABLE + " (deleted)", "72", None),
@@ -3208,7 +3371,7 @@ class HostObservationTests(unittest.TestCase):
         manager = self._private_owner(pin=(1, 50, 1, 2))
         daemon = self._private_owner(
             pin=(72, 100, 1, 3), basename="snapd", executable=SNAPD_EXECUTABLE,
-            cgroup=SNAPD_ACTIVATION["cgroup"],
+            cgroup=SERVICE_RULES["snapd"]["cgroup"],
         )
         snap = [
             {"_socket_inode": 50 + offset, "socket_type": "stream", "name_kind": "filesystem",
@@ -3228,6 +3391,9 @@ class HostObservationTests(unittest.TestCase):
         self.assertNotIn("_process_pins", json.dumps(validate_local_control_inventory(inventory)))
 
     def test_acpi_requires_both_reviewed_owners_on_one_listener(self):
+        import socket_evidence
+
+        self.assertEqual(_unix_name(os.fsencode(socket_evidence.ACPID_SOCKET_PATH))[1], ACPID_SOCKET_NAME)
         manager = self._private_owner(pin=(1, 50, 1, 2))
         daemon = self._private_owner(
             pin=(72, 100, 1, 3), basename="acpid", executable=ACPID_EXECUTABLE,
@@ -3256,6 +3422,62 @@ class HostObservationTests(unittest.TestCase):
         ):
             self.assertFalse(_unix_owners_reviewed({**listener, **changes}))
 
+    def test_live_uuid_activation_requires_verified_owners_on_both_layouts(self):
+        helper = os.sys.modules[__name__]
+        name = b"/run/uuidd/request"
+        row = {"socket_type": "stream", "name_kind": "filesystem", "name_sha256": _unix_name(name)[1],
+               "raw_name": name, "inode": 42}
+        manager = self._process_observation_fixture()
+        manager["_socket_owner_executable"] = SYSTEMD_EXECUTABLE
+        daemon = self._process_observation_fixture(uid=103, basename="uuidd", executable="/usr/sbin/uuidd")
+        daemon["canonical_executable"] = _reviewed_executable_path("/usr/sbin/uuidd")
+
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(helper, "_read_listener_tables", return_value=([row], [], 0, set(), set())), \
+             mock.patch.object(helper, "_filesystem_socket_identity", return_value="root"), \
+             mock.patch.object(helper, "_process_observation", side_effect=lambda p: manager if p.name == "1" else daemon):
+            root = pathlib.Path(directory)
+            for pid, unit in (("1", "/init.scope"), ("72", "/system.slice/uuidd.service")):
+                (root / pid / "fd").mkdir(parents=True)
+                (root / pid / "fd/3").symlink_to("socket:[42]")
+                (root / pid / "cgroup").write_text(f"0::{unit}\n")
+            for verified in (None, "/usr/sbin/uuidd"):
+                daemon["_socket_owner_executable"] = verified
+                for ubuntu26 in (False, True):
+                    inventory = observe_local_control_inventory(
+                        sample=lambda: _collect_snapshot(root, lambda _: True, ubuntu26), sleeper=lambda _: None,
+                    )
+                    snapshot = validate_local_control_inventory(inventory, ubuntu26)["snapshot"]
+                    self.assertEqual(inventory["status"], "stable" if verified else "unavailable")
+                    self.assertEqual(snapshot["ownership_complete"], bool(verified))
+                    self.assertNotIn("_process_pins", json.dumps(snapshot))
+
+    def test_uuid_activation_stays_local_to_one_observed_listener(self):
+        manager = self._private_owner(pin=(1, 50, 1, 2))
+        daemon = self._private_owner(
+            pin=(72, 100, 1, 3), uid=103, basename="uuidd", executable="/usr/sbin/uuidd",
+            cgroup="/system.slice/uuidd.service",
+        )
+        listener = {
+            "_socket_inode": 42, "socket_type": "stream", "name_kind": "filesystem",
+            "name_sha256": _unix_name(b"/run/uuidd/request")[1], "runner_reachable": True,
+            "ownership_complete": True, "owners": [manager, daemon],
+        }
+        for uid in (1, 999):
+            self.assertTrue(_unix_owners_reviewed({**listener, "owners": [manager, {**daemon, "uid": uid}]}))
+        for changes in (
+            {"owners": [daemon]}, {"owners": [manager, daemon, daemon]},
+            {"owners": [manager, {**daemon, "processes": 2}]},
+            {"owners": [manager, {**daemon, "uid": 0}]},
+            {"owners": [manager, {**daemon, "uid": 1000}]},
+            {"owners": [manager, {**daemon, "unified_cgroup": "/system.slice/other.service"}]},
+            {"owners": [manager, {**daemon, "canonical_executable": "/tmp/uuidd"}]},
+            {"instances": 2}, {"socket_type": "seqpacket"}, {"name_kind": "abstract"},
+            {"name_sha256": next(iter(SNAPD_SOCKET_NAMES))}, {"name_sha256": "0" * 64},
+        ):
+            self.assertFalse(_unix_owners_reviewed({**listener, **changes}))
+        self.assertFalse(_owner_identity_reviewed(daemon))
+
     def test_verified_daemon_identity_is_local_to_the_reviewed_inodes(self):
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
@@ -3265,14 +3487,15 @@ class HostObservationTests(unittest.TestCase):
             (service / "fd/4").symlink_to("socket:[43]")
             for path, unit in set(SOCKET_DAEMONS.values()):
                 (service / "cgroup").write_text(f"0::{unit}\n")
-                seen = self._process_observation_fixture(
-                    basename=os.path.basename(path), executable=UNREVIEWED_EXECUTABLE_PATH,
-                )
-                for verified in (None, path):
+                uid = 103 if path == "/usr/sbin/uuidd" else 0
+                for verified, observed_uid in ((None, uid), (path, uid), (path, 0 if uid else 103)):
+                    seen = self._process_observation_fixture(
+                        uid=observed_uid, basename=os.path.basename(path), executable=UNREVIEWED_EXECUTABLE_PATH,
+                    )
                     seen["_socket_owner_executable"] = verified
                     with mock.patch.object(os.sys.modules[__name__], "_process_observation", return_value=seen):
                         by_inode, *_ = _scan_process_owners(root, {42, 43}, daemon_inodes={42: (path, unit)})
-                    expected = verified or UNREVIEWED_EXECUTABLE_PATH
+                    expected = path if verified and uid == observed_uid else UNREVIEWED_EXECUTABLE_PATH
                     for inode, executable in ((42, expected), (43, UNREVIEWED_EXECUTABLE_PATH)):
                         owner, = by_inode[inode].values()
                         self.assertEqual(owner["canonical_executable"], executable)
@@ -3383,14 +3606,14 @@ class HostObservationTests(unittest.TestCase):
                 (root / pid / "cgroup").write_text("0::/init.scope\n")
             (root / "72/fd/4").symlink_to("socket:[43]")
 
-            with mock.patch.object(helper, "_read_listener_tables", return_value=([row], [], 0, set())), \
-                 mock.patch.object(helper, "_filesystem_socket_state", return_value=("root", "reachable")):
+            with mock.patch.object(helper, "_read_listener_tables", return_value=([row], [], 0, set(), set())), \
+                 mock.patch.object(helper, "_filesystem_socket_identity", return_value="root"):
                 with mock.patch.object(helper, "_process_observation",
                                        side_effect=[manager, manager, coholder, FileNotFoundError()]):
-                    partial = _collect_snapshot(root)
+                    partial = _collect_snapshot(root, lambda _: True)
                 with mock.patch.object(helper, "_process_observation",
                                        side_effect=[manager, manager, FileNotFoundError()]):
-                    idle = _collect_snapshot(root)
+                    idle = _collect_snapshot(root, lambda _: True)
 
             real_scandir = os.scandir
 
@@ -3411,7 +3634,7 @@ class HostObservationTests(unittest.TestCase):
                 coholder["uid"] = uid
                 with mock.patch.object(os, "scandir", side_effect=disappear_after_descriptors), \
                      mock.patch.object(helper, "_process_observation", side_effect=[manager, manager, coholder]):
-                    scan = _scan_process_owners(root, {42, 43}, daemon_inodes={42: (SNAPD_EXECUTABLE, SNAPD_ACTIVATION["cgroup"])})
+                    scan = _scan_process_owners(root, {42, 43}, daemon_inodes={42: (SNAPD_EXECUTABLE, SERVICE_RULES["snapd"]["cgroup"])})
                 self.assertEqual(scan[1], {42})
                 self.assertEqual(scan[2], {42} if uid == 0 else set())
                 self.assertEqual(scan[5], {"process_fd_scan"})
@@ -3760,45 +3983,118 @@ os._exit(0 if started.exists() else 2)
         )
         kill.assert_called_once_with(123, signal.SIGKILL)
 
+    def _filesystem_inventory(self, paths, owners, file, access, *, possible_root=(), ubuntu26=False):
+        def metadata(path, *, follow_symlinks):
+            self.assertFalse(follow_symlinks)
+            if file == "absent":
+                raise FileNotFoundError
+            if file == "unavailable":
+                raise PermissionError
+            if file == "symlink":
+                return mock.Mock(st_mode=stat.S_IFLNK, st_uid=1001)
+            return mock.Mock(st_mode=stat.S_IFSOCK, st_uid={"root": 0, "nonroot": 1001}[file])
+
+        table = b"Num RefCount Protocol Flags Type St Inode Path\n" + b"".join(
+            b"0: 2 0 00010000 0001 01 %d %s\n" % (inode, path)
+            for inode, path in enumerate(paths, 1)
+        )
+        rows, malformed = parse_unix_table(table)
+        scan = (owners, set(possible_root), set(possible_root), [], set(), set(), 1, len(paths))
+        helper = os.sys.modules[__name__]
+        with mock.patch.object(helper, "_read_listener_tables", return_value=(rows, [], malformed, set(), set())), \
+             mock.patch.object(helper, "_scan_process_owners", return_value=scan), \
+             mock.patch.object(os, "stat", side_effect=metadata):
+            inventory = observe_local_control_inventory(
+                filesystem_socket_access=access, sleeper=lambda _: None, ubuntu26=ubuntu26
+            )
+        return validate_local_control_inventory(inventory, ubuntu26)
+
+    def test_unrelated_nonroot_sockets_do_not_consume_runner_probes(self):
+        unrelated = [f"/run/example-{n}.sock".encode() for n in range(MAX_UNIX_LISTENERS + 1)]
+        required = b"/run/required.sock"
+        user = self._private_owner(uid=1001, identity_complete=False)
+        owners = {i: {"user": user} for i in range(1, len(unrelated) + 1)}
+        owners[len(unrelated) + 1] = {"root": self._private_owner()}
+
+        for ubuntu26 in (False, True):
+            with self.subTest(ubuntu26=ubuntu26):
+                access = mock.Mock(side_effect=lambda path: True if path == required else None)
+                inventory = self._filesystem_inventory(
+                    [*unrelated, required], owners, "nonroot", access, ubuntu26=ubuntu26
+                )
+                self.assertEqual(inventory["status"], "stable")
+                self.assertEqual(access.call_args_list, [mock.call(required)] * 2)
+                self.assertEqual(len(inventory["snapshot"]["unix_listeners"]), 1)
+
+    def test_filesystem_socket_candidates_match_agent(self):
+        fixtures = pathlib.Path(__file__).resolve().parents[2] / "tests/fixtures/unix-socket-probes.json"
+        for case in json.loads(fixtures.read_text(encoding="utf-8")):
+            with self.subTest(**case):
+                owner = self._private_owner(uid=0 if case["root_owner"] else 1001)
+                access = mock.Mock(return_value=None)
+                inventory = self._filesystem_inventory(
+                    [b"/run/example.sock"], {1: {"holder": owner}}, case["file"], access,
+                    possible_root=(1,) if case["unresolved_root"] else (),
+                )
+                snapshot = inventory["snapshot"]
+                # A missing path needs no runner call. All other candidates must
+                # fail closed on unknown metadata or an inconclusive access check.
+                absent = case["file"] == "absent"
+                failed = case["candidate"] and not absent
+                self.assertEqual(inventory["status"], "unavailable" if failed else "stable")
+                self.assertEqual(snapshot["reachability_complete"], not failed)
+                self.assertEqual(snapshot["ownership_complete"], not failed)
+                self.assertEqual(
+                    snapshot["inaccessible_root_filesystem_listener_count"], int(case["candidate"] and absent)
+                )
+                self.assertEqual(access.called, case["candidate"] and case["file"] in {"root", "nonroot"})
+
+    def test_nonroot_symlink_is_not_a_socket(self):
+        access = mock.Mock(return_value=True)
+        inventory = self._filesystem_inventory(
+            [b"/run/example.sock"], {1: {"user": self._private_owner(uid=1001)}}, "symlink", access
+        )
+        self.assertEqual(inventory["status"], "unavailable")
+        access.assert_not_called()
+
+    def test_retained_sockets_require_root_owned_files(self):
+        for path in (os.fsencode(ACPID_SOCKET_PATH), b"/run/systemd/io.systemd.Manager"):
+            for file in ("absent", "nonroot"):
+                access = mock.Mock(return_value=False)
+                inventory = self._filesystem_inventory(
+                    [path], {1: {"user": self._private_owner(uid=1001)}}, file, access, ubuntu26=True
+                )
+                self.assertEqual(inventory["status"], "unavailable")
+                access.assert_not_called()
+
+    def test_inaccessible_filesystem_candidates_are_bounded_before_probing(self):
+        for extra in (0, 1):
+            paths = [f"/run/example-{n}.sock".encode() for n in range(MAX_UNIX_LISTENERS + extra)]
+            owners = {i: {"root": self._private_owner()} for i in range(1, len(paths) + 1)}
+            access = mock.Mock(return_value=False)
+            inventory = self._filesystem_inventory(paths, owners, "root", access)
+            self.assertEqual(inventory["status"], "bounds_exceeded" if extra else "stable")
+            self.assertEqual(inventory["snapshot"]["bounds_exceeded"], ["unix_listeners"] if extra else [])
+            self.assertEqual(access.call_count, 2 * MAX_UNIX_LISTENERS)
+
     def test_filesystem_socket_reachability_uses_runner_access(self):
         metadata = mock.Mock(st_mode=stat.S_IFSOCK | 0o660, st_uid=0)
-        with mock.patch.object(os, "stat", return_value=metadata):
-            self.assertEqual(
-                _filesystem_socket_state(
-                    b"/run/example.sock", lambda path: path == b"/run/example.sock"
-                ),
-                ("root", "reachable"),
-            )
-            self.assertEqual(
-                _filesystem_socket_state(b"/run/example.sock", lambda _: False),
-                ("root", "unreachable"),
-            )
-
-        with mock.patch.object(os, "stat", side_effect=FileNotFoundError("gone")):
-            self.assertEqual(
-                _filesystem_socket_state(b"/run/example.sock", lambda _: True),
-                ("unknown", "absent_unreachable"),
-            )
+        self.assertEqual(_filesystem_socket_access(b"/run/example.sock", "root", lambda _: False), "unreachable")
+        self.assertEqual(_filesystem_socket_access(b"/run/example.sock", "root", None), "unavailable")
 
         unix = (
             b"Num RefCount Protocol Flags Type St Inode Path\n"
             b"0: 2 0 00010000 0001 01 42 /run/example.sock\n"
         )
 
-        def bounded_read(path, _maximum):
-            name = pathlib.Path(path).name
-            if name == "unix":
-                return unix
-            if name == "tcp":
-                return self._tcp_header()
-            return self._tcp_header("ipv6")
-
         owner = self._private_owner()
         scan = ({42: {("root",): owner}}, set(), set(), [], set(), set(), 1, 1)
         with mock.patch.object(
             os.sys.modules[__name__], "_scan_process_owners", return_value=scan
         ), mock.patch.object(
-            os.sys.modules[__name__], "_bounded_read", side_effect=bounded_read
+            os.sys.modules[__name__], "_bounded_read", return_value=unix
+        ), mock.patch.object(
+            os.sys.modules[__name__], "_read_tcp_listeners", return_value=[]
         ), mock.patch.object(os, "stat", side_effect=FileNotFoundError("gone")):
             absent = _collect_snapshot(pathlib.Path("/proc"))
 
@@ -3810,7 +4106,9 @@ os._exit(0 if started.exists() else 2)
         with mock.patch.object(
             os.sys.modules[__name__], "_scan_process_owners", return_value=scan
         ), mock.patch.object(
-            os.sys.modules[__name__], "_bounded_read", side_effect=bounded_read
+            os.sys.modules[__name__], "_bounded_read", return_value=unix
+        ), mock.patch.object(
+            os.sys.modules[__name__], "_read_tcp_listeners", return_value=[]
         ), mock.patch.object(os, "stat", return_value=metadata):
             reachable = _collect_snapshot(
                 pathlib.Path("/proc"), filesystem_socket_access=lambda _: True
@@ -3824,19 +4122,13 @@ os._exit(0 if started.exists() else 2)
             b"0: 2 0 00010000 0001 01 42 @example\n"
         )
 
-        def bounded_read(path, _maximum):
-            name = pathlib.Path(path).name
-            if name == "unix":
-                return unix
-            if name == "tcp":
-                return self._tcp_header()
-            return self._tcp_header("ipv6")
-
         empty_scan = ({}, set(), set(), [], set(), set(), 1, 0)
         with mock.patch.object(
             os.sys.modules[__name__], "_scan_process_owners", return_value=empty_scan
         ), mock.patch.object(
-            os.sys.modules[__name__], "_bounded_read", side_effect=bounded_read
+            os.sys.modules[__name__], "_bounded_read", return_value=unix
+        ), mock.patch.object(
+            os.sys.modules[__name__], "_read_tcp_listeners", return_value=[]
         ):
             private = _collect_snapshot(pathlib.Path("/proc"))
 
@@ -3855,14 +4147,6 @@ os._exit(0 if started.exists() else 2)
                 + f"0: 2 0 00010000 0001 01 {inode} /run/example.sock\n".encode()
             )
 
-            def bounded_read(path, _maximum):
-                name = pathlib.Path(path).name
-                if name == "unix":
-                    return unix
-                if name == "tcp":
-                    return self._tcp_header()
-                return self._tcp_header("ipv6")
-
             owner = self._private_owner(pin=pin)
             scan = (
                 {inode: {("root",): owner}},
@@ -3877,7 +4161,9 @@ os._exit(0 if started.exists() else 2)
             with mock.patch.object(
                 os.sys.modules[__name__], "_scan_process_owners", return_value=scan
             ), mock.patch.object(
-                os.sys.modules[__name__], "_bounded_read", side_effect=bounded_read
+                os.sys.modules[__name__], "_bounded_read", return_value=unix
+            ), mock.patch.object(
+                os.sys.modules[__name__], "_read_tcp_listeners", return_value=[]
             ), mock.patch.object(os, "stat", return_value=metadata):
                 return _collect_snapshot(
                     pathlib.Path("/proc"), filesystem_socket_access=lambda _: reachable

@@ -1,19 +1,12 @@
 //! Checked Ubuntu 26.04 service endpoints. These are the pre-lockdown/audit reference.
 //! Being in this reference does not authorize a reachable endpoint after block lockdown.
-use super::{
-    AcceptedLocalControlInventoryV2, AcceptedLocalControlOwnerV2, AcceptedUnixListenerV2,
-    JOURNALD_OWNER, MULTIPATHD_OWNER, SYSTEMD_OWNER,
-};
+use super::{AcceptedLocalControlInventoryV2, SERVICES, unix_stream};
 
 pub(crate) const MANAGER_PATH: &str = "/run/systemd/io.systemd.Manager";
 pub(crate) const MANAGER_SHA256: &str =
     "916d0972b7bebedbf622b464303f12106be99ae1fcf07612d4e7a2886ff6d838";
 pub(crate) const LOGIN_SOCKET_SHA256: &str =
     "ed9ec594491cbf51f1942cfaf87d6eb017724ff2a244c2106bec48c7264fa470";
-pub(crate) const LOGIND_PATH: &str = "/usr/lib/systemd/systemd-logind";
-pub(crate) const LOGIND_CGROUP: &str = "/system.slice/systemd-logind.service";
-pub(crate) const SSHD_PATH: &str = "/usr/sbin/sshd";
-pub(crate) const SSHD_CGROUP: &str = "/system.slice/ssh.service";
 
 #[derive(Clone, Copy)]
 enum Owners {
@@ -140,84 +133,42 @@ pub(crate) fn extend_inventory(
     resolver_uid: u32,
     messagebus_uid: u32,
 ) {
+    let common = &SERVICES.common;
+    let systemd = common.systemd.owner(0);
     accepted.ubuntu26 = true;
     // Both LTS images expose the system bus. Ubuntu chooses its service UID at installation.
     for socket in &mut accepted.unix_listeners {
         if socket.name_sha256 == super::SYSTEM_BUS_NAME_SHA256 {
-            socket.owners = vec![
-                SYSTEMD_OWNER,
-                super::AcceptedLocalControlOwnerV2 {
-                    uid: messagebus_uid,
-                    ..super::DBUS_OWNER
-                },
-            ];
+            socket.owners = vec![systemd, common.dbus.owner(messagebus_uid)];
         }
     }
     for entry in CONTROL_SOCKETS {
         let owners = match entry.owners {
-            Owners::Manager => vec![SYSTEMD_OWNER],
-            Owners::Multipath => vec![MULTIPATHD_OWNER],
-            Owners::Journal => vec![JOURNALD_OWNER],
-            Owners::Network => vec![
-                SYSTEMD_OWNER,
-                service(
-                    network_uid,
-                    "systemd-networkd",
-                    "/usr/lib/systemd/systemd-networkd",
-                    "/system.slice/systemd-networkd.service",
-                ),
-            ],
-            Owners::Resolver => vec![
-                SYSTEMD_OWNER,
-                service(
-                    resolver_uid,
-                    "systemd-resolved",
-                    "/usr/lib/systemd/systemd-resolved",
-                    "/system.slice/systemd-resolved.service",
-                ),
-            ],
-            Owners::Login => vec![
-                SYSTEMD_OWNER,
-                service(0, "systemd-logind", LOGIND_PATH, LOGIND_CGROUP),
-            ],
+            Owners::Manager => vec![systemd],
+            Owners::Multipath => vec![common.multipathd.owner(0)],
+            Owners::Journal => vec![common.journald.owner(0)],
+            Owners::Network => vec![systemd, common.networkd.owner(network_uid)],
+            Owners::Resolver => vec![systemd, common.resolved.owner(resolver_uid)],
+            Owners::Login => vec![systemd, SERVICES.logind.owner(0)],
         };
-        accepted.unix_listeners.push(AcceptedUnixListenerV2 {
-            name_kind: "filesystem",
-            socket_type: "stream",
-            instances: 1,
-            name_sha256: entry.name_sha256,
-            owners,
-        });
+        accepted
+            .unix_listeners
+            .push(unix_stream("filesystem", entry.name_sha256, owners));
     }
     for listener in &mut accepted.tcp_listeners {
         if listener.bind_class == "wildcard" && listener.port == 22 {
-            listener
-                .owners
-                .push(service(0, "sshd", SSHD_PATH, SSHD_CGROUP));
+            listener.owners.push(SERVICES.sshd.owner(0));
         }
-    }
-}
-
-fn service(
-    uid: u32,
-    basename: &'static str,
-    executable: &'static str,
-    cgroup: &'static str,
-) -> AcceptedLocalControlOwnerV2 {
-    AcceptedLocalControlOwnerV2 {
-        uid,
-        executable_basename: basename,
-        canonical_executable: executable,
-        unified_cgroup: cgroup,
-        processes: 1,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hosted_runner::{AcceptedTcpListenerV2, hosted_runner_fingerprint_requirement};
-    use sha2::{Digest, Sha256};
+    use crate::hosted_runner::tests::socket_digest;
+    use crate::hosted_runner::{
+        AcceptedLocalControlOwnerV2, AcceptedTcpListenerV2, hosted_runner_fingerprint_requirement,
+    };
 
     #[test]
     fn only_the_two_read_only_path_and_service_pairs_remain_reachable() {
@@ -288,34 +239,40 @@ mod tests {
                     "/run/systemd/io.systemd.Hostname",
                     "/run/systemd/io.systemd.Manager",
                 ],
-                &[SYSTEMD_OWNER],
+                &[SERVICES.common.systemd.owner(0)],
             ),
-            (&["/run/multipathd.socket"], &[MULTIPATHD_OWNER]),
+            (
+                &["/run/multipathd.socket"],
+                &[SERVICES.common.multipathd.owner(0)],
+            ),
             (
                 &["/run/systemd/journal/io.systemd.journal"],
-                &[JOURNALD_OWNER],
+                &[SERVICES.common.journald.owner(0)],
             ),
-            (&["/run/systemd/io.systemd.Login"], &[SYSTEMD_OWNER, login]),
+            (
+                &["/run/systemd/io.systemd.Login"],
+                &[SERVICES.common.systemd.owner(0), login],
+            ),
             (
                 &[
                     "/run/systemd/resolve.hook/io.systemd.Network",
                     "/run/systemd/netif/io.systemd.Network",
                 ],
-                &[SYSTEMD_OWNER, network],
+                &[SERVICES.common.systemd.owner(0), network],
             ),
             (
                 &[
                     "/run/systemd/resolve/io.systemd.Resolve",
                     "/run/systemd/resolve/io.systemd.Resolve.Monitor",
                 ],
-                &[SYSTEMD_OWNER, resolver],
+                &[SERVICES.common.systemd.owner(0), resolver],
             ),
         ];
         let mut accepted = hosted_runner_fingerprint_requirement()
             .accepted
             .local_control_inventory;
         let baseline = accepted.unix_listeners.clone();
-        extend_inventory(&mut accepted, 507, 508, super::super::DBUS_OWNER.uid);
+        extend_inventory(&mut accepted, 507, 508, super::super::DBUS_UID);
         let added = accepted
             .unix_listeners
             .strip_prefix(baseline.as_slice())
@@ -328,11 +285,7 @@ mod tests {
         assert_eq!(CONTROL_SOCKETS.len(), expected_count);
         for &(paths, owners) in paths_by_owners {
             for &path in paths {
-                let digest = Sha256::new()
-                    .chain_update(b"fence-unix-name-v1\0")
-                    .chain_update(path)
-                    .finalize();
-                let key: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+                let key = socket_digest(path);
                 let control = CONTROL_SOCKETS
                     .iter()
                     .find(|control| control.path == path)
@@ -369,13 +322,13 @@ mod tests {
                 family: "ipv4",
                 bind_class,
                 port,
-                owners: vec![SYSTEMD_OWNER],
+                owners: vec![SERVICES.common.systemd.owner(0)],
                 instances: 1,
             };
             accepted.tcp_listeners.push(other.clone());
             expected.push(other);
         }
-        extend_inventory(&mut accepted, 507, 508, super::super::DBUS_OWNER.uid);
+        extend_inventory(&mut accepted, 507, 508, super::super::DBUS_UID);
         assert_eq!(accepted.tcp_listeners, expected);
     }
 }
