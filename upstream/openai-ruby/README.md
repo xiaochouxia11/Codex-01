@@ -17,7 +17,7 @@ To use this gem, install via Bundler by adding the following to your application
 <!-- x-release-please-start-version -->
 
 ```ruby
-gem "openai", "~> 1.8.1"
+gem "openai", "~> 1.9.0"
 ```
 
 <!-- x-release-please-end -->
@@ -777,17 +777,17 @@ post '/webhook' do
     
     case event[:type]
     when :'response.completed'
-      puts "Response completed: #{event.data}"
+      puts "Response completed"
     when :'response.failed'
-      puts "Response failed: #{event.data}"
+      puts "Response failed"
     else
-      puts "Unhandled event type: #{event[:type]}"
+      puts "Unhandled webhook event"
     end
     
     status 200
     'ok'
-  rescue StandardError => e
-    puts "Invalid signature: #{e}"
+  rescue StandardError
+    puts "Webhook request rejected"
     status 400
     'Invalid signature'
   end
@@ -819,12 +819,13 @@ post '/webhook' do
     
     # Parse the body after verification
     event = JSON.parse(request_body)
-    puts "Verified event: #{event}"
+    puts "Verified webhook event"
+    # Handle the parsed event without logging its payload.
     
     status 200
     'ok'
-  rescue StandardError => e
-    puts "Invalid signature: #{e}"
+  rescue StandardError
+    puts "Webhook request rejected"
     status 400
     'Invalid signature'
   end
