@@ -2,7 +2,10 @@ import {
   FunctionToolApprovalInputError,
   getFunctionToolApprovalInput,
 } from '../utils/functionToolApproval';
-import { getToolInvocationFingerprint } from '../toolInvocation';
+import {
+  getToolInvocationFingerprint,
+  registerFunctionToolInvocation,
+} from '../toolInvocation';
 import { FunctionCallResultItem } from '../types/protocol';
 import { Agent, AgentOutputType, ToolsToFinalOutputResult } from '../agent';
 import {
@@ -10,6 +13,10 @@ import {
   setToolCallParentSpanOnDetails,
 } from '../agentToolRunConfig';
 import { consumeAgentToolRunResult } from '../agentToolRunResults';
+import {
+  preparedAgentToolResumes,
+  preparedAgentToolState,
+} from '../agentToolSourceRegistry';
 import {
   clearToolErrorState,
   isToolTimeoutError,
@@ -96,6 +103,7 @@ import {
   getFunctionToolQualifiedName,
   getFunctionToolStateKey,
   getFunctionToolStateKeys,
+  isMcpToolApprovalRequiredPerCall,
   matchesFunctionToolRecipient,
   matchesFunctionToolName,
 } from '../toolIdentity';
@@ -400,16 +408,19 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
     const pending = state._pendingFunctionToolApprovals
       .get(agent)
       ?.get(toolRun.toolCall.callId);
-    const invocation = getToolInvocationFingerprint(
-      getFunctionToolIdentity(toolRun),
-      toolRun.toolCall,
+    if (!pending || !isMcpToolApprovalRequiredPerCall(toolRun.tool)) {
+      registerFunctionToolInvocation(
+        state._context,
+        agent,
+        toolRun.tool,
+        toolRun.toolCall.callId,
+      );
+    }
+    const parseResult = parseToolArguments(
+      toolRun,
+      preparedAgentToolResumes.get(toolRun)?.input ??
+        state._retainedFunctionToolInput(agent, toolRun),
     );
-    const retainedInput =
-      pending?.invocation === invocation &&
-      pending.invoke === toolRun.tool.invoke
-        ? pending.preparedInput
-        : undefined;
-    const parseResult = parseToolArguments(toolRun, retainedInput);
     let failure: InvalidToolInputFailure | undefined;
     if (!parseResult.success) {
       failure = createInvalidToolInputFailure({
@@ -726,15 +737,19 @@ function buildApprovalRequestResult<TContext>(
   deps: FunctionToolCallDeps<TContext>,
   toolRun: ToolRunFunction<TContext>,
 ): FunctionToolResult<TContext> {
+  const item = new RunToolApprovalItem(
+    toolRun.toolCall,
+    deps.agent,
+    getFunctionToolIdentity(toolRun),
+    getFunctionToolStateKey(toolRun.tool),
+  );
+  if (isMcpToolApprovalRequiredPerCall(toolRun.tool)) {
+    deps.state._context._bindMcpApprovalRequest(item);
+  }
   return {
     type: 'function_approval' as const,
     tool: toolRun.tool,
-    runItem: new RunToolApprovalItem(
-      toolRun.toolCall,
-      deps.agent,
-      getFunctionToolIdentity(toolRun),
-      getFunctionToolStateKey(toolRun.tool),
-    ),
+    runItem: item,
   };
 }
 
@@ -766,7 +781,9 @@ function buildFunctionFailureResult<TContext>(
 function buildFunctionCancellationResult<TContext>(
   deps: FunctionToolCallDeps<TContext>,
   toolRun: ToolRunFunction<TContext>,
+  span?: Span<FunctionSpanData>,
 ): FunctionToolResult<TContext> {
+  markToolSpanCancelled(span);
   const output = 'aborted';
   const rawItem = buildFunctionAbortResult(toolRun.toolCall);
   return {
@@ -857,8 +874,7 @@ async function buildParseErrorResult<TContext>(
   toolRun: ToolRunFunction<TContext>,
   failure: InvalidToolInputFailure,
 ): Promise<FunctionToolResult<TContext>> {
-  const traceToolName = getFunctionToolTraceName(toolRun);
-  return withRunStateToolFunctionSpan(deps, traceToolName, async (span) => {
+  return withTracedFunctionTool(deps, toolRun, async (span, traceToolName) => {
     refreshInvalidToolInputFailure(failure);
     if (
       span &&
@@ -913,8 +929,7 @@ async function buildApprovalRejectionResult<TContext>(
   const { runner, state, toolErrorFormatter } = deps;
   const toolName = getFunctionToolIdentity(toolRun);
   const approvalToolNames = [getFunctionToolApprovalStateKey(toolRun)];
-  const traceToolName = getFunctionToolTraceName(toolRun);
-  return withRunStateToolFunctionSpan(deps, traceToolName, async (span) => {
+  return withTracedFunctionTool(deps, toolRun, async (span, traceToolName) => {
     const response = await resolveApprovalRejectionMessage({
       runContext: state._context,
       toolType: 'function',
@@ -925,7 +940,7 @@ async function buildApprovalRejectionResult<TContext>(
       toolErrorFormatter,
     });
     if (isSiblingCancellationSignal(deps.signal)) {
-      return buildFunctionCancellationResult(deps, toolRun);
+      return buildFunctionCancellationResult(deps, toolRun, span);
     }
     const redactDetails = invalidInputFailure
       ? refreshInvalidToolInputFailure(invalidInputFailure)
@@ -955,7 +970,7 @@ async function buildApprovalRejectionResult<TContext>(
       rejectionFallbackError = error;
     }
     if (isSiblingCancellationSignal(deps.signal)) {
-      return buildFunctionCancellationResult(deps, toolRun);
+      return buildFunctionCancellationResult(deps, toolRun, span);
     }
     span?.setError({
       message: traceErrorMessage,
@@ -1011,6 +1026,14 @@ async function handlePreparedFunctionApproval<TContext>(
     functionTool: false,
     agent,
   });
+  // Once the runner has asked, refreshed server hints cannot replace the user's decision.
+  if (
+    pending &&
+    approval === undefined &&
+    isMcpToolApprovalRequiredPerCall(toolRun.tool)
+  ) {
+    forceApproval = true;
+  }
   if (approval === true && pending) {
     if (pending.invocation !== invocation) {
       throw new UserError('The approved function tool invocation has changed.');
@@ -1234,8 +1257,7 @@ async function runApprovedFunctionTool<TContext>(
   const { agent, runner, state, agentToolParentRunConfig, signal } = deps;
   const toolName = getFunctionToolIdentity(toolRun);
   const stateKeys = getFunctionToolPendingStateKeys(toolRun);
-  const traceToolName = getFunctionToolTraceName(toolRun);
-  return withRunStateToolFunctionSpan(deps, traceToolName, async (span) => {
+  return withTracedFunctionTool(deps, toolRun, async (span, traceToolName) => {
     let preservedLifecycleError: unknown;
     const refreshRedaction = () => {
       const redacted = invalidInputFailure
@@ -1281,7 +1303,7 @@ async function runApprovedFunctionTool<TContext>(
           true,
         );
       }
-      return buildFunctionCancellationResult(deps, toolRun);
+      return buildFunctionCancellationResult(deps, toolRun, span);
     };
 
     try {
@@ -1321,7 +1343,7 @@ async function runApprovedFunctionTool<TContext>(
         state._toolInputGuardrailResults.push(...inputGuardrailResults);
       }
       if (signal?.aborted) {
-        return buildFunctionCancellationResult(deps, toolRun);
+        return buildFunctionCancellationResult(deps, toolRun, span);
       }
       if (inputGuardrailFailed) {
         if (
@@ -1423,6 +1445,13 @@ async function runApprovedFunctionTool<TContext>(
           }
           setFunctionToolPreparedInput(toolDetails, executionInput);
         }
+        const prepared = preparedAgentToolResumes.get(toolRun);
+        if (prepared && prepared.serialized === resumeState) {
+          preparedAgentToolResumes.delete(toolRun);
+          Object.defineProperty(toolDetails, preparedAgentToolState, {
+            value: prepared.state,
+          });
+        }
         setToolUsageRecorder(toolDetails, getRunStateUsageRecorder(state));
         setAgentToolParentRunConfigOnDetails(
           toolDetails,
@@ -1506,22 +1535,23 @@ async function runApprovedFunctionTool<TContext>(
       let customDataFailed = false;
       let customDataError: unknown;
       try {
-        customData = await maybeExtractToolOutputCustomData(
-          toolRun.tool.customDataExtractor,
-          {
-            runContext: state._context,
-            tool: toolRun.tool,
-            toolCall: cloneForCustomDataContext(
-              getFunctionToolCallbackToolCall(
-                toolRun.toolCall,
-                redactedBeforeCustomData,
+        const extractor = toolRun.tool.customDataExtractor;
+        // Keep the await before rechecking redaction and sibling cancellation.
+        customData = await (extractor
+          ? maybeExtractToolOutputCustomData(extractor, {
+              runContext: state._context,
+              tool: toolRun.tool,
+              toolCall: cloneForCustomDataContext(
+                getFunctionToolCallbackToolCall(
+                  toolRun.toolCall,
+                  redactedBeforeCustomData,
+                ),
               ),
-            ),
-            input: cloneForCustomDataContext(executedInput),
-            output: cloneForCustomDataContext(toolOutput),
-            rawItem: cloneForCustomDataContext(rawItem),
-          } satisfies FunctionToolCustomDataContext<TContext>,
-        );
+              input: cloneForCustomDataContext(executedInput),
+              output: cloneForCustomDataContext(toolOutput),
+              rawItem: cloneForCustomDataContext(rawItem),
+            } satisfies FunctionToolCustomDataContext<TContext>)
+          : undefined);
       } catch (error) {
         customDataFailed = true;
         customDataError = error;
@@ -1553,7 +1583,7 @@ async function runApprovedFunctionTool<TContext>(
       const nestedInterruptions = nestedRunResult?.interruptions;
       let saveNestedCheckpoint: (() => void) | undefined;
       if (nestedRunResult && nestedInterruptions?.length) {
-        const checkpoint = nestedRunResult.state.toJSON();
+        const checkpoint = nestedRunResult.state._serializeForCheckpoint();
         const [stateKey, ...aliases] =
           stateKeys.length > 0 ? stateKeys : [toolName];
         saveNestedCheckpoint = () =>
@@ -1630,7 +1660,10 @@ async function runApprovedFunctionTool<TContext>(
 
       if (nestedRunResult) {
         functionResult.agentRunResult = nestedRunResult;
-        if (saveNestedCheckpoint) {
+        if (saveNestedCheckpoint && nestedInterruptions) {
+          for (const item of nestedInterruptions) {
+            state._context._adoptMcpApprovalRequest(item);
+          }
           functionResult.interruptions = nestedInterruptions;
           saveNestedCheckpoint();
         } else {
@@ -1794,6 +1827,12 @@ function getTraceToolError(
   return traceIncludeSensitiveData ? errorMessage : REDACTED_TOOL_ERROR_MESSAGE;
 }
 
+function markToolSpanCancelled(span?: Span<FunctionSpanData>): void {
+  if (span?.error === null) {
+    span.setError({ message: 'Function span cancelled' });
+  }
+}
+
 async function withToolFunctionSpan<T>(
   runner: Runner,
   toolName: string,
@@ -1831,15 +1870,28 @@ async function withToolFunctionSpan<T>(
   );
 }
 
-async function withRunStateToolFunctionSpan<TContext, T>(
+async function withTracedFunctionTool<TContext>(
   deps: FunctionToolCallDeps<TContext>,
-  toolName: string,
-  fn: (span?: Span<FunctionSpanData>) => Promise<T>,
-): Promise<T> {
+  toolRun: ToolRunFunction<TContext>,
+  fn: (
+    span: Span<FunctionSpanData> | undefined,
+    toolName: string,
+  ) => Promise<FunctionToolResult<TContext>>,
+): Promise<FunctionToolResult<TContext>> {
+  const toolName = getFunctionToolTraceName(toolRun);
+  const { callId } = toolRun.toolCall;
   return withToolFunctionSpan(
     deps.runner,
     toolName,
-    fn,
+    (span) => {
+      const pending = span?._notifyFunctionToolCallId?.(callId);
+      if (!pending) return fn(span, toolName);
+      return pending.then(() =>
+        deps.signal?.aborted
+          ? buildFunctionCancellationResult(deps, toolRun, span)
+          : fn(span, toolName),
+      );
+    },
     getRunStateTurnSpanParent(deps.state) ?? deps.state._currentAgentSpan,
   );
 }
@@ -2023,6 +2075,7 @@ function startLocalAction(
   span?: Span<FunctionSpanData>,
 ): boolean {
   if (signal?.aborted) {
+    markToolSpanCancelled(span);
     return false;
   }
   emitToolStart(runner, runContext, agent, tool, toolCall);
@@ -2032,6 +2085,7 @@ function startLocalAction(
       span.spanData.output = 'aborted';
     }
     emitToolEnd(runner, runContext, agent, tool, 'aborted', toolCall);
+    markToolSpanCancelled(span);
     return false;
   }
   return true;
@@ -2649,6 +2703,7 @@ export async function executeComputerActions(
         }
 
         if (signal?.aborted) {
+          markToolSpanCancelled(span);
           return buildComputerCancellationItem(agent, toolCall);
         }
 
@@ -2670,6 +2725,7 @@ export async function executeComputerActions(
             'aborted',
             toolCall,
           );
+          markToolSpanCancelled(span);
           return item;
         };
 

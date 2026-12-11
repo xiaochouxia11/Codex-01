@@ -3,16 +3,68 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  dir,
+  file,
   skills,
   Manifest,
   prepareSandboxAgent,
   SandboxAgent,
+  SandboxWorkspaceReadNotFoundError,
+  SandboxWorkspaceScope,
 } from '../src/sandbox';
 import { localDirLazySkillSource } from '../src/sandbox/local';
 import { scriptedSandboxSession } from '../src/testing';
 import { RunContext } from '../src/runContext';
 
 describe('Skills discovery', () => {
+  it('drops the last eager skill when its file disappears between prompts', async () => {
+    const entry = { name: 'review', path: 'review', type: 'dir' } as const;
+    const session = scriptedSandboxSession([
+      { method: 'listDir', result: [entry] },
+      { method: 'readFile', result: '---\nname: live-review\n---\n' },
+      { method: 'listDir', result: [entry] },
+      {
+        method: 'readFile',
+        error: new SandboxWorkspaceReadNotFoundError('deleted skill file'),
+      },
+    ]);
+    const prepared = prepareSandboxAgent({
+      agent: new SandboxAgent({
+        name: 'skills',
+        baseInstructions: 'Base',
+        runAs: 'worker',
+      }),
+      session,
+      workspaceScope: SandboxWorkspaceScope.fromCwd('review'),
+      capabilities: [
+        skills({
+          skillsPath: '.',
+          from: dir({
+            children: {
+              review: dir({
+                children: { 'SKILL.md': file({ content: 'Bundled review' }) },
+              }),
+            },
+          }),
+        }),
+      ],
+    });
+
+    await expect(prepared.getSystemPrompt(new RunContext())).resolves.toContain(
+      '- live-review: No description provided. (file: /workspace/review)',
+    );
+    const prompt = await prepared.getSystemPrompt(new RunContext());
+    expect(prompt).toContain('Base');
+    expect(prompt).toContain('Skills are materialized under /workspace\n');
+    expect(prompt).not.toContain('### Available skills');
+    expect(prompt).not.toContain('(file: /workspace/review)');
+    expect(session.calls[2].args).toEqual([{ path: '', runAs: 'worker' }]);
+    expect(session.calls[3].args).toEqual([
+      { path: 'review/SKILL.md', runAs: 'worker' },
+    ]);
+    session.assertComplete();
+  });
+
   describe.each(['lazy', 'runtime'] as const)(
     '%s frontmatter discovery',
     (mode) => {
@@ -21,6 +73,22 @@ describe('Skills discovery', () => {
           label: 'wrapped plain description',
           frontmatter: 'description: Review issues\n  and suggest next steps.',
           description: 'Review issues and suggest next steps.',
+        },
+        {
+          label: 'plain description starting on the next line',
+          frontmatter:
+            'description:\n  Review issues\n  and suggest next steps.',
+          description: 'Review issues and suggest next steps.',
+        },
+        {
+          label: 'plain description below a comment with a paragraph break',
+          frontmatter: 'description:\n\n  # note\n  First\n\n  Last',
+          description: 'First\nLast',
+        },
+        {
+          label: 'plain description with a colon in an inline comment',
+          frontmatter: 'description:\n  triage # note: nightly',
+          description: 'triage # note: nightly',
         },
         {
           label: 'folded description',
@@ -130,6 +198,22 @@ describe('Skills discovery', () => {
           );
         },
       );
+
+      it.each([
+        '# comment only',
+        'nested: value',
+        'triage#tag: nightly',
+        '"nested": "value"',
+        '- entry',
+        '[review, triage]',
+        '!custom text',
+        '&details\n    nested: value',
+        '*details',
+        '>\n    first\n    second',
+      ])('keeps the description empty for %j below the key', async (body) => {
+        const markdown = `---\ndescription:\n  ${body}\nname: issue-review\n---\n`;
+        await expectDiscoveredSkillIndex(mode, markdown, 'issue-review', '');
+      });
 
       it.each([
         {

@@ -16,7 +16,7 @@ import { SandboxSkillsConfigError } from '../errors';
 import { normalizeRelativePath, type Manifest } from '../manifest';
 import { isSandboxPathNotFoundError } from '../shared/pathProbe';
 import { prompt } from '../runtime/prompts';
-import type { MaterializeEntryArgs } from '../session';
+import type { MaterializeEntryArgs, SandboxDirectoryEntry } from '../session';
 import { Capability, requireBoundSession } from './base';
 
 export type SkillIndexEntry = {
@@ -201,7 +201,7 @@ class SkillsCapability extends Capability {
   override async instructions(manifest: Manifest): Promise<string | null> {
     const metadata = resolveSkillsMetadata(
       this,
-      await this.resolveRuntimeMetadata(manifest),
+      await this.resolveRuntimeMetadata(),
       manifest,
     ).map((skill) => ({
       ...skill,
@@ -209,7 +209,7 @@ class SkillsCapability extends Capability {
     }));
     if (metadata.length === 0 && this.from) {
       return renderSkillsDiscoveryInstructions(
-        this.modelResourcePath(manifest, this.skillsPath),
+        this.modelResourcePath(manifest, this.skillsPath || '.'),
       );
     }
     if (metadata.length === 0) {
@@ -222,11 +222,14 @@ class SkillsCapability extends Capability {
     });
   }
 
-  private async resolveRuntimeMetadata(
-    _manifest: Manifest,
-  ): Promise<SkillIndexEntry[]> {
-    if (!this.from || !this._session?.listDir || !this._session.readFile) {
-      return [];
+  private async resolveRuntimeMetadata(): Promise<
+    SkillIndexEntry[] | undefined
+  > {
+    if (!this.from || !this._session) {
+      return undefined;
+    }
+    if (!this._session.listDir || !this._session.readFile) {
+      return this.availableDeclaredSkills();
     }
 
     let entries;
@@ -273,7 +276,50 @@ class SkillsCapability extends Capability {
       });
     }
 
-    return metadata;
+    if (metadata.length > 0 || entries.length === 0) {
+      return metadata;
+    }
+    return this.availableDeclaredSkills(entries);
+  }
+
+  private async availableDeclaredSkills(
+    listing?: SandboxDirectoryEntry[],
+  ): Promise<SkillIndexEntry[]> {
+    const session = this._session;
+    if (this.index || !session?.pathExists) {
+      return [];
+    }
+
+    const available: SkillIndexEntry[] = [];
+    for (const skill of deriveIndexFromDirEntry(this.from, 'eager')) {
+      const relative = normalizeRelativePath(skill.name);
+      // A shallow listing already accounted for every direct child.
+      if (listing) {
+        const [parent, child] = relative.split('/', 2);
+        if (
+          !child ||
+          !listing.some(
+            (entry) => entry.type === 'dir' && entry.name === parent,
+          )
+        ) {
+          continue;
+        }
+      }
+      const path = joinRelativePaths(
+        joinRelativePaths(this.skillsPath, relative),
+        'SKILL.md',
+      );
+      try {
+        if (await session.pathExists(path, this._runAs)) {
+          available.push(skill);
+        }
+      } catch (error) {
+        if (!isSandboxPathNotFoundError(error)) {
+          throw error;
+        }
+      }
+    }
+    return available;
   }
 }
 
@@ -401,7 +447,7 @@ function normalizeSkillContent(
 
 function resolveSkillsMetadata(
   capability: SkillsCapability,
-  runtimeMetadata: SkillIndexEntry[] = [],
+  runtimeMetadata: SkillIndexEntry[] | undefined,
   manifest?: Manifest,
 ): SkillIndexEntry[] {
   if (capability.skills.length > 0) {
@@ -421,8 +467,8 @@ function resolveSkillsMetadata(
       capability.skillsPath,
     ) ??
     capability.index ??
-    (runtimeMetadata.length > 0 ? runtimeMetadata : undefined) ??
-    deriveIndexFromDirEntry(capability.from);
+    runtimeMetadata ??
+    deriveIndexFromDirEntry(capability.from, 'eager');
 
   return configuredIndex
     .map((skill) => ({
@@ -437,6 +483,7 @@ function resolveSkillsMetadata(
 
 /**
  * Read string metadata, including wrapped plain values and folded/literal blocks.
+ * Plain descriptions can start on an indented line below the key.
  * Block indentation/chomping indicators and header comments are accepted, but
  * outer block whitespace is trimmed for the skill index regardless of chomping.
  * This is not a YAML loader: tags, aliases, collections, multiline quoted values,
@@ -521,16 +568,35 @@ export function parseSkillFrontmatter(
       ).trim();
     } else if (/^["']/.test(rawValue)) {
       metadata[key] = unquoteFrontmatterValue(rawValue);
+    } else if (
+      rawValue ||
+      (key === 'description' && startsWithPlainScalar(body))
+    ) {
+      metadata[key] = foldFrontmatterLines([
+        rawValue,
+        ...body.map((line) => line.trim()),
+      ]);
     } else {
-      // Empty values can introduce mappings; consume their children without
-      // interpreting them as either root fields or a plain string.
-      metadata[key] = rawValue
-        ? foldFrontmatterLines([rawValue, ...body.map((line) => line.trim())])
-        : '';
+      metadata[key] = '';
     }
   }
 
   return metadata;
+}
+
+function startsWithPlainScalar(body: string[]): boolean {
+  const first = body.find((line) => line.trim())?.trim();
+  if (!first) {
+    return false;
+  }
+
+  // Ignore inline comments when checking for mapping keys, but keep them in the index.
+  const [value] = first.split(/[ \t]#/, 1);
+  return (
+    !/^[[\]{},#&*!|>'"%@`]/.test(value) &&
+    !/^[-?](?:[ \t]|$)/.test(value) &&
+    !/:(?:[ \t]|$)/.test(value)
+  );
 }
 
 function frontmatterIndent(line: string): number {
@@ -589,21 +655,39 @@ function resolveLazySkillIndex(
     return derivedIndex.length > 0 ? derivedIndex : undefined;
   }
 
-  const derivedIndex = deriveIndexFromDirEntry(lazySource.source);
+  const derivedIndex = deriveIndexFromDirEntry(lazySource.source, 'lazy');
   return derivedIndex.length > 0 ? derivedIndex : undefined;
 }
 
-function deriveIndexFromDirEntry(entry: Entry | undefined): SkillIndexEntry[] {
+function deriveIndexFromDirEntry(
+  entry: Entry | undefined,
+  mode: 'eager' | 'lazy',
+): SkillIndexEntry[] {
   if (!entry || !isDir(entry) || !entry.children) {
     return [];
   }
 
   return Object.entries(entry.children)
-    .filter(([, child]) => child.type === 'dir')
+    .filter(
+      ([name, child]) =>
+        isDir(child) &&
+        (mode === 'lazy' ||
+          declaresSkillFile(child) ||
+          declaresSkillFile(entry, joinRelativePaths(name, 'SKILL.md'))),
+    )
     .map(([name, child]) => ({
       name,
       description: child.description ?? 'No description provided.',
     }));
+}
+
+// A manifest can declare SKILL.md inside a directory or alongside it by relative path.
+function declaresSkillFile(directory: Dir, skillPath = 'SKILL.md'): boolean {
+  return Object.entries(directory.children ?? {}).some(
+    ([path, entry]) =>
+      (entry.type === 'file' || entry.type === 'local_file') &&
+      normalizeRelativePath(path) === skillPath,
+  );
 }
 
 function renderSkillsDiscoveryInstructions(skillsPath: string): string {
@@ -612,7 +696,8 @@ function renderSkillsDiscoveryInstructions(skillsPath: string): string {
 ${SKILLS_SECTION_INTRO}
 
 ### Skill source
-- Skills are materialized under ${skillsPath}. Discover available skills by inspecting child directories and their SKILL.md files at runtime.
+- Skills are materialized under ${skillsPath}
+- Discover available skills by inspecting child directories and their SKILL.md files at runtime.
 
 ${HOW_TO_USE_SKILLS_SECTION}
 `;

@@ -1,6 +1,7 @@
 import { isOfficialOpenAIEndpoint } from './utils/openaiEndpoint';
 import {
   Model,
+  ModelBehaviorError,
   NoopSpan,
   Usage,
   UserError,
@@ -43,8 +44,8 @@ import { getOpenAIRetryAdvice } from './retryAdvice';
 import { normalizePromptCacheRetention } from './utils/modelSettings';
 import type { OpenAIClient } from './openaiClient';
 import {
-  CONTENT_FILTER_REFUSAL_MESSAGE,
-  shouldSynthesizeContentFilterRefusal,
+  contentFilterRefusal,
+  redactContentFilterReasons,
 } from './openaiChatCompletionsContentFilter';
 import {
   reportModelFailureUsage,
@@ -86,6 +87,21 @@ type ChatCompletionStreamWithRequestId = PromiseLike<
   }>;
 };
 
+function reportChatCompletionFailureUsage(
+  request: ModelRequest,
+  error: ModelBehaviorError,
+  usage: CompletionUsage | undefined,
+  span: Span<GenerationSpanData> | undefined,
+): void {
+  const failureUsage = toResponseUsage(
+    usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  );
+  if (span) {
+    span.spanData.usage = failureUsage;
+  }
+  reportModelFailureUsage(request, error, new Usage(failureUsage));
+}
+
 function normalizeRequestId(requestId: unknown): string | undefined {
   return typeof requestId === 'string' && requestId.length > 0
     ? requestId
@@ -119,12 +135,20 @@ export type OpenAIChatCompletionsModelOptions = {
    * behavior.
    */
   strictFeatureValidation?: boolean;
+  /**
+   * Recognize `content_filter:<reason>` finishes from compatible endpoints.
+   * Treat empty filtered turns as refusals even without a message or delta.
+   * Strip suffixes from raw events and provider data and include only known
+   * block codes in synthesized refusals. Defaults to false.
+   */
+  recognizeExtendedContentFilter?: boolean;
 };
 
 export class OpenAIChatCompletionsModel implements Model {
   #client: OpenAI;
   #model: string;
   #strictFeatureValidation: boolean;
+  #recognizeExtendedContentFilter: boolean;
   #hasWarnedUnsupportedPrompt = false;
   #hasWarnedUnsupportedConversationState = false;
   #hasWarnedUnsupportedReasoningSettings = false;
@@ -137,6 +161,8 @@ export class OpenAIChatCompletionsModel implements Model {
     this.#client = client as OpenAI;
     this.#model = model;
     this.#strictFeatureValidation = options.strictFeatureValidation ?? false;
+    this.#recognizeExtendedContentFilter =
+      options.recognizeExtendedContentFilter === true;
   }
 
   getRetryAdvice(args: ModelRetryAdviceRequest): ModelRetryAdvice | undefined {
@@ -148,7 +174,7 @@ export class OpenAIChatCompletionsModel implements Model {
     this.#handleUnsupportedPrompt(request);
     this.#handleUnsupportedReasoningSettings(request);
 
-    const { response, rawResponse, rawUsage, preservedUsage } =
+    const { response, rawResponse, rawUsage, preservedUsage, requestId } =
       await withGenerationSpan(
         async (span) => {
           span.spanData.model = this.#model;
@@ -162,7 +188,7 @@ export class OpenAIChatCompletionsModel implements Model {
                 verbosity: request.modelSettings.text?.verbosity,
               }
             : { base_url: this.#client.baseURL };
-          const rawResponse = await this.#fetchResponse(
+          const completion = await this.#fetchResponse(
             request,
             span,
             false,
@@ -173,6 +199,25 @@ export class OpenAIChatCompletionsModel implements Model {
             }
             throw error;
           });
+          const rawResponse = this.#recognizeExtendedContentFilter
+            ? redactContentFilterReasons(completion)
+            : completion;
+          if (request.outputType === 'text' && !rawResponse.choices?.[0]) {
+            const error = new ModelBehaviorError(
+              'Chat Completions response has no choices.',
+            );
+            Object.defineProperties(error, {
+              unsafeToReplay: { value: true },
+              responseStarted: { value: true },
+            });
+            reportChatCompletionFailureUsage(
+              request,
+              error,
+              rawResponse.usage,
+              span,
+            );
+            throw error;
+          }
           const rawUsage =
             request.modelSettings.preserveRawUsage === true
               ? snapshotRawUsage(rawResponse.usage)
@@ -186,20 +231,19 @@ export class OpenAIChatCompletionsModel implements Model {
           let response = rawResponse;
           const firstChoice = rawResponse.choices?.[0];
           const message = firstChoice?.message;
-          // Some providers signal a filtered completion only through the finish reason.
-          // Normalize that terminal signal before tracing and protocol conversion.
+          const refusal = contentFilterRefusal(
+            completion.choices?.[0]?.finish_reason,
+            this.#recognizeExtendedContentFilter,
+          );
           if (
             firstChoice &&
-            message &&
-            shouldSynthesizeContentFilterRefusal({
-              finishReason: firstChoice.finish_reason,
-              hasOutput: Boolean(
-                message.content ||
-                message.refusal ||
-                message.tool_calls?.length ||
-                message.audio,
-              ),
-            })
+            refusal &&
+            (message || this.#recognizeExtendedContentFilter) &&
+            !message?.content &&
+            !message?.tool_calls?.length &&
+            !message?.audio &&
+            (!message?.refusal ||
+              (this.#recognizeExtendedContentFilter && message.content === ''))
           ) {
             response = {
               ...rawResponse,
@@ -207,9 +251,9 @@ export class OpenAIChatCompletionsModel implements Model {
                 {
                   ...firstChoice,
                   message: {
-                    ...message,
+                    ...(message ?? { role: 'assistant' }),
                     content: null,
-                    refusal: CONTENT_FILTER_REFUSAL_MESSAGE,
+                    refusal: message?.refusal || refusal,
                   },
                 },
                 ...rawResponse.choices.slice(1),
@@ -247,20 +291,18 @@ export class OpenAIChatCompletionsModel implements Model {
             })
           ) {
             const error = createChatCompletionTruncationError();
-            const failureUsage = toResponseUsage(
-              response.usage ?? {
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                total_tokens: 0,
-              },
+            reportChatCompletionFailureUsage(
+              request,
+              error,
+              response.usage,
+              span,
             );
-            if (span) {
-              span.spanData.usage = failureUsage;
-            }
-            reportModelFailureUsage(request, error, new Usage(failureUsage));
             throw error;
           }
-          return { response, rawResponse, rawUsage, preservedUsage };
+          const requestId = normalizeRequestId(
+            (completion as { _request_id?: unknown })._request_id,
+          );
+          return { response, rawResponse, rawUsage, preservedUsage, requestId };
         },
         undefined,
         getModelTracingParent(request),
@@ -375,9 +417,7 @@ export class OpenAIChatCompletionsModel implements Model {
           : new Usage({ requests: 1 })),
       output,
       responseId: response.id,
-      requestId: normalizeRequestId(
-        (rawResponse as { _request_id?: unknown })._request_id,
-      ),
+      requestId,
       providerData: rawResponse,
       ...(rawUsage !== undefined ? { rawUsage } : {}),
     };
@@ -440,6 +480,7 @@ export class OpenAIChatCompletionsModel implements Model {
           ),
           signal: request.signal,
           strictFeatureValidation: this.#strictFeatureValidation,
+          recognizeExtendedContentFilter: this.#recognizeExtendedContentFilter,
           ...(request.modelSettings.preserveRawUsage === true
             ? { preserveRawUsage: true }
             : {}),
@@ -705,9 +746,17 @@ export class OpenAIChatCompletionsModel implements Model {
     const providerData = { ...(request.modelSettings.providerData ?? {}) };
     const requestInternal = (
       request as ModelRequest & {
-        _internal?: { reasoningEffortImplicit?: boolean };
+        _internal?: {
+          reasoningEffortImplicit?: boolean;
+          guardedHandoff?: boolean;
+        };
       }
     )._internal;
+    if (requestInternal?.guardedHandoff && 'messages' in providerData) {
+      throw new UserError(
+        'A guarded handoff cannot override the checked messages.',
+      );
+    }
     const omitImplicitReasoningEffort =
       requestInternal?.reasoningEffortImplicit === true &&
       (providerData.reasoning_effort !== undefined ||
@@ -860,7 +909,12 @@ export class OpenAIChatCompletionsModel implements Model {
         (await completionPromise) as OpenAI.Chat.Completions.ChatCompletion;
     }
 
-    if (logger.dontLogModelData || logger.dontLogToolData) {
+    // The completion may still contain arbitrary provider filter reasons here.
+    if (
+      this.#recognizeExtendedContentFilter ||
+      logger.dontLogModelData ||
+      logger.dontLogToolData
+    ) {
       logger.debug('Response received');
     } else {
       logger.debug(`Response received: ${JSON.stringify(completion, null, 2)}`);

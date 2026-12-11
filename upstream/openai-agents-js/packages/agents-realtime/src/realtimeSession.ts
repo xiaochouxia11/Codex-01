@@ -22,11 +22,14 @@ import {
   setFunctionToolPreparedInput,
   type FunctionToolPreparedInput,
   getSafeErrorType,
+  bindMcpApprovalRequests,
+  clearMcpApprovalCalls,
   getBoundToolInvocationRejectionMessage,
   getHostedMcpApprovalToolName,
   hasDynamicFunctionToolApprovalPolicy,
   hasInspectableFunctionToolArguments,
   getToolInvocationApproval,
+  registerFunctionToolInvocation,
   getToolInvocationRejectionMessage,
   isTracingDisabledByEnvironment,
   logToolActionError,
@@ -60,7 +63,12 @@ import {
   OpenAIRealtimeModels,
 } from './openaiRealtimeBase';
 import { OpenAIRealtimeWebRTC } from './openaiRealtimeWebRtc';
-import { OpenAIRealtimeWebSocket } from './openaiRealtimeWebsocket';
+import {
+  getPlaybackEvents,
+  type PlaybackPart,
+  samePlaybackPart,
+  OpenAIRealtimeWebSocket,
+} from './openaiRealtimeWebsocket';
 import { RealtimeAgent } from './realtimeAgent';
 import { RealtimeSessionEventTypes } from './realtimeSessionEvents';
 import type { ApiKey, RealtimeTransportLayer } from './transportLayer';
@@ -277,6 +285,7 @@ type PendingRealtimeFunctionCall<TBaseContext> = {
   agent: SessionRealtimeAgent<TBaseContext>;
   dispatchSnapshot: RealtimeDispatchSnapshot<TBaseContext>;
   approvalItem: RunToolApprovalItem;
+  perCallApproval?: boolean;
   fingerprint: string;
   connectionGeneration: number;
 };
@@ -395,6 +404,8 @@ export class RealtimeSession<
     RunToolApprovalItem,
     IssuedRealtimeApproval<TBaseContext>
   >();
+  // Only the bindings issued here belong to this connection.
+  #localMcpBindings = new Map<string, string>();
   #mcpApprovalInvocations = new Map<
     SessionRealtimeAgent<TBaseContext>,
     Map<string, IssuedRealtimeApproval<TBaseContext>>
@@ -425,7 +436,8 @@ export class RealtimeSession<
   #responseGeneration = 0;
   #connectionGeneration = 0;
   #connectedGeneration: number | undefined;
-  #audioStarted = false;
+  // Other transports retain their turn-based audio start behavior.
+  #playingAudio: { part?: PlaybackPart } | undefined;
   // Tracks all MCP tools fetched per server label (from mcp_list_tools results).
   #allMcpToolsByServer: Map<string, RealtimeMcpToolInfo[]> = new Map();
   // Tracks currently available MCP tools based on the active agent's configured server_labels.
@@ -1062,12 +1074,28 @@ export class RealtimeSession<
     return calls;
   }
 
+  #registerFunctionToolInvocation(
+    agent: SessionRealtimeAgent<TBaseContext>,
+    tool: RealtimeFunctionTool<TBaseContext>,
+    invocation: CanonicalRealtimeToolInvocation,
+  ): void {
+    const binding = registerFunctionToolInvocation(
+      this.#context,
+      agent,
+      tool,
+      invocation.callId,
+    );
+    if (binding) this.#localMcpBindings.set(binding, invocation.fingerprint);
+  }
+
   #resetToolInvocationState(): void {
     for (const calls of this.#activeToolCalls.values()) {
       for (const active of calls.values()) {
         active.resolve(undefined);
       }
     }
+    clearMcpApprovalCalls(this.#context, this.#localMcpBindings);
+    this.#localMcpBindings.clear();
     this.#pendingFunctionCalls.clear();
     this.#mcpApprovalInvocations.clear();
     this.#completedToolCalls.clear();
@@ -1289,12 +1317,18 @@ export class RealtimeSession<
           { ...trustedToolCall },
           agent,
         );
+        const perCallApproval = bindMcpApprovalRequests(
+          this.#context,
+          trustedApprovalItem,
+          approvalItem,
+        );
         this.#getPendingFunctionCalls(agent).set(toolCall.callId, {
           toolCall: trustedToolCall,
           tool,
           agent,
           dispatchSnapshot,
           approvalItem: trustedApprovalItem,
+          perCallApproval,
           fingerprint: invocation.fingerprint,
           connectionGeneration: invocation.connectionGeneration,
           preparedInput,
@@ -1513,6 +1547,11 @@ export class RealtimeSession<
 
         const functionTool = functionToolMap.get(toolCall.name);
         if (functionTool) {
+          this.#registerFunctionToolInvocation(
+            filteredSnapshot.agent,
+            functionTool,
+            invocation,
+          );
           await this.#executeFunctionToolCall(
             toolCall,
             functionTool,
@@ -1718,15 +1757,29 @@ export class RealtimeSession<
         this.emit('error', { type: 'error', error: err });
       }
     });
+    const playback = getPlaybackEvents(this.#transport);
+    if (playback) playback.sessionAttached = true;
     this.#transport.on('audio', (event) => {
-      if (!this.#audioStarted) {
-        this.#audioStarted = true;
+      // An earlier transport listener may have stopped this frame.
+      const frame = playback?.audio;
+      if (frame && (frame.interrupted || !frame.isCurrent())) return;
+      const part = frame?.part;
+      if (
+        !this.#playingAudio ||
+        (part && !samePlaybackPart(this.#playingAudio.part, part))
+      ) {
+        const playing = { part };
+        this.#playingAudio = playing;
         this.emit('audio_start', this.#context, this.#currentAgent);
+        // A listener may synchronously stop this audio or start another response.
+        if (frame && (this.#playingAudio !== playing || !frame.isCurrent()))
+          return;
       }
+      frame?.deliver();
       this.emit('audio', event);
     });
     this.#transport.on('turn_started', (event) => {
-      this.#audioStarted = false;
+      if (!this.#playingAudio?.part) this.#playingAudio = undefined;
       const responseId = getStartedResponseId(event);
       this.#activeResponseId = responseId;
       this.#responseGeneration += 1;
@@ -1797,9 +1850,11 @@ export class RealtimeSession<
     });
 
     this.#transport.on('audio_done', () => {
-      if (this.#audioStarted) {
-        this.#audioStarted = false;
+      const done = playback?.audio_done;
+      if (done && !done(this.#playingAudio?.part)) {
+        return;
       }
+      this.#playingAudio = undefined;
       this.emit('audio_stopped', this.#context, this.#currentAgent);
     });
 
@@ -1901,9 +1956,12 @@ export class RealtimeSession<
     });
 
     this.#transport.on('audio_interrupted', () => {
-      if (this.#audioStarted) {
-        this.#audioStarted = false;
-      }
+      const stop = playback?.audio_interrupted;
+      if (stop && !stop()) return;
+      // An adapter can stop its own player inside an earlier audio listener.
+      const frame = playback?.audio;
+      if (frame) frame.interrupted = true;
+      this.#playingAudio = undefined;
       this.emit('audio_interrupted', this.#context, this.#currentAgent);
     });
 
@@ -2056,6 +2114,7 @@ export class RealtimeSession<
     this.#resetToolInvocationState();
     this.#responseGeneration = 0;
     this.#activeResponseId = undefined;
+    this.#playingAudio = undefined;
     this.#outputGuardrailDeltaState.clear();
     this.#interruptedByGuardrail = {};
     this.#pendingResponseDispatchSnapshot = undefined;
@@ -2151,6 +2210,7 @@ export class RealtimeSession<
     this.#connectionGeneration += 1;
     this.#responseGeneration = 0;
     this.#activeResponseId = undefined;
+    this.#playingAudio = undefined;
     this.#outputGuardrailDeltaState.clear();
     this.#interruptedByGuardrail = {};
     this.#pendingResponseDispatchSnapshot = undefined;
@@ -2266,6 +2326,11 @@ export class RealtimeSession<
         : this.#currentAgent;
     const pending = this.#pendingFunctionCalls.get(agent)?.get(toolCall.callId);
     if (pending) {
+      if (pending.perCallApproval && !this.#issuedApprovals.has(approvalItem)) {
+        throw new UserError(
+          'Use the per-call MCP approval request from the current session.',
+        );
+      }
       if (pending.connectionGeneration !== this.#connectionGeneration) {
         throw new ModelBehaviorError(
           `Tool call ID ${toolCall.callId} approval belongs to a closed realtime connection.`,
@@ -2304,6 +2369,7 @@ export class RealtimeSession<
       ...validateToolInvocationApproval(this.#context, agent, tool, toolCall),
       connectionGeneration: this.#connectionGeneration,
     };
+    this.#registerFunctionToolInvocation(agent, tool, invocation);
     return {
       toolCall,
       tool,
@@ -2342,12 +2408,12 @@ export class RealtimeSession<
         `Tool call ID ${issued.callId} no longer has a pending realtime invocation.`,
       );
     }
-    if (issued?.kind === 'function') {
-      issued.decisionState = 'decided';
-    }
     const effectiveApprovalItem =
       pending?.approvalItem ?? issued?.trustedApprovalItem ?? approvalItem;
     this.#context.approveTool(effectiveApprovalItem, options);
+    if (issued?.kind === 'function') {
+      issued.decisionState = 'decided';
+    }
     const toolName =
       effectiveApprovalItem.toolName ??
       ('name' in effectiveApprovalItem.rawItem
@@ -2414,12 +2480,12 @@ export class RealtimeSession<
         `Tool call ID ${issued.callId} no longer has a pending realtime invocation.`,
       );
     }
-    if (issued?.kind === 'function') {
-      issued.decisionState = 'decided';
-    }
     const effectiveApprovalItem =
       pending?.approvalItem ?? issued?.trustedApprovalItem ?? approvalItem;
     this.#context.rejectTool(effectiveApprovalItem, options);
+    if (issued?.kind === 'function') {
+      issued.decisionState = 'decided';
+    }
 
     // we still need to simulate a tool call to the agent to let the agent know
     const toolName =

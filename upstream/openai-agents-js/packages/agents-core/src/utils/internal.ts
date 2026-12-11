@@ -16,6 +16,7 @@ export {
 } from '../runner/items';
 export { normalizeToolAllowedCallers } from './toolCallers';
 export { snapshotRawUsage } from './rawUsage';
+export { getFetchHeaderReader } from './retryHeaders';
 export { snapshotTestingValue } from './testingSnapshot';
 export {
   prepareFunctionToolInput,
@@ -35,9 +36,12 @@ export {
   logToolActionWarning,
 } from '../logger';
 export {
+  bindMcpApprovalRequests,
+  clearMcpApprovalCalls,
   getBoundToolInvocationRejectionMessage,
   getHostedMcpApprovalToolName,
   getToolInvocationApproval,
+  registerFunctionToolInvocation,
   getToolInvocationRejectionMessage,
   validateHandoffToolInvocation,
   validateToolInvocationApproval,

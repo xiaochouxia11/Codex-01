@@ -3,6 +3,7 @@ import { AgentHooks } from './lifecycle';
 import {
   getAllMcpTools,
   type MCPServer,
+  type MCPToolApprovalPolicy,
   type MCPToolErrorFunction,
 } from './mcp';
 import type { Model, ModelSettings, Prompt } from './model';
@@ -70,7 +71,10 @@ import {
 } from './utils/standardSchema';
 import { prepareOpenAIStrictToolSchema } from './utils/strictToolSchema';
 import { saveAgentToolRunResult } from './agentToolRunResults';
-import { registerAgentToolSourceAgent } from './agentToolSourceRegistry';
+import {
+  getPreparedAgentToolState,
+  registerAgentToolSourceAgent,
+} from './agentToolSourceRegistry';
 import type { AgentToolInvocation } from './agentToolInvocation';
 import {
   getToolUsageRecorder,
@@ -390,10 +394,36 @@ export interface AgentConfiguration<
    */
   mcpServers: MCPServer[];
 
-  /**
-   * Configuration for MCP servers used by this agent.
-   */
+  /** Configuration for MCP servers used by this agent. */
   mcpConfig: {
+    /**
+     * Ask for approval before running local MCP tools. Set this to true for
+     * every call, or return true from a callback to ask for a specific call.
+     * Defaults to false. Direct server.callTool() calls bypass the runner.
+     *
+     * The built-in transports check the listed tool definition before sending
+     * a call. If it changes, start a new run with the updated tools. A custom
+     * server must check its own listing before sending the call.
+     *
+     * Upgrade every worker before enabling this policy. Save the pending run
+     * with state.toString() or JSON.stringify(state). Restore it with the same
+     * policy, server connections and accounts. Then approve one call at a time
+     * and pass that state directly to the runner. Restoring a saved run keeps
+     * rejections but requires fresh approval for pending local MCP calls.
+     * A parent rejection stops the matching call under every nested resume
+     * strategy. Use the default merge strategy to pass approvals to a child
+     * with its own context.
+     *
+     * @example
+     * ```ts
+     * mcpConfig: {
+     *   includeServerInToolNames: true,
+     *   toolNeedsApproval: (_, tool) =>
+     *     tool.server !== booking || tool.name !== 'list_open_dates',
+     * }
+     * ```
+     */
+    toolNeedsApproval?: MCPToolApprovalPolicy;
     /**
      * Try to convert MCP tool schemas to strict JSON schema.
      */
@@ -413,8 +443,8 @@ export interface AgentConfiguration<
 
   /**
    * A list of checks that run in parallel to the agent by default; set `runInParallel` to false to
-   * block LLM/tool calls until the guardrail completes. Runs only if the agent is the first agent
-   * in the chain.
+   * block model calls until the guardrail completes. Checks initial and staged input.
+   * With runHandoffInputGuardrails, also checks filtered input on entry after a handoff.
    */
   inputGuardrails: InputGuardrail[];
 
@@ -844,6 +874,64 @@ export class Agent<
           includeSchema,
         )
       : undefined;
+    const resolveContext = (
+      context: RunContext<TContext> | undefined,
+      input: unknown,
+    ) => {
+      const runContextBase: RunContext<TContext> =
+        runOptions?.context instanceof RunContext
+          ? runOptions.context
+          : typeof runOptions?.context !== 'undefined'
+            ? new RunContext(runOptions.context)
+            : context instanceof RunContext
+              ? context
+              : typeof context !== 'undefined'
+                ? new RunContext(context as TContext)
+                : new RunContext<TContext>();
+      const shouldClearToolInput =
+        !shouldCaptureToolInput &&
+        typeof runContextBase.toolInput !== 'undefined';
+      const runContext: RunContext<TContext> =
+        shouldCaptureToolInput &&
+        typeof runContextBase._forkWithToolInput === 'function'
+          ? runContextBase._forkWithToolInput(input)
+          : shouldClearToolInput &&
+              typeof runContextBase._forkWithoutToolInput === 'function'
+            ? runContextBase._forkWithoutToolInput()
+            : runContextBase;
+      return runContext;
+    };
+    const restore = async (
+      serialized: string,
+      context: RunContext<TContext> | undefined,
+      runContext: RunContext<TContext>,
+      prepared?: RunState<TContext, TAgent>,
+    ) => {
+      const contextStrategy = resumeState?.contextStrategy ?? 'merge';
+      if (contextStrategy === 'preferSerialized') {
+        return (
+          prepared ?? RunState.fromString<TContext, TAgent>(this, serialized)
+        );
+      }
+      if (contextStrategy === 'merge' && context && runContext !== context) {
+        runContext._mergeApprovalState(context);
+      }
+      if (prepared) {
+        // Publish approval changes only when this invocation actually starts.
+        runContext._mergeApprovalState(prepared._context);
+        if (contextStrategy === 'merge' && runContext.toolInput === undefined) {
+          runContext.toolInput = prepared._context.toolInput;
+        }
+        prepared._context = runContext;
+        return prepared;
+      }
+      return RunState.fromStringWithContext<TContext, TAgent>(
+        this,
+        serialized,
+        runContext,
+        { contextStrategy },
+      );
+    };
     const baseTool = tool<ToolInputParametersStrict, TContext, string>({
       name: resolvedToolName,
       description: toolDescription ?? '',
@@ -858,32 +946,12 @@ export class Agent<
         details?: ToolCallDetails,
       ) => {
         const typedParams = params as ToolExecuteArgument<TParameters>;
-        const runContextBase: RunContext<TContext> =
-          runOptions?.context instanceof RunContext
-            ? runOptions.context
-            : typeof runOptions?.context !== 'undefined'
-              ? new RunContext(runOptions.context)
-              : context instanceof RunContext
-                ? context
-                : typeof context !== 'undefined'
-                  ? new RunContext(context as TContext)
-                  : new RunContext<TContext>();
+        const runContext = resolveContext(context, typedParams);
         const agentToolInvocation: AgentToolInvocation = {
           toolName: details?.toolCall?.name ?? baseTool.name,
           toolCallId: details?.toolCall?.callId,
           toolArguments: details?.toolCall?.arguments,
         };
-        const shouldClearToolInput =
-          !shouldCaptureToolInput &&
-          typeof runContextBase.toolInput !== 'undefined';
-        const runContext: RunContext<TContext> =
-          shouldCaptureToolInput &&
-          typeof runContextBase._forkWithToolInput === 'function'
-            ? runContextBase._forkWithToolInput(typedParams)
-            : shouldClearToolInput &&
-                typeof runContextBase._forkWithoutToolInput === 'function'
-              ? runContextBase._forkWithoutToolInput()
-              : runContextBase;
         const resolvedInput = await resolveAgentToolInput({
           params: typedParams,
           schemaInfo,
@@ -910,34 +978,20 @@ export class Agent<
           runner,
           getToolCallParentSpanFromDetails(details),
         );
-        const resumeContextStrategy = resumeState?.contextStrategy ?? 'merge';
-        const resumeContext =
-          resumeContextStrategy === 'preferSerialized' ? undefined : runContext;
         let runInput: string | AgentInputItem[] | RunState<TContext, TAgent> =
           resolvedInput;
         if (details?.resumeState) {
-          if (resumeContextStrategy === 'preferSerialized' || !resumeContext) {
-            runInput = await RunState.fromString<TContext, TAgent>(
-              this,
-              details.resumeState,
-            );
-          } else {
-            if (
-              resumeContextStrategy === 'merge' &&
-              context &&
-              resumeContext !== context
-            ) {
-              resumeContext._mergeApprovalState(context);
+          runInput = await restore(
+            details.resumeState,
+            context,
+            runContext,
+            getPreparedAgentToolState(details),
+          );
+          if (context && runInput._context !== context) {
+            for (const item of runInput.getInterruptions()) {
+              const rejection = context._getMcpRejection(item);
+              if (rejection) runInput._context.rejectTool(item, rejection);
             }
-            runInput = await RunState.fromStringWithContext<TContext, TAgent>(
-              this,
-              details.resumeState,
-              resumeContext,
-              {
-                contextStrategy:
-                  resumeContextStrategy === 'replace' ? 'replace' : 'merge',
-              },
-            );
           }
         }
         // Only flip to streaming mode when a handler is provided to avoid extra overhead for callers that do not need events.
@@ -1107,7 +1161,17 @@ export class Agent<
         return agentTool;
       },
     };
-    registerAgentToolSourceAgent(agentTool, this);
+    registerAgentToolSourceAgent(agentTool, this, {
+      checksHandoffs: () =>
+        (runOptions?.runHandoffInputGuardrails ??
+          runConfig?.runHandoffInputGuardrails) === true,
+      restore: (serialized, context, input) =>
+        restore(
+          serialized,
+          context,
+          resolveContext(context, input)._cloneForRunStateDeserialization(),
+        ),
+    });
 
     return agentTool;
   }
