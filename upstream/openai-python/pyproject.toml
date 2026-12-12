@@ -1,6 +1,6 @@
 [project]
 name = "openai"
-version = "3.66.0"
+version = "3.68.0"
 description = "The official Python library for the openai API"
 dynamic = ["readme"]
 license = "Apache-2.0"
@@ -179,6 +179,11 @@ exclude = [
     "tests/respx2", "src/openai/_vendor", "scripts/hatch_metadata.py",
     "examples/realtime/audio_util.py", "examples/realtime/push_to_talk_app.py",
 ]
+
+[[tool.ty.overrides]]
+include = ["examples/responses/client_side_video_understanding/media.py"]
+[tool.ty.overrides.analysis]
+allowed-unresolved-imports = ["av", "av.stream"]
 
 [tool.ty.rules]
 unused-type-ignore-comment = "error"
