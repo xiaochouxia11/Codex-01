@@ -154,26 +154,24 @@ static char *get_repo_path(const char *repo, int *is_bundle)
 	return canon;
 }
 
-struct collect_alternates_data {
-	struct strvec *alternates;
-	bool required;
-};
-
-static int collect_one_alternate(struct string_list_item *item, void *cb_data)
+static int add_one_reference(struct string_list_item *item, void *cb_data)
 {
-	struct collect_alternates_data *data = cb_data;
 	struct strbuf err = STRBUF_INIT;
+	int *required = cb_data;
 	char *ref_git = compute_alternate_path(item->string, &err);
 
 	if (!ref_git) {
-		if (data->required)
+		if (*required)
 			die("%s", err.buf);
 		else
 			fprintf(stderr,
 				_("info: Could not add alternate for '%s': %s\n"),
 				item->string, err.buf);
 	} else {
-		strvec_pushf(data->alternates, "%s/objects", ref_git);
+		struct strbuf sb = STRBUF_INIT;
+		strbuf_addf(&sb, "%s/objects", ref_git);
+		odb_add_to_alternates_file(the_repository->objects, sb.buf);
+		strbuf_release(&sb);
 	}
 
 	strbuf_release(&err);
@@ -181,7 +179,17 @@ static int collect_one_alternate(struct string_list_item *item, void *cb_data)
 	return 0;
 }
 
-static void read_alternates(struct strvec *alternates, const char *src_repo)
+static void setup_reference(void)
+{
+	int required = 1;
+	for_each_string_list(&option_required_reference,
+			     add_one_reference, &required);
+	required = 0;
+	for_each_string_list(&option_optional_reference,
+			     add_one_reference, &required);
+}
+
+static void copy_alternates(struct strbuf *src, const char *src_repo)
 {
 	/*
 	 * Read from the source objects/info/alternates file
@@ -195,70 +203,29 @@ static void read_alternates(struct strvec *alternates, const char *src_repo)
 	 * to turn entries with paths relative to the original
 	 * absolute, so that they can be used in the new repository.
 	 */
-	FILE *in;
-	struct strbuf path = STRBUF_INIT;
+	FILE *in = xfopen(src->buf, "r");
 	struct strbuf line = STRBUF_INIT;
-
-	strbuf_addf(&path, "%s/objects/info/alternates", src_repo);
-
-	in = fopen(path.buf, "r");
-	if (!in) {
-		if (errno == ENOENT)
-			goto out;
-		die_errno("could not read alternates file '%s'", path.buf);
-	}
 
 	while (strbuf_getline(&line, in) != EOF) {
 		char *abs_path;
 		if (!line.len || line.buf[0] == '#')
 			continue;
 		if (is_absolute_path(line.buf)) {
-			strvec_push(alternates, line.buf);
+			odb_add_to_alternates_file(the_repository->objects,
+						   line.buf);
 			continue;
 		}
 		abs_path = mkpathdup("%s/objects/%s", src_repo, line.buf);
 		if (!normalize_path_copy(abs_path, abs_path))
-			strvec_push(alternates, abs_path);
+			odb_add_to_alternates_file(the_repository->objects,
+						   abs_path);
 		else
 			warning("skipping invalid relative alternate: %s/%s",
 				src_repo, line.buf);
 		free(abs_path);
 	}
-
-out:
-	strbuf_release(&path);
 	strbuf_release(&line);
-	if (in)
-		fclose(in);
-}
-
-static void collect_alternates(struct strvec *alternates,
-			       const char *local_source_repo)
-{
-	if (option_required_reference.nr || option_optional_reference.nr) {
-		struct collect_alternates_data data = {
-			.alternates = alternates,
-			.required = true,
-		};
-
-		for_each_string_list(&option_required_reference,
-				     collect_one_alternate, &data);
-		data.required = false;
-		for_each_string_list(&option_optional_reference,
-				     collect_one_alternate, &data);
-	}
-
-	if (local_source_repo) {
-		struct strbuf commondir = STRBUF_INIT;
-
-		get_common_dir(&commondir, local_source_repo);
-		if (option_shared)
-			strvec_pushf(alternates, "%s/objects", commondir.buf);
-		else
-			read_alternates(alternates, commondir.buf);
-
-		strbuf_release(&commondir);
-	}
+	fclose(in);
 }
 
 static void mkdir_if_missing(const char *pathname, mode_t mode)
@@ -334,9 +301,11 @@ static void copy_or_link_directory(struct strbuf *src, struct strbuf *dest,
 			continue;
 		}
 
-		/* Alternates were already handled earlier. */
-		if (!fspathcmp(iter->relative_path, "info/alternates"))
+		/* Files that cannot be copied bit-for-bit... */
+		if (!fspathcmp(iter->relative_path, "info/alternates")) {
+			copy_alternates(src, src_repo);
 			continue;
+		}
 
 		if (unlink(dest->buf) && errno != ENOENT)
 			die_errno(_("failed to unlink '%s'"), dest->buf);
@@ -378,27 +347,15 @@ static void copy_or_link_directory(struct strbuf *src, struct strbuf *dest,
 	dir_iterator_free(iter);
 }
 
-static bool is_using_default_object_storage_format(const char *repo_path)
-{
-	struct repository_format format = REPOSITORY_FORMAT_INIT;
-	struct strbuf config = STRBUF_INIT;
-	bool is_default;
-
-	get_common_dir(&config, repo_path);
-	strbuf_addstr(&config, "/config");
-	read_repository_format(&format, config.buf);
-
-	is_default = format.object_storage_format == OBJECT_STORAGE_FORMAT_FILES &&
-		!format.object_storage_payload;
-
-	clear_repository_format(&format);
-	strbuf_release(&config);
-	return is_default;
-}
-
 static void clone_local(const char *src_repo, const char *dest_repo)
 {
-	if (!option_shared) {
+	if (option_shared) {
+		struct strbuf alt = STRBUF_INIT;
+		get_common_dir(&alt, src_repo);
+		strbuf_addstr(&alt, "/objects");
+		odb_add_to_alternates_file(the_repository->objects, alt.buf);
+		strbuf_release(&alt);
+	} else {
 		struct strbuf src = STRBUF_INIT;
 		struct strbuf dest = STRBUF_INIT;
 		get_common_dir(&src, src_repo);
@@ -590,7 +547,7 @@ static void update_remote_refs(const struct ref *refs,
 		opt.transport = transport;
 		opt.progress = transport->progress;
 
-		if (check_connected(the_repository, iterate_ref_map, &rm, &opt))
+		if (check_connected(iterate_ref_map, &rm, &opt))
 			die(_("remote did not send all necessary objects"));
 	}
 
@@ -681,8 +638,7 @@ static int git_sparse_checkout_init(const char *repo)
 static int checkout(int submodule_progress,
 		    struct list_objects_filter_options *filter_options,
 		    int filter_submodules,
-		    enum ref_storage_format ref_storage_format,
-		    enum object_storage_format object_storage_format)
+		    enum ref_storage_format ref_storage_format)
 {
 	struct object_id oid;
 	char *head;
@@ -769,12 +725,8 @@ static int checkout(int submodule_progress,
 		}
 
 		if (ref_storage_format != REF_STORAGE_FORMAT_UNKNOWN)
-			strvec_pushf(&cmd.args, "--ref-storage-format=%s",
+			strvec_pushf(&cmd.args, "--ref-format=%s",
 				     ref_storage_format_to_name(ref_storage_format));
-
-		if (object_storage_format != OBJECT_STORAGE_FORMAT_UNKNOWN)
-			strvec_pushf(&cmd.args, "--object-storage-format=%s",
-				     object_storage_format_to_name(object_storage_format));
 
 		if (filter_submodules && filter_options->choice)
 			strvec_pushf(&cmd.args, "--filter=%s",
@@ -941,7 +893,6 @@ int cmd_clone(int argc,
 	int submodule_progress;
 	int filter_submodules = 0;
 	int hash_algo;
-	enum object_storage_format object_storage_format = OBJECT_STORAGE_FORMAT_UNKNOWN;
 	enum ref_storage_format ref_storage_format = REF_STORAGE_FORMAT_UNKNOWN;
 	const int do_not_override_repo_unix_permissions = -1;
 	int option_reject_shallow = -1; /* unspecified */
@@ -950,8 +901,7 @@ int cmd_clone(int argc,
 	char *option_origin = NULL;
 	struct string_list option_not = STRING_LIST_INIT_NODUP;
 	const char *real_git_dir = NULL;
-	const char *ref_storage_format_uri = NULL;
-	const char *object_storage_format_uri = NULL;
+	const char *ref_format = NULL;
 	const char *option_upload_pack = "git-upload-pack";
 	int option_progress = -1;
 	int option_sparse_checkout = 0;
@@ -1031,11 +981,8 @@ int cmd_clone(int argc,
 			 N_("any cloned submodules will be shallow")),
 		OPT_STRING(0, "separate-git-dir", &real_git_dir, N_("gitdir"),
 			   N_("separate git dir from working tree")),
-		OPT_STRING(0, "ref-storage-format", &ref_storage_format_uri, N_("format"),
-			   N_("specify the reference storage format to use")),
-		OPT_STRING(0, "object-storage-format", &object_storage_format_uri, N_("format"),
-			   N_("specify the object storage format to use")),
-		OPT_ALIAS_F(0, "ref-format", "ref-storage-format", PARSE_OPT_HIDDEN),
+		OPT_STRING(0, "ref-format", &ref_format, N_("format"),
+			   N_("specify the reference format to use")),
 		OPT_STRING_LIST('c', "config", &option_config, N_("key=value"),
 				N_("set config inside the new repository")),
 		OPT_STRING_LIST(0, "server-option", &server_options,
@@ -1052,7 +999,6 @@ int cmd_clone(int argc,
 			   N_("uri"), N_("a URI for downloading bundles before fetching from origin remote")),
 		OPT_END()
 	};
-	struct strvec alternates = STRVEC_INIT;
 
 	const char * const builtin_clone_usage[] = {
 		N_("git clone [<options>] [--] <repo> [<dir>]"),
@@ -1081,16 +1027,10 @@ int cmd_clone(int argc,
 	if (option_single_branch == -1)
 		option_single_branch = deepen ? 1 : 0;
 
-	if (ref_storage_format_uri) {
-		ref_storage_format = ref_storage_format_by_uri(ref_storage_format_uri, NULL);
+	if (ref_format) {
+		ref_storage_format = ref_storage_format_by_name(ref_format);
 		if (ref_storage_format == REF_STORAGE_FORMAT_UNKNOWN)
-			die(_("unknown ref storage format '%s'"), ref_storage_format_uri);
-	}
-
-	if (object_storage_format_uri) {
-		object_storage_format = object_storage_format_by_uri(object_storage_format_uri, NULL);
-		if (object_storage_format == OBJECT_STORAGE_FORMAT_UNKNOWN)
-			die(_("unknown object storage format '%s'"), object_storage_format_uri);
+			die(_("unknown ref storage format '%s'"), ref_format);
 	}
 
 	if (option_mirror) {
@@ -1167,7 +1107,7 @@ int cmd_clone(int argc,
 	sigchain_push_common(remove_junk_on_signal);
 
 	if (!option_bare) {
-		if (safe_create_leading_directories_no_share_const(work_tree) < 0)
+		if (safe_create_leading_directories_const(the_repository, work_tree) < 0)
 			die_errno(_("could not create leading directories of '%s'"),
 				  work_tree);
 		if (dest_exists)
@@ -1187,7 +1127,7 @@ int cmd_clone(int argc,
 			junk_git_dir_flags |= REMOVE_DIR_KEEP_TOPLEVEL;
 		junk_git_dir = git_dir;
 	}
-	if (safe_create_leading_directories_no_share_const(git_dir) < 0)
+	if (safe_create_leading_directories_const(the_repository, git_dir) < 0)
 		die(_("could not create leading directories of '%s'"), git_dir);
 
 	if (0 <= option_verbosity) {
@@ -1245,10 +1185,10 @@ int cmd_clone(int argc,
 	 * repository, and reference backends may persist that information into
 	 * their on-disk data structures.
 	 */
-	create_repository(the_repository, git_dir, real_git_dir, work_tree,
-			  option_template, GIT_HASH_UNKNOWN,
-			  ref_storage_format_uri, object_storage_format_uri,
-			  do_not_override_repo_unix_permissions, NULL);
+	init_db(the_repository, git_dir, real_git_dir, work_tree, option_template,
+		GIT_HASH_UNKNOWN, ref_storage_format, NULL,
+		do_not_override_repo_unix_permissions,
+		INIT_DB_QUIET | INIT_DB_SKIP_REFDB);
 
 	if (real_git_dir) {
 		free((char *)git_dir);
@@ -1290,8 +1230,7 @@ int cmd_clone(int argc,
 	 * This is sufficient for Git commands to discover the Git directory.
 	 */
 	initialize_repository_version(the_repository, GIT_HASH_UNKNOWN,
-				      the_repository->ref_storage_format,
-				      the_repository->object_storage_format, 1);
+				      the_repository->ref_storage_format, 1);
 
 	refs_create_refdir_stubs(the_repository, git_dir, NULL);
 
@@ -1372,6 +1311,9 @@ int cmd_clone(int argc,
 		strbuf_reset(&key);
 	}
 
+	if (option_required_reference.nr || option_optional_reference.nr)
+		setup_reference();
+
 	remote = remote_get_early(remote_name);
 
 	if (!option_rev)
@@ -1397,26 +1339,8 @@ int cmd_clone(int argc,
 			is_local = 0;
 		}
 	}
-
-	/*
-	 * Local clones copy or hardlink the object directory of the source repository
-	 * into the destination. This only works when both repositories use the "files"
-	 * object storage format.
-	 */
-	if (is_local &&
-	    (!is_using_default_object_storage_format(path) || !is_using_default_object_storage_format(git_dir))) {
-		if (option_local > 0)
-			die(_("cannot perform local clone with non-default object storage format"));
-		else
-			warning(_("falling back to non-local clone because of non-default object storage format"));
-		is_local = 0;
-	}
-
 	if (option_local > 0 && !is_local)
 		warning(_("--local is ignored"));
-
-	collect_alternates(&alternates, is_local ? path : NULL);
-	create_object_database(the_repository, &alternates);
 
 	transport = transport_get(remote, path ? path : remote->url.v[0]);
 	transport_set_verbosity(transport, option_verbosity, option_progress);
@@ -1518,12 +1442,9 @@ int cmd_clone(int argc,
 	 * ours to the same thing.
 	 */
 	hash_algo = hash_algo_by_ptr(transport_get_hash_algo(transport));
-	initialize_repository_version(the_repository, hash_algo,
-				      the_repository->ref_storage_format,
-				      the_repository->object_storage_format, 1);
+	initialize_repository_version(the_repository, hash_algo, the_repository->ref_storage_format, 1);
 	repo_set_hash_algo(the_repository, hash_algo);
 	create_reference_database(the_repository, NULL, 1);
-	startup_info->have_repository = 1;
 
 	/*
 	 * Before fetching from the remote, download and install bundle
@@ -1710,15 +1631,13 @@ int cmd_clone(int argc,
 	err = checkout(submodule_progress,
 		       &filter_options,
 		       filter_submodules,
-		       ref_storage_format,
-		       object_storage_format);
+		       ref_storage_format);
 
 	list_objects_filter_release(&filter_options);
 
 	string_list_clear(&option_not, 0);
 	string_list_clear(&option_config, 0);
 	string_list_clear(&server_options, 0);
-	strvec_clear(&alternates);
 
 	free(remote_name);
 	strbuf_release(&reflog_msg);

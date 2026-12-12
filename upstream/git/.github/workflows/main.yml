@@ -220,9 +220,12 @@ jobs:
       shell: bash
       run: |
         cmake `pwd`/contrib/buildsystems/ -DCMAKE_PREFIX_PATH=`pwd`/compat/vcbuild/vcpkg/installed/x64-windows \
-        -DNO_GETTEXT=YesPlease -DPERL_TESTS=OFF -DPYTHON_TESTS=OFF -DCURL_NO_CURL_CMAKE=ON
+        -DNO_GETTEXT=YesPlease -DPERL_TESTS=OFF -DPYTHON_TESTS=OFF \
+        -DCURL_NO_CURL_CMAKE=ON -DCMAKE_GENERATOR_PLATFORM=x64
     - name: MSBuild
-      run: msbuild git.sln -property:Configuration=Release -property:Platform=x64 -maxCpuCount:4 -property:PlatformToolset=v142
+      run: |
+        $sln = if (Test-Path git.slnx) { 'git.slnx' } else { 'git.sln' }
+        msbuild $sln -property:Configuration=Release -property:Platform=x64 -maxCpuCount:4
     - name: bundle artifact tar
       shell: bash
       env:
@@ -352,10 +355,10 @@ jobs:
             pool: macos-15
           - jobname: osx-reftable
             cc: clang
-            pool: macos-26
+            pool: macos-15
           - jobname: osx-gcc
             cc: gcc-13
-            pool: macos-26
+            pool: macos-15
           - jobname: osx-meson
             cc: clang
             pool: macos-15
@@ -405,8 +408,13 @@ jobs:
         - jobname: linux-sha256
           image: ubuntu:rolling
           cc: clang
-        - jobname: linux-feature-testbed
-          image: ubuntu:latest
+        - jobname: linux-reftable
+          image: ubuntu:rolling
+          cc: clang
+        - jobname: linux-TEST-vars
+          image: ubuntu:20.04
+          cc: gcc
+          cc_package: gcc-8
         - jobname: linux-breaking-changes
           cc: gcc
           image: ubuntu:rolling
@@ -426,8 +434,9 @@ jobs:
           cc: gcc
         - jobname: linux-musl-meson
           image: alpine:latest
+        # Supported until 2025-04-02.
         - jobname: linux32
-          image: i386/debian:latest
+          image: i386/ubuntu:20.04
         # A RHEL 8 compatible distro.  Supported until 2029-05-31.
         - jobname: almalinux-8
           image: almalinux:8
@@ -448,7 +457,7 @@ jobs:
     steps:
     - name: prepare libc6 for actions
       if: matrix.vector.jobname == 'linux32'
-      run: apt-get -q update && apt-get -q -y install libc6-amd64 lib64stdc++6
+      run: apt -q update && apt -q -y install libc6-amd64 lib64stdc++6
     - name: install git in container
       run: |
         if command -v git

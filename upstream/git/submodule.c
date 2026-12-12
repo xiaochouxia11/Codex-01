@@ -543,7 +543,6 @@ static void show_submodule_header(struct diff_options *o,
 		struct commit **left, struct commit **right,
 		struct commit_list **merge_bases)
 {
-	struct repository *repo = sub ? sub : o->repo;
 	const char *message = NULL;
 	struct strbuf sb = STRBUF_INIT;
 	int fast_forward = 0, fast_backward = 0;
@@ -600,9 +599,9 @@ static void show_submodule_header(struct diff_options *o,
 
 output_header:
 	strbuf_addf(&sb, "Submodule %s ", path);
-	strbuf_repo_add_unique_abbrev(&sb, repo, one, DEFAULT_ABBREV);
+	strbuf_add_unique_abbrev(&sb, one, DEFAULT_ABBREV);
 	strbuf_addstr(&sb, (fast_backward || fast_forward) ? ".." : "...");
-	strbuf_repo_add_unique_abbrev(&sb, repo, two, DEFAULT_ABBREV);
+	strbuf_add_unique_abbrev(&sb, two, DEFAULT_ABBREV);
 	if (message)
 		strbuf_addf(&sb, " %s\n", message);
 	else
@@ -2611,35 +2610,34 @@ void absorb_git_dir_into_superproject(const char *path,
 	absorb_git_dir_into_superproject_recurse(path, super_prefix);
 }
 
-int get_superproject_working_tree(struct repository *r, struct strbuf *buf)
+int get_superproject_working_tree(struct strbuf *buf)
 {
 	struct child_process cp = CHILD_PROCESS_INIT;
 	struct strbuf sb = STRBUF_INIT;
 	struct strbuf one_up = STRBUF_INIT;
-	struct strbuf target_wt = STRBUF_INIT;
-	const char *worktree;
+	char *cwd = xgetcwd();
 	int ret = 0;
 	const char *subpath;
 	int code;
 	ssize_t len;
 
-	worktree = repo_get_work_tree(r);
-	if (!worktree)
+	if (!is_inside_work_tree(the_repository))
+		/*
+		 * FIXME:
+		 * We might have a superproject, but it is harder
+		 * to determine.
+		 */
 		goto out;
 
-	if (!strbuf_realpath(&target_wt, worktree, 0))
+	if (!strbuf_realpath(&one_up, "../", 0))
 		goto out;
 
-	strbuf_addf(&one_up, "%s/..", target_wt.buf);
-	if (!strbuf_realpath(&one_up, one_up.buf, 0))
-		goto out;
-
-	subpath = relative_path(target_wt.buf, one_up.buf, &sb);
+	subpath = relative_path(cwd, one_up.buf, &sb);
 
 	prepare_submodule_repo_env(&cp.env);
 	strvec_pop(&cp.env);
 
-	strvec_pushl(&cp.args, "--literal-pathspecs", "-C", one_up.buf,
+	strvec_pushl(&cp.args, "--literal-pathspecs", "-C", "..",
 		     "ls-files", "-z", "--stage", "--full-name", "--",
 		     subpath, NULL);
 	strbuf_reset(&sb);
@@ -2650,14 +2648,14 @@ int get_superproject_working_tree(struct repository *r, struct strbuf *buf)
 	cp.git_cmd = 1;
 
 	if (start_command(&cp))
-		die(_("could not start ls-files in %s"), one_up.buf);
+		die(_("could not start ls-files in .."));
 
 	len = strbuf_read(&sb, cp.out, PATH_MAX);
 	close(cp.out);
 
 	if (starts_with(sb.buf, "160000")) {
 		int super_sub_len;
-		int wt_len = target_wt.len;
+		int cwd_len = strlen(cwd);
 		char *super_sub, *super_wt;
 
 		/*
@@ -2668,12 +2666,12 @@ int get_superproject_working_tree(struct repository *r, struct strbuf *buf)
 		super_sub = strchr(sb.buf, '\t') + 1;
 		super_sub_len = strlen(super_sub);
 
-		if (super_sub_len > wt_len ||
-		    strcmp(&target_wt.buf[wt_len - super_sub_len], super_sub))
-			BUG("returned path string doesn't match worktree?");
+		if (super_sub_len > cwd_len ||
+		    strcmp(&cwd[cwd_len - super_sub_len], super_sub))
+			BUG("returned path string doesn't match cwd?");
 
-		super_wt = xstrdup(target_wt.buf);
-		super_wt[wt_len - super_sub_len] = '\0';
+		super_wt = xstrdup(cwd);
+		super_wt[cwd_len - super_sub_len] = '\0';
 
 		strbuf_realpath(buf, super_wt, 1);
 		ret = 1;
@@ -2683,10 +2681,10 @@ int get_superproject_working_tree(struct repository *r, struct strbuf *buf)
 	code = finish_command(&cp);
 
 	if (code == 128)
-		/* parent directory is not a git repository */
+		/* '../' is not a git repository */
 		ret = 0;
 	else if (code == 0 && len == 0)
-		/* There is an unrelated git repository at parent directory */
+		/* There is an unrelated git repository at '../' */
 		ret = 0;
 	else if (code)
 		die(_("ls-tree returned unexpected return code %d"), code);
@@ -2694,7 +2692,7 @@ int get_superproject_working_tree(struct repository *r, struct strbuf *buf)
 out:
 	strbuf_release(&sb);
 	strbuf_release(&one_up);
-	strbuf_release(&target_wt);
+	free(cwd);
 	return ret;
 }
 

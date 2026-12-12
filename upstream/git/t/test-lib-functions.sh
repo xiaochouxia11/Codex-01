@@ -292,8 +292,6 @@ test_ref_exists () {
 # a reference. This is preferable to `! test_ref_exists` as this function is
 # able to distinguish actually-missing references from other, generic errors.
 test_ref_missing () {
-	local refname
-	eval refname="\$$#"
 	test_ref_exists "$@"
 	case "$?" in
 	2)
@@ -301,11 +299,11 @@ test_ref_missing () {
 		return 0
 		;;
 	0)
-		echo >&4 "test_ref_missing: '$refname' exists"
+		echo >&4 "test_ref_missing: reference exists"
 		return 1
 		;;
 	*)
-		echo >&4 "test_ref_missing: generic error while checking '$refname'"
+		echo >&4 "test_ref_missing: generic error"
 		return 1
 		;;
 	esac
@@ -1739,7 +1737,7 @@ test_detect_hash () {
 
 # Detect the ref format in use.
 test_detect_ref_format () {
-	echo "${GIT_TEST_DEFAULT_REF_STORAGE_FORMAT:-$GIT_TEST_BUILTIN_REF_STORAGE_FORMAT}"
+	echo "${GIT_TEST_DEFAULT_REF_FORMAT:-files}"
 }
 
 # Load common hash metadata and common placeholder object IDs for use with

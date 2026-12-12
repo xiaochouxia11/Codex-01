@@ -302,9 +302,7 @@ then
 		do
 			case "$line" in
 			*:*)
-				from_commit=${line%:*}
-				to_commit=${line#*:}
-				echo "$to_commit" >../map/"$from_commit";;
+				echo "${line%:*}" >../map/"${line#*:}";;
 			*)
 				die "Unable to load state from $state_branch:filter.map";;
 			esac

@@ -73,7 +73,7 @@ TAB %(refname)`.
 	using the same rules as _<pattern>_ above.
 
 `--include-root-refs`::
-	Also list root refs, such as `HEAD` or `ORIG_HEAD`.
+	List root refs (`HEAD` and pseudorefs) apart from regular refs.
 
 `--start-after=<marker>`::
     Allows paginating the output by skipping references up to and including the

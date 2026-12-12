@@ -26,39 +26,29 @@ static int append_loose_object(const struct object_id *oid,
 	return 0;
 }
 
-static uint32_t *subdir_seen_bitmap(struct odb_source_loose *loose,
-				    const struct object_id *oid,
-				    uint32_t *mask)
+static struct oidtree *odb_source_loose_cache(struct odb_source_loose *loose,
+					      const struct object_id *oid)
 {
 	int subdir_nr = oid->hash[0];
+	struct strbuf buf = STRBUF_INIT;
 	size_t word_bits = bitsizeof(loose->subdir_seen[0]);
 	size_t word_index = subdir_nr / word_bits;
+	size_t mask = (size_t)1u << (subdir_nr % word_bits);
+	uint32_t *bitmap;
 
 	if (subdir_nr < 0 ||
 	    (size_t) subdir_nr >= bitsizeof(loose->subdir_seen))
 		BUG("subdir_nr out of range");
 
-	*mask = (size_t)1u << (subdir_nr % word_bits);
-
-	return &loose->subdir_seen[word_index];
-}
-
-static struct oidtree *odb_source_loose_cache(struct odb_source_loose *loose,
-					      const struct object_id *oid)
-{
-	struct strbuf buf = STRBUF_INIT;
-	uint32_t *bitmap, mask;
-
-	bitmap = subdir_seen_bitmap(loose, oid, &mask);
+	bitmap = &loose->subdir_seen[word_index];
 	if (*bitmap & mask)
 		return loose->cache;
-
 	if (!loose->cache) {
 		ALLOC_ARRAY(loose->cache, 1);
 		oidtree_init(loose->cache);
 	}
 	strbuf_addstr(&buf, loose->base.path);
-	for_each_file_in_obj_subdir(oid->hash[0], &buf,
+	for_each_file_in_obj_subdir(subdir_nr, &buf,
 				    loose->base.odb->repo->hash_algo,
 				    append_loose_object,
 				    NULL, NULL,
@@ -66,19 +56,6 @@ static struct oidtree *odb_source_loose_cache(struct odb_source_loose *loose,
 	*bitmap |= mask;
 	strbuf_release(&buf);
 	return loose->cache;
-}
-
-/*
- * Mark an object as seen in the loose cache. Note that we only do this in case
- * the particular subdirectory was scanned already. If it wasn't, then the next
- * read would populate it anyway.
- */
-static void loose_cache_mark_seen(struct odb_source_loose *loose,
-				  const struct object_id *oid)
-{
-	uint32_t mask, *bitmap = subdir_seen_bitmap(loose, oid, &mask);
-	if (*bitmap & mask)
-		oidtree_insert(loose->cache, oid, NULL);
 }
 
 static int quick_has_loose(struct odb_source_loose *loose,
@@ -245,6 +222,16 @@ static enum odb_read_status odb_source_loose_read_object_info(struct odb_source 
 {
 	struct odb_source_loose *loose = odb_source_loose_downcast(source);
 	static struct strbuf buf = STRBUF_INIT;
+
+	/*
+	 * The second read shouldn't cause new loose objects to show up, unless
+	 * there was a race condition with a secondary process. We don't care
+	 * about this case though, so we simply skip reading loose objects a
+	 * second time.
+	 */
+	if (flags & OBJECT_INFO_SECOND_READ)
+		return ODB_READ_NOT_FOUND;
+
 	odb_loose_path(loose, &buf, oid);
 	return read_object_info_from_path(loose, buf.buf, oid, oi, flags, errmsg);
 }
@@ -487,6 +474,8 @@ static int odb_source_loose_for_each_object(struct odb_source *source,
 	/* There are no loose promisor objects, so we can return immediately. */
 	if ((opts->flags & ODB_FOR_EACH_OBJECT_PROMISOR_ONLY))
 		return 0;
+	if ((opts->flags & ODB_FOR_EACH_OBJECT_LOCAL_ONLY) && !source->local)
+		return 0;
 
 	if (opts->prefix)
 		return oidtree_each(odb_source_loose_cache(loose, opts->prefix),
@@ -610,7 +599,7 @@ static int odb_source_loose_freshen_object(struct odb_source *source,
 static void close_loose_object(struct odb_source_loose *loose,
 			       int fd, const char *filename)
 {
-	if (loose->will_destroy)
+	if (loose->base.will_destroy)
 		goto out;
 
 	if (batch_fsync_enabled(FSYNC_COMPONENT_LOOSE_OBJECT))
@@ -792,6 +781,9 @@ static int write_loose_object(struct odb_source_loose *loose,
 	static struct strbuf tmp_file = STRBUF_INIT;
 	static struct strbuf filename = STRBUF_INIT;
 
+	if (batch_fsync_enabled(FSYNC_COMPONENT_LOOSE_OBJECT))
+		odb_transaction_files_prepare(loose->base.odb->transaction);
+
 	odb_loose_path(loose, &filename, oid);
 
 	fd = start_loose_object_common(loose, &tmp_file, filename.buf, flags,
@@ -834,13 +826,8 @@ static int write_loose_object(struct odb_source_loose *loose,
 			warning_errno(_("failed utime() on %s"), tmp_file.buf);
 	}
 
-	ret = finalize_object_file_flags(loose->base.odb->repo, tmp_file.buf, filename.buf,
-					 FOF_SKIP_COLLISION_CHECK);
-	if (ret < 0)
-		return ret;
-
-	loose_cache_mark_seen(loose, oid);
-	return 0;
+	return finalize_object_file_flags(loose->base.odb->repo, tmp_file.buf, filename.buf,
+					  FOF_SKIP_COLLISION_CHECK);
 }
 
 static int odb_source_loose_write_object(struct odb_source *source,
@@ -884,6 +871,9 @@ static int odb_source_loose_write_object_stream(struct odb_source *source,
 	bool is_finished = false;
 	char hdr[MAX_HEADER_LEN];
 	int hdrlen;
+
+	if (batch_fsync_enabled(FSYNC_COMPONENT_LOOSE_OBJECT))
+		odb_transaction_files_prepare(loose->base.odb->transaction);
 
 	/* Since oid is not determined, save tmp file to odb path. */
 	strbuf_addf(&filename, "%s/", loose->base.path);
@@ -979,14 +969,8 @@ static int odb_source_loose_write_object_stream(struct odb_source *source,
 
 	err = finalize_object_file_flags(loose->base.odb->repo, tmp_file.buf, filename.buf,
 					 FOF_SKIP_COLLISION_CHECK);
-	if (err < 0)
-		goto cleanup;
-
-	loose_cache_mark_seen(loose, oid);
-
-	if (compat)
+	if (!err && compat)
 		err = repo_add_loose_object_map(loose, oid, &compat_oid);
-
 cleanup:
 	strbuf_release(&tmp_file);
 	strbuf_release(&filename);
@@ -999,6 +983,18 @@ static int odb_source_loose_begin_transaction(struct odb_source *source UNUSED,
 {
 	/* TODO: this is a known omission that we'll want to address eventually. */
 	return error("loose source does not support transactions");
+}
+
+static int odb_source_loose_read_alternates(struct odb_source *source UNUSED,
+					    struct strvec *out UNUSED)
+{
+	return 0;
+}
+
+static int odb_source_loose_write_alternate(struct odb_source *source UNUSED,
+					    const char *alternate UNUSED)
+{
+	return error("loose source does not support alternates");
 }
 
 static void odb_source_loose_clear_cache(struct odb_source_loose *loose)
@@ -1134,12 +1130,13 @@ static int odb_source_loose_fsck(struct odb_source *source,
 }
 
 struct odb_source_loose *odb_source_loose_new(struct object_database *odb,
-					      const char *path)
+					      const char *path,
+					      bool local)
 {
 	struct odb_source_loose *loose;
 
 	CALLOC_ARRAY(loose, 1);
-	odb_source_init(&loose->base, odb, ODB_SOURCE_LOOSE, path);
+	odb_source_init(&loose->base, odb, ODB_SOURCE_LOOSE, path, local);
 
 	loose->base.free = odb_source_loose_free;
 	loose->base.close = odb_source_loose_close;
@@ -1154,6 +1151,8 @@ struct odb_source_loose *odb_source_loose_new(struct object_database *odb,
 	loose->base.write_object = odb_source_loose_write_object;
 	loose->base.write_object_stream = odb_source_loose_write_object_stream;
 	loose->base.begin_transaction = odb_source_loose_begin_transaction;
+	loose->base.read_alternates = odb_source_loose_read_alternates;
+	loose->base.write_alternate = odb_source_loose_write_alternate;
 
 	if (!is_absolute_path(loose->base.path))
 		chdir_notify_register(odb_source_loose_reparent, loose);

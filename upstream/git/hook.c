@@ -115,9 +115,6 @@ static void list_hooks_add_default(struct repository *r, const char *hookname,
 
 	h->kind = HOOK_TRADITIONAL;
 	h->u.traditional.path = xstrdup(hook_path);
-	/* list_hooks_add_configured() has loaded r->disabled_events */
-	h->event_disabled = !!unsorted_string_list_lookup(&r->disabled_events,
-							  hookname);
 
 	string_list_append(hook_list, hook_path)->util = h;
 }
@@ -184,8 +181,7 @@ static int hook_config_lookup_all(const char *key, const char *value,
 		return 0;
 	}
 
-	/* .enabled and .parallel are bools, where a missing value means true */
-	if (!value && strcmp(subkey, "enabled") && strcmp(subkey, "parallel"))
+	if (!value)
 		return config_error_nonbool(key);
 
 	/* Extract name, ensuring it is null-terminated. */
@@ -518,7 +514,7 @@ static void list_hooks_add_configured(struct repository *r,
 			entry->command ? xstrdup(entry->command) : NULL;
 		hook->u.configured.scope = entry->scope;
 		hook->u.configured.disabled = entry->disabled;
-		hook->event_disabled = event_is_disabled;
+		hook->u.configured.event_disabled = event_is_disabled;
 		hook->parallel = entry->parallel;
 
 		string_list_append(list, friendly_name)->util = hook;
@@ -563,9 +559,8 @@ int hook_exists(struct repository *r, const char *name)
 
 	for (size_t i = 0; i < hooks->nr; i++) {
 		struct hook *h = hooks->items[i].util;
-		if (!h->event_disabled &&
-		    (h->kind == HOOK_TRADITIONAL ||
-		     !h->u.configured.disabled)) {
+		if (h->kind == HOOK_TRADITIONAL ||
+		    (!h->u.configured.disabled && !h->u.configured.event_disabled)) {
 			exists = 1;
 			break;
 		}
@@ -588,8 +583,8 @@ static int pick_next_hook(struct child_process *cp,
 		if (hook_cb->hook_to_run_index >= hook_list->nr)
 			return 0;
 		h = hook_list->items[hook_cb->hook_to_run_index++].util;
-	} while (h->event_disabled ||
-		 (h->kind == HOOK_CONFIGURED && h->u.configured.disabled));
+	} while (h->kind == HOOK_CONFIGURED &&
+		 (h->u.configured.disabled || h->u.configured.event_disabled));
 
 	cp->no_stdin = 1;
 	strvec_pushv(&cp->env, hook_cb->options->env.v);

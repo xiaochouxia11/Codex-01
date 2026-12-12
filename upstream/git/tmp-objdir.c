@@ -4,7 +4,6 @@
 #include "chdir-notify.h"
 #include "dir.h"
 #include "environment.h"
-#include "loose.h"
 #include "object-file.h"
 #include "path.h"
 #include "string-list.h"
@@ -13,16 +12,13 @@
 #include "quote.h"
 #include "odb.h"
 #include "odb/source.h"
-#include "odb/source-files.h"
-#include "odb/source-loose.h"
 #include "repository.h"
 
 struct tmp_objdir {
 	struct repository *repo;
 	struct strbuf path;
 	struct strvec env;
-	struct odb_files_dir *temp_dir;
-	struct odb_files_dir *orig_dir;
+	struct odb_source *prev_source;
 	int will_destroy;
 };
 
@@ -55,27 +51,6 @@ static void tmp_objdir_reparent(const char *old_cwd,
 	free(path);
 }
 
-/*
- * Restore the primary source that was previously replaced by
- * `tmp_objdir_create()`.
- */
-static void tmp_objdir_restore_source(struct tmp_objdir *t)
-{
-	struct odb_source_files *files = odb_source_files_downcast(t->repo->objects->source);
-	struct odb_files_dir *cur_dir = files->dirs;
-
-	if (t->temp_dir != files->dirs)
-		BUG("expected %s as primary object store; found %s",
-		    t->temp_dir->abspath, cur_dir->abspath);
-
-	if (t->temp_dir->next != t->orig_dir)
-		BUG("we expect the old primary object store to be the first alternate");
-
-	t->repo->disable_ref_updates = false;
-	files->dirs = t->orig_dir;
-	odb_files_dir_free(cur_dir);
-}
-
 int tmp_objdir_destroy(struct tmp_objdir *t)
 {
 	int err;
@@ -86,8 +61,8 @@ int tmp_objdir_destroy(struct tmp_objdir *t)
 	if (t == the_tmp_objdir)
 		the_tmp_objdir = NULL;
 
-	if (t->orig_dir)
-		tmp_objdir_restore_source(t);
+	if (t->prev_source)
+		odb_restore_primary_source(t->repo->objects, t->prev_source, t->path.buf);
 
 	err = remove_dir_recursively(&t->path, 0);
 
@@ -144,23 +119,29 @@ static void env_replace(struct strvec *env, const char *key, const char *val)
 	strvec_pushf(env, "%s=%s", key, val);
 }
 
-struct tmp_objdir *tmp_objdir_create(struct repository *r,
-				     const char *prefix,
-				     int will_destroy)
+static int setup_tmp_objdir(const char *root)
 {
-	struct odb_source_files *files = odb_source_files_downcast(r->objects->source);
+	char *path;
+	int ret = 0;
+
+	path = xstrfmt("%s/pack", root);
+	ret = mkdir(path, 0777);
+	free(path);
+
+	return ret;
+}
+
+struct tmp_objdir *tmp_objdir_create(struct repository *r,
+				     const char *prefix)
+{
 	static int installed_handlers;
 	struct tmp_objdir *t;
-	int saved_errno;
-	char *path;
-	int ret;
 
 	if (the_tmp_objdir)
 		BUG("only one tmp_objdir can be used at a time");
 
 	t = xcalloc(1, sizeof(*t));
 	t->repo = r;
-	t->will_destroy = will_destroy;
 	strbuf_init(&t->path, 0);
 	strvec_init(&t->env);
 
@@ -176,10 +157,9 @@ struct tmp_objdir *tmp_objdir_create(struct repository *r,
 		chdir_notify_register(tmp_objdir_reparent, t);
 
 	if (!mkdtemp(t->path.buf)) {
-		saved_errno = errno;
 		/* free, not destroy, as we never touched the filesystem */
 		tmp_objdir_free(t);
-		goto error;
+		return NULL;
 	}
 
 	the_tmp_objdir = t;
@@ -188,13 +168,9 @@ struct tmp_objdir *tmp_objdir_create(struct repository *r,
 		installed_handlers++;
 	}
 
-	path = xstrfmt("%s/pack", t->path.buf);
-	ret = mkdir(path, 0777);
-	saved_errno = errno;
-	free(path);
-	if (ret) {
+	if (setup_tmp_objdir(t->path.buf)) {
 		tmp_objdir_destroy(t);
-		goto error;
+		return NULL;
 	}
 
 	env_append(&t->env, ALTERNATE_DB_ENVIRONMENT,
@@ -203,24 +179,7 @@ struct tmp_objdir *tmp_objdir_create(struct repository *r,
 	env_replace(&t->env, GIT_QUARANTINE_ENVIRONMENT,
 		    absolute_path(t->path.buf));
 
-	/*
-	 * Make a new primary source and link the old primary source in as an
-	 * alternate. Disable ref updates while a temporary source is active,
-	 * since the objects in the database may roll back.
-	 */
-	t->temp_dir = odb_files_dir_new(t->repo->objects, t->path.buf, false);
-	t->temp_dir->loose->will_destroy = will_destroy;
-	t->temp_dir->next = files->dirs;
-
-	t->orig_dir = files->dirs;
-	files->dirs = t->temp_dir;
-	t->repo->disable_ref_updates = true;
-
 	return t;
-
-error:
-	errno = saved_errno;
-	return NULL;
 }
 
 /*
@@ -295,11 +254,6 @@ static int is_loose_object_shard(const char *name)
 	return strlen(name) == 2 && isxdigit(name[0]) && isxdigit(name[1]);
 }
 
-static int is_loose_object_idx(const char *name)
-{
-	return !strcmp(name, "loose-object-idx");
-}
-
 static int migrate_paths(struct tmp_objdir *t,
 			 struct strbuf *src, struct strbuf *dst,
 			 enum finalize_object_file_flags flags)
@@ -323,10 +277,7 @@ static int migrate_paths(struct tmp_objdir *t,
 		if (is_loose_object_shard(name))
 			flags_copy |= FOF_SKIP_COLLISION_CHECK;
 
-		if (is_loose_object_idx(name))
-			ret |= loose_object_idx_merge(t->repo, src->buf, dst->buf);
-		else
-			ret |= migrate_one(t, src, dst, flags_copy);
+		ret |= migrate_one(t, src, dst, flags_copy);
 
 		strbuf_setlen(src, src_len);
 		strbuf_setlen(dst, dst_len);
@@ -344,11 +295,11 @@ int tmp_objdir_migrate(struct tmp_objdir *t)
 	if (!t)
 		return 0;
 
-	if (t->orig_dir) {
-		if (t->will_destroy)
+	if (t->prev_source) {
+		if (t->repo->objects->sources->will_destroy)
 			BUG("migrating an ODB that was marked for destruction");
-		tmp_objdir_restore_source(t);
-		t->orig_dir = NULL;
+		odb_restore_primary_source(t->repo->objects, t->prev_source, t->path.buf);
+		t->prev_source = NULL;
 	}
 
 	strbuf_addbuf(&src, &t->path);
@@ -368,4 +319,15 @@ const char **tmp_objdir_env(const struct tmp_objdir *t)
 	if (!t)
 		return NULL;
 	return t->env.v;
+}
+
+struct odb_source *tmp_objdir_replace_primary_odb(struct tmp_objdir *t,
+						  int will_destroy)
+{
+	if (t->prev_source)
+		BUG("the primary object database is already replaced");
+	t->will_destroy = will_destroy;
+
+	return odb_set_temporary_primary_source(t->repo->objects, t->path.buf,
+						will_destroy, &t->prev_source);
 }

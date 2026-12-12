@@ -186,14 +186,12 @@ out_err:
 
 	advise(_("\nAfter fixing the error cause you may try to fix up\n"
 		"the remote tracking information by invoking:"));
-	if (remotes->nr == 1) {
-		shortname = remotes->items[0].string;
-		skip_prefix(shortname, "refs/heads/", &shortname);
+	if (remotes->nr == 1)
 		advise("  git branch --set-upstream-to=%s%s%s",
 			origin ? origin : "",
 			origin ? "/" : "",
-			shortname);
-	} else {
+			remotes->items[0].string);
+	else {
 		advise("  git config --add branch.\"%s\".remote %s",
 			local, origin ? origin : ".");
 		for_each_string_list_item(item, remotes)
@@ -251,13 +249,12 @@ static int inherit_tracking(struct tracking *tracking, const char *orig_ref)
  * will not be expanded to "refs/remotes/origin/main", so it is not safe
  * for 'orig_ref' to be raw user input.
  */
-static int setup_tracking(const char *new_ref, const char *orig_ref,
-			  enum branch_track track, int quiet)
+static void setup_tracking(const char *new_ref, const char *orig_ref,
+			   enum branch_track track, int quiet)
 {
 	struct tracking tracking;
 	struct string_list tracking_srcs = STRING_LIST_INIT_DUP;
 	int config_flags = quiet ? 0 : BRANCH_CONFIG_VERBOSE;
-	int ret = 0;
 	struct find_tracked_branch_cb ftb_cb = {
 		.tracking = &tracking,
 		.ambiguous_remotes = STRING_LIST_INIT_DUP,
@@ -346,12 +343,11 @@ static int setup_tracking(const char *new_ref, const char *orig_ref,
 		string_list_append(tracking.srcs, orig_ref);
 	if (install_branch_config_multiple_remotes(config_flags, new_ref,
 				tracking.remote, tracking.srcs) < 0)
-		ret = -1;
+		exit(1);
 
 cleanup:
 	string_list_clear(&tracking_srcs, 0);
 	string_list_clear(&ftb_cb.ambiguous_remotes, 0);
-	return ret;
 }
 
 int read_branch_desc(struct strbuf *buf, const char *branch_name)
@@ -631,10 +627,10 @@ static void dwim_branch_start(struct repository *r, const char *start_name,
 	FREE_AND_NULL(real_ref);
 }
 
-int create_branch(struct repository *r,
-		  const char *name, const char *start_name,
-		  int force, int clobber_head_ok, int reflog,
-		  int quiet, enum branch_track track, int dry_run)
+void create_branch(struct repository *r,
+		   const char *name, const char *start_name,
+		   int force, int clobber_head_ok, int reflog,
+		   int quiet, enum branch_track track, int dry_run)
 {
 	struct object_id oid;
 	char *real_ref;
@@ -643,7 +639,6 @@ int create_branch(struct repository *r,
 	struct ref_transaction *transaction;
 	struct strbuf err = STRBUF_INIT;
 	int flags = 0;
-	int ret = 0;
 	char *msg;
 
 	if (track == BRANCH_TRACK_OVERRIDE)
@@ -681,25 +676,21 @@ int create_branch(struct repository *r,
 	free(msg);
 
 	if (real_ref && track)
-		ret = setup_tracking(ref.buf + 11, real_ref, track, quiet);
+		setup_tracking(ref.buf + 11, real_ref, track, quiet);
 
 cleanup:
 	strbuf_release(&ref);
 	free(real_ref);
-	return ret;
 }
 
-int dwim_and_setup_tracking(struct repository *r, const char *new_ref,
-			    const char *orig_ref, enum branch_track track,
-			    int quiet)
+void dwim_and_setup_tracking(struct repository *r, const char *new_ref,
+			     const char *orig_ref, enum branch_track track,
+			     int quiet)
 {
 	char *real_orig_ref = NULL;
-	int ret;
-
 	dwim_branch_start(r, orig_ref, track, &real_orig_ref, NULL);
-	ret = setup_tracking(new_ref, real_orig_ref, track, quiet);
+	setup_tracking(new_ref, real_orig_ref, track, quiet);
 	free(real_orig_ref);
-	return ret;
 }
 
 /**
@@ -849,8 +840,8 @@ void create_branches_recursively(struct repository *r, const char *name,
 	 * tedious to determine whether or not tracking was set up in the
 	 * superproject.
 	 */
-	if (track && setup_tracking(name, tracking_name, track, quiet))
-		exit(1);
+	if (track)
+		setup_tracking(name, tracking_name, track, quiet);
 
 	for (i = 0; i < submodule_entry_list.entry_nr; i++) {
 		if (submodule_create_branch(
@@ -869,11 +860,9 @@ out:
 	free(branch_point);
 }
 
-static void do_remove_merge_branch_state(struct repository *r, unsigned flags)
+void remove_merge_branch_state(struct repository *r)
 {
 	unlink(git_path_merge_head(r));
-	if (!(flags & REMOVE_BRANCH_STATE_PRESERVE_CONFLICT_LABELS))
-		unlink(git_path_merge_labels(r));
 	unlink(git_path_merge_rr(r));
 	unlink(git_path_merge_msg(r));
 	unlink(git_path_merge_mode(r));
@@ -882,16 +871,11 @@ static void do_remove_merge_branch_state(struct repository *r, unsigned flags)
 	save_autostash_ref(r, "MERGE_AUTOSTASH");
 }
 
-void remove_merge_branch_state(struct repository *r)
+void remove_branch_state(struct repository *r, int verbose)
 {
-	do_remove_merge_branch_state(r, 0);
-}
-
-void remove_branch_state(struct repository *r, unsigned flags)
-{
-	sequencer_post_commit_cleanup(r, flags & REMOVE_BRANCH_STATE_VERBOSE);
+	sequencer_post_commit_cleanup(r, verbose);
 	unlink(git_path_squash_msg(r));
-	do_remove_merge_branch_state(r, flags);
+	remove_merge_branch_state(r);
 }
 
 void die_if_checked_out(const char *branch, int ignore_current_worktree)

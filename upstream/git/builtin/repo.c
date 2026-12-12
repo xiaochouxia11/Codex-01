@@ -18,7 +18,6 @@
 #include "strbuf.h"
 #include "string-list.h"
 #include "shallow.h"
-#include "submodule.h"
 #include "tree.h"
 #include "tree-walk.h"
 #include "utf8.h"
@@ -100,16 +99,6 @@ static int get_path_commondir_relative(struct repository *repo, struct strbuf *b
 	return 0;
 }
 
-static int get_path_prefix(struct repository *repo, struct strbuf *buf)
-{
-	/*
-	 * repo->prefix is NULL when the current working directory is
-	 * the worktree root.
-	 */
-	strbuf_addstr(buf, repo->prefix ? repo->prefix : "");
-	return 0;
-}
-
 static int get_path_gitdir_absolute(struct repository *repo, struct strbuf *buf)
 {
 	const char *git_dir = repo_get_git_dir(repo);
@@ -132,79 +121,10 @@ static int get_path_gitdir_relative(struct repository *repo, struct strbuf *buf)
 	return 0;
 }
 
-static int get_path_index_absolute(struct repository *repo, struct strbuf *buf)
-{
-	const char *index_file = repo_get_index_file(repo);
-
-	format_path(buf, index_file, "", PATH_FORMAT_CANONICAL);
-	return 0;
-}
-
-static int get_path_index_relative(struct repository *repo, struct strbuf *buf)
-{
-	const char *index_file = repo_get_index_file(repo);
-
-	format_path(buf, index_file, repo->prefix, PATH_FORMAT_RELATIVE);
-	return 0;
-}
-
-static int get_path_superprojectworkingtree_absolute(struct repository *repo, struct strbuf *buf)
-{
-	struct strbuf superproject = STRBUF_INIT;
-
-	if (get_superproject_working_tree(repo, &superproject))
-		format_path(buf, superproject.buf, "", PATH_FORMAT_CANONICAL);
-
-	strbuf_release(&superproject);
-	return 0;
-}
-
-static int get_path_superprojectworkingtree_relative(struct repository *repo, struct strbuf *buf)
-{
-	struct strbuf superproject = STRBUF_INIT;
-
-	if (get_superproject_working_tree(repo, &superproject))
-		format_path(buf, superproject.buf, repo->prefix, PATH_FORMAT_RELATIVE);
-
-	strbuf_release(&superproject);
-	return 0;
-}
-
-static int get_path_workingtree_absolute(struct repository *repo, struct strbuf *buf)
-{
-	const char *work_tree = repo_get_work_tree(repo);
-
-	if (!work_tree)
-		return 0;
-
-	format_path(buf, work_tree, "", PATH_FORMAT_CANONICAL);
-	return 0;
-}
-
-static int get_path_workingtree_relative(struct repository *repo, struct strbuf *buf)
-{
-	const char *work_tree = repo_get_work_tree(repo);
-
-	if (!work_tree)
-		return 0;
-
-	format_path(buf, work_tree, repo->prefix, PATH_FORMAT_RELATIVE);
-	return 0;
-}
-
 static int get_references_format(struct repository *repo, struct strbuf *buf)
 {
 	strbuf_addstr(buf,
 		      ref_storage_format_to_name(repo->ref_storage_format));
-	return 0;
-}
-
-static int get_object_storage_format(struct repository *repo, struct strbuf *buf)
-{
-	strbuf_addstr(buf,
-		      object_storage_format_to_name(repo->object_storage_format));
-	if (repo->object_storage_payload)
-		strbuf_addf(buf, "://%s", repo->object_storage_payload);
 	return 0;
 }
 
@@ -213,19 +133,11 @@ static const struct repo_info_field repo_info_field[] = {
 	{ "layout.bare", get_layout_bare },
 	{ "layout.shallow", get_layout_shallow },
 	{ "object.format", get_object_format },
-	{ "objects.storageFormat", get_object_storage_format },
 	{ "path.commondir.absolute", get_path_commondir_absolute },
 	{ "path.commondir.relative", get_path_commondir_relative },
 	{ "path.gitdir.absolute", get_path_gitdir_absolute },
 	{ "path.gitdir.relative", get_path_gitdir_relative },
-	{ "path.index.absolute", get_path_index_absolute },
-	{ "path.index.relative", get_path_index_relative },
-	{ "path.prefix", get_path_prefix },
-	{ "path.superprojectworkingtree.absolute", get_path_superprojectworkingtree_absolute },
-	{ "path.superprojectworkingtree.relative", get_path_superprojectworkingtree_relative },
-	{ "path.workingtree.absolute", get_path_workingtree_absolute },
-	{ "path.workingtree.relative", get_path_workingtree_relative },
-	{ "references.storageFormat", get_references_format },
+	{ "references.format", get_references_format },
 };
 
 static int repo_info_field_cmp(const void *va, const void *vb)
@@ -898,14 +810,14 @@ static void check_largest(struct object_data *data, struct object_id *oid,
 	}
 }
 
-static size_t count_tree_entries(const struct object_id *oid,
-				 void *buffer, unsigned long size)
+static size_t count_tree_entries(struct object *obj)
 {
+	struct tree *t = object_as_type(obj, OBJ_TREE, 0);
 	struct name_entry entry;
 	struct tree_desc desc;
 	size_t count = 0;
 
-	init_tree_desc(&desc, oid, buffer, size);
+	init_tree_desc(&desc, &t->object.oid, t->buffer, t->size);
 	while (tree_entry(&desc, &entry))
 		count++;
 
@@ -924,19 +836,23 @@ static int count_objects(const char *path UNUSED, struct oid_array *oids,
 		unsigned long inflated;
 		size_t inflated_st = 0;
 		struct commit *commit;
-		void *content = NULL;
+		struct object *obj;
+		void *content;
 		off_t disk;
+		int eaten;
 
 		oi.sizep = &inflated_st;
 		oi.disk_sizep = &disk;
-		if (type == OBJ_TREE)
-			oi.contentp = &content;
+		oi.contentp = &content;
 
 		if (odb_read_object_info_extended(data->odb, &oids->oid[i], &oi,
 						  OBJECT_INFO_SKIP_FETCH_OBJECT |
 						  OBJECT_INFO_QUICK) < 0)
 			continue;
 		inflated = cast_size_t_to_ulong(inflated_st);
+
+		obj = parse_object_buffer(the_repository, &oids->oid[i], type,
+					  inflated, content, &eaten);
 
 		switch (type) {
 		case OBJ_TAG:
@@ -947,15 +863,7 @@ static int count_objects(const char *path UNUSED, struct oid_array *oids,
 				      inflated);
 			break;
 		case OBJ_COMMIT:
-			/*
-			 * Commits should already have been parsed by the
-			 * revision walk, so in theory we do not need to read
-			 * their contents again.
-			 */
-			commit = lookup_commit(data->odb->repo, &oids->oid[i]);
-			if (!commit || repo_parse_commit(data->odb->repo, commit))
-				continue;
-
+			commit = object_as_type(obj, OBJ_COMMIT, 0);
 			stats->type_counts.commits++;
 			stats->inflated_sizes.commits += inflated;
 			stats->disk_sizes.commits += disk;
@@ -971,10 +879,7 @@ static int count_objects(const char *path UNUSED, struct oid_array *oids,
 			check_largest(&stats->largest.tree_size, &oids->oid[i],
 				      inflated);
 			check_largest(&stats->largest.tree_entries, &oids->oid[i],
-				      count_tree_entries(&oids->oid[i], content,
-							 inflated));
-
-			free(content);
+				      count_tree_entries(obj));
 			break;
 		case OBJ_BLOB:
 			stats->type_counts.blobs++;
@@ -986,6 +891,9 @@ static int count_objects(const char *path UNUSED, struct oid_array *oids,
 		default:
 			BUG("invalid object type");
 		}
+
+		if (!eaten)
+			free(content);
 	}
 
 	object_count = get_total_object_values(&stats->type_counts);

@@ -657,7 +657,7 @@ static inline int upstream_mark(const char *string, int len)
 
 static inline int push_mark(const char *string, int len)
 {
-	const char *suffix[] = { "@{push}", "@{p}" };
+	const char *suffix[] = { "@{push}" };
 	return at_mark(string, len, suffix, ARRAY_SIZE(suffix));
 }
 

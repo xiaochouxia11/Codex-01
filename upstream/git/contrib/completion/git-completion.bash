@@ -147,9 +147,8 @@ __git_eread ()
 	test -r "$1" && IFS=$'\r\n' read -r "$2" <"$1"
 }
 
-# Runs git in $__git_repo_path to determine whether a root ref or
-# pseudoref exists.
-# 1: The name to check
+# Runs git in $__git_repo_path to determine whether a pseudoref exists.
+# 1: The pseudo-ref to search
 __git_pseudoref_exists ()
 {
 	local ref=$1
@@ -955,7 +954,7 @@ __git_refs ()
 	esac
 }
 
-# Completes refs, short and long, local and remote, symbolic, root and pseudo.
+# Completes refs, short and long, local and remote, symbolic and pseudo.
 #
 # Usage: __git_complete_refs [<option>]...
 # --remote=<remote>: The remote to list refs from, can be the name of a
@@ -2396,8 +2395,6 @@ __git_complete_log_opts ()
 			--cherry-mark
 			--cherry-pick
 			--graph
-			--graph-indent --no-graph-indent
-			--graph-lane-limit=
 			--decorate --decorate= --no-decorate
 			--walk-reflogs
 			--no-walk --no-walk= --do-walk
@@ -3556,17 +3553,16 @@ _git_sparse_checkout ()
 
 _git_stash ()
 {
-	local subcommands subcommand
-
-	__git_resolve_builtins stash
-
-	subcommands="$___git_resolved_builtins"
-	subcommand="$(__git_find_on_cmdline "$subcommands")"
+	local subcommands='push list show apply clear drop pop create branch import export'
+	local subcommand="$(__git_find_on_cmdline "$subcommands save")"
 
 	if [ -z "$subcommand" ]; then
 		case "$((cword - __git_cmd_idx)),$cur" in
 		*,--*)
 			__gitcomp_builtin stash_push
+			;;
+		1,sa*)
+			__gitcomp "save"
 			;;
 		1,*)
 			__gitcomp "$subcommands"
@@ -3593,21 +3589,18 @@ _git_stash ()
 		if [ $cword -eq $((__git_cmd_idx+2)) ]; then
 			__git_complete_refs
 		else
-			__git_complete_stashes
+			__gitcomp_nl "$(__git stash list \
+					| sed -n -e 's/:.*//p')"
 		fi
 		;;
 	import,*)
 		__git_complete_refs
 		;;
 	show,*|apply,*|drop,*|pop,*|export,*)
-		__git_complete_stashes
+		__gitcomp_nl "$(__git stash list \
+				| sed -n -e 's/:.*//p')"
 		;;
 	esac
-}
-
-__git_complete_stashes ()
-{
-	__gitcomp_nl "$(__git stash list | sed -n -e 's/:.*//p')"
 }
 
 _git_submodule ()
@@ -3823,7 +3816,7 @@ __git_complete_worktree_paths ()
 
 _git_worktree ()
 {
-	local subcommands="add list lock move prune remove repair unlock"
+	local subcommands="add list lock move prune remove unlock"
 	local subcommand subcommand_idx
 
 	subcommand="$(__git_find_on_cmdline --show-idx "$subcommands")"
@@ -3873,7 +3866,7 @@ _git_worktree ()
 			;;
 		esac
 		;;
-	lock,*|remove,*|repair,*|unlock,*)
+	lock,*|remove,*|unlock,*)
 		__git_complete_worktree_paths
 		;;
 	move,*)

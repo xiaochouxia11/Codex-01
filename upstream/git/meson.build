@@ -562,7 +562,6 @@ libgit_sources = [
   'transport-helper.c',
   'transport.c',
   'tree-diff.c',
-  'tree-verify.c',
   'tree-walk.c',
   'tree.c',
   'unpack-trees.c',
@@ -1926,23 +1925,19 @@ bin_wrappers += executable('scalar',
 
 if curl.found()
   libgit_curl = declare_dependency(
-    link_with: static_library('git-curl',
-      sources: [
-        'http.c',
-        'http-walker.c',
-      ],
-      dependencies: [libgit_commonmain, curl],
-    ),
+    sources: [
+      'http.c',
+      'http-walker.c',
+    ],
     dependencies: [libgit_commonmain, curl],
   )
 
-  git_remote_http = executable('git-remote-http',
+  test_dependencies += executable('git-remote-http',
     sources: 'remote-curl.c',
     dependencies: [libgit_curl],
     install: true,
     install_dir: git_exec_path,
   )
-  test_dependencies += git_remote_http
 
   test_dependencies += executable('git-http-fetch',
     sources: 'http-fetch.c',
@@ -1962,7 +1957,7 @@ if curl.found()
 
   foreach alias : [ 'git-remote-https', 'git-remote-ftp', 'git-remote-ftps' ]
     test_dependencies += executable(alias,
-      objects: git_remote_http.extract_all_objects(recursive: false),
+      sources: 'remote-curl.c',
       dependencies: [libgit_curl],
     )
 

@@ -13,9 +13,6 @@ my %SECTIONS;
 		},
 		'SYNOPSIS' => {
 			required => 1,
-			optional_in_man_sections => {
-				'7' => 1,
-			},
 			order => $order++,
 		},
 		'DESCRIPTION' => {
@@ -56,22 +53,10 @@ sub report {
 	$exit_code = 1;
 }
 
-my $man_section_number;
 my $last_was_section;
 my @actual_order;
 while (my $line = <>) {
 	chomp $line;
-
-	if ($. == 1) {
-		$line =~ m/\((\d)\)/;
-		$man_section_number = $1;
-		if (!$man_section_number) {
-			report("first line must be formatted like 'gitfaq(7)'");
-			# exit to avoid dealing with $man_section_number being undefined later
-			last;
-		}
-	}
-
 	if ($line =~ $SECTION_RX) {
 		push @actual_order => $line;
 		$last_was_section = 1;
@@ -107,9 +92,7 @@ while (my $line = <>) {
 		@actual_sections{@actual_order} = ();
 
 		for my $section (sort keys %SECTIONS) {
-			next if !$SECTIONS{$section}->{required} or
-				$SECTIONS{$section}->{optional_in_man_sections}->{$man_section_number} or
-				exists $actual_sections{$section};
+			next if !$SECTIONS{$section}->{required} or exists $actual_sections{$section};
 			report("has no required '$section' section!");
 		}
 

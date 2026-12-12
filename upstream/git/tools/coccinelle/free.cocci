@@ -6,8 +6,16 @@ expression E;
   free(E);
 |
   commit_list_free(E);
+)
+
+@@
+expression E;
+@@
+- if (!E)
+(
+  free(E);
 |
-  FREE_AND_NULL(E);
+  commit_list_free(E);
 )
 
 @@

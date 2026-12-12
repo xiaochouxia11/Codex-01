@@ -55,7 +55,6 @@ test_expect_success "don't write midx with no packs" '
 '
 
 test_expect_success 'skip non-incremental MIDX with no objects' '
-	test_when_finished "rm -rf empty.git" &&
 	git init --bare empty.git &&
 	(
 		cd empty.git &&

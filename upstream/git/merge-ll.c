@@ -17,12 +17,11 @@
 #include "quote.h"
 #include "strbuf.h"
 #include "gettext.h"
-#include "tempfile.h"
 
 struct ll_merge_driver;
 
 typedef enum ll_merge_result (*ll_merge_fn)(const struct ll_merge_driver *,
-			   mmfile_t *result,
+			   mmbuffer_t *result,
 			   const char *path,
 			   mmfile_t *orig, const char *orig_name,
 			   mmfile_t *src1, const char *name1,
@@ -57,7 +56,7 @@ void reset_merge_attributes(void)
  * Built-in low-levels
  */
 static enum ll_merge_result ll_binary_merge(const struct ll_merge_driver *drv UNUSED,
-			   mmfile_t *result,
+			   mmbuffer_t *result,
 			   const char *path UNUSED,
 			   mmfile_t *orig, const char *orig_name UNUSED,
 			   mmfile_t *src1, const char *name1 UNUSED,
@@ -102,7 +101,7 @@ static enum ll_merge_result ll_binary_merge(const struct ll_merge_driver *drv UN
 }
 
 static enum ll_merge_result ll_xdl_merge(const struct ll_merge_driver *drv_unused,
-			mmfile_t *result,
+			mmbuffer_t *result,
 			const char *path,
 			mmfile_t *orig, const char *orig_name,
 			mmfile_t *src1, const char *name1,
@@ -148,7 +147,7 @@ static enum ll_merge_result ll_xdl_merge(const struct ll_merge_driver *drv_unuse
 }
 
 static enum ll_merge_result ll_union_merge(const struct ll_merge_driver *drv_unused,
-			  mmfile_t *result,
+			  mmbuffer_t *result,
 			  const char *path,
 			  mmfile_t *orig, const char *orig_name,
 			  mmfile_t *src1, const char *name1,
@@ -175,35 +174,22 @@ static struct ll_merge_driver ll_merge_drv[] = {
 	{ "union", "built-in union merge", ll_union_merge },
 };
 
-static struct tempfile *create_temp(mmfile_t *src)
+static void create_temp(mmfile_t *src, char *path, size_t len)
 {
-	struct tempfile *t = xmks_tempfile(".merge_file_XXXXXX");
-	if (write_in_full(t->fd, src->ptr, src->size) < 0)
-		die_errno(_("unable to write %s"), get_tempfile_path(t));
-	if (close_tempfile_gently(t) < 0)
-		die_errno(_("unable to close %s"), get_tempfile_path(t));
-	return t;
-}
+	int fd;
 
-static const char *temp_path_basename(struct tempfile *t)
-{
-	/*
-	 * basename() takes a non-const pointer because it can
-	 * modify the input string to remove trailing directory
-	 * separators. We know that we don't have any because
-	 * this is a clean path generated from our vanilla
-	 * tempfile template.
-	 *
-	 * So casting away the const here is safe, albeit gross.
-	 */
-	return basename((char *)get_tempfile_path(t));
+	xsnprintf(path, len, ".merge_file_XXXXXX");
+	fd = xmkstemp(path);
+	if (write_in_full(fd, src->ptr, src->size) < 0)
+		die_errno("unable to write temp-file");
+	close(fd);
 }
 
 /*
  * User defined low-level merge driver support.
  */
 static enum ll_merge_result ll_ext_merge(const struct ll_merge_driver *fn,
-			mmfile_t *result,
+			mmbuffer_t *result,
 			const char *path,
 			mmfile_t *orig, const char *orig_name,
 			mmfile_t *src1, const char *name1,
@@ -211,11 +197,12 @@ static enum ll_merge_result ll_ext_merge(const struct ll_merge_driver *fn,
 			const struct ll_merge_options *opts,
 			int marker_size)
 {
-	struct tempfile *tmp_o, *tmp_a, *tmp_b;
+	char temp[3][50];
 	struct strbuf cmd = STRBUF_INIT;
 	const char *format = fn->cmdline;
 	struct child_process child = CHILD_PROCESS_INIT;
-	int status;
+	int status, fd, i;
+	struct stat st;
 	enum ll_merge_result ret;
 	assert(opts);
 
@@ -224,19 +211,19 @@ static enum ll_merge_result ll_ext_merge(const struct ll_merge_driver *fn,
 
 	result->ptr = NULL;
 	result->size = 0;
-	tmp_o = create_temp(orig);
-	tmp_a = create_temp(src1);
-	tmp_b = create_temp(src2);
+	create_temp(orig, temp[0], sizeof(temp[0]));
+	create_temp(src1, temp[1], sizeof(temp[1]));
+	create_temp(src2, temp[2], sizeof(temp[2]));
 
 	while (strbuf_expand_step(&cmd, &format)) {
 		if (skip_prefix(format, "%", &format))
 			strbuf_addch(&cmd, '%');
 		else if (skip_prefix(format, "O", &format))
-			strbuf_addstr(&cmd, temp_path_basename(tmp_o));
+			strbuf_addstr(&cmd, temp[0]);
 		else if (skip_prefix(format, "A", &format))
-			strbuf_addstr(&cmd, temp_path_basename(tmp_a));
+			strbuf_addstr(&cmd, temp[1]);
 		else if (skip_prefix(format, "B", &format))
-			strbuf_addstr(&cmd, temp_path_basename(tmp_b));
+			strbuf_addstr(&cmd, temp[2]);
 		else if (skip_prefix(format, "L", &format))
 			strbuf_addf(&cmd, "%d", marker_size);
 		else if (skip_prefix(format, "P", &format))
@@ -254,6 +241,23 @@ static enum ll_merge_result ll_ext_merge(const struct ll_merge_driver *fn,
 	child.use_shell = 1;
 	strvec_push(&child.args, cmd.buf);
 	status = run_command(&child);
+	fd = open(temp[1], O_RDONLY);
+	if (fd < 0)
+		goto bad;
+	if (fstat(fd, &st))
+		goto close_bad;
+	result->size = st.st_size;
+	result->ptr = xmallocz(result->size);
+	if (read_in_full(fd, result->ptr, result->size) != result->size) {
+		FREE_AND_NULL(result->ptr);
+		result->size = 0;
+	}
+ close_bad:
+	close(fd);
+ bad:
+	for (i = 0; i < 3; i++)
+		unlink_or_warn(temp[i]);
+	strbuf_release(&cmd);
 	if (!status)
 		ret = LL_MERGE_OK;
 	else if (status <= 128)
@@ -261,14 +265,6 @@ static enum ll_merge_result ll_ext_merge(const struct ll_merge_driver *fn,
 	else
 		/* died due to a signal: WTERMSIG(status) + 128 */
 		ret = LL_MERGE_ERROR;
-
-	if (read_mmfile(result, temp_path_basename(tmp_a)) < 0)
-		ret = LL_MERGE_ERROR;
-
-	delete_tempfile(&tmp_o);
-	delete_tempfile(&tmp_a);
-	delete_tempfile(&tmp_b);
-	strbuf_release(&cmd);
 	return ret;
 }
 
@@ -407,7 +403,7 @@ static void normalize_file(mmfile_t *mm, const char *path, struct index_state *i
 	}
 }
 
-enum ll_merge_result ll_merge(mmfile_t *result_buf,
+enum ll_merge_result ll_merge(mmbuffer_t *result_buf,
 	     const char *path,
 	     mmfile_t *ancestor, const char *ancestor_label,
 	     mmfile_t *ours, const char *our_label,

@@ -3,12 +3,8 @@ param(
     [string]$url='https://github.com/git-for-windows/git-sdk-64/releases/download/ci-artifacts/git-sdk-x86_64-minimal.zip'
 )
 
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-
 Invoke-WebRequest "$url" -OutFile git-sdk.zip
-New-Item -Path $directory -ItemType Directory -Force
-tar -xf git-sdk.zip -C $directory
+Expand-Archive -LiteralPath git-sdk.zip -DestinationPath "$directory"
 Remove-Item -Path git-sdk.zip
 
 New-Item -Path .git/info -ItemType Directory -Force
