@@ -1,5 +1,36 @@
 # Changelog
 
+## [7.74.0](https://github.com/openai/openai-node/compare/v7.73.0...v7.74.0) (2026-12-12)
+
+
+### Features
+
+* **api:** flag mixed query parameters and request options ([#3270](https://github.com/openai/openai-node/issues/3270)) ([befe4b3](https://github.com/openai/openai-node/commit/befe4b346c34bdc4279259fc72861b79d01d5883))
+* **api:** support agent session expiration ([#3271](https://github.com/openai/openai-node/issues/3271)) ([e341595](https://github.com/openai/openai-node/commit/e3415956878694447b9506c08f8a6e844ab64ede))
+* expose retry waits and call summaries in the TypeScript SDK ([#3268](https://github.com/openai/openai-node/issues/3268)) ([50d78b1](https://github.com/openai/openai-node/commit/50d78b1bb44fe4686030e14cd8d038c7f75d1bc8))
+
+## [7.73.0](https://github.com/openai/openai-node/compare/v7.72.0...v7.73.0) (2026-12-11)
+
+
+### Features
+
+* **api:** add GPT-6.3 Astra to Responses and Chat Completions ([cd99538](https://github.com/openai/openai-node/commit/cd995384e274fe852a6ccf1eeb2f18accbca8a64))
+* **api:** add hosted and client-side video reads ([cd99538](https://github.com/openai/openai-node/commit/cd995384e274fe852a6ccf1eeb2f18accbca8a64))
+* **api:** add organization and project text watermarking settings ([#3265](https://github.com/openai/openai-node/issues/3265)) ([6e66b0c](https://github.com/openai/openai-node/commit/6e66b0c6f955a6501f77c5b03aacafab53fdb4bd))
+* **api:** add persistent reasoning and clock tools to Responses ([cd99538](https://github.com/openai/openai-node/commit/cd995384e274fe852a6ccf1eeb2f18accbca8a64))
+* **api:** add Responses audio inputs and WebSocket audio buffering ([cd99538](https://github.com/openai/openai-node/commit/cd995384e274fe852a6ccf1eeb2f18accbca8a64))
+* **api:** add three Healthcare models for Responses ([cd99538](https://github.com/openai/openai-node/commit/cd995384e274fe852a6ccf1eeb2f18accbca8a64))
+
+
+### Chores
+
+* **api:** use native constants for more fixed schema values ([#3262](https://github.com/openai/openai-node/issues/3262)) ([029eed5](https://github.com/openai/openai-node/commit/029eed5cefdd3ede7559ea09dd89f047cc871f78))
+
+
+### Documentation
+
+* **ci:** document the Windows Steady bootstrap fallback ([#3264](https://github.com/openai/openai-node/issues/3264)) ([2f056f9](https://github.com/openai/openai-node/commit/2f056f98e42ddc026914be1264c19355615d1d14))
+
 ## [7.72.0](https://github.com/openai/openai-node/compare/v7.71.0...v7.72.0) (2026-12-09)
 
 
