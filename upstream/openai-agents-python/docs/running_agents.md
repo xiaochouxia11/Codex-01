@@ -39,7 +39,7 @@ The runner then runs a loop:
     1. If the runner classifies the LLM's output as final output, the loop ends and we return the result.
     2. If the LLM requests a handoff, we update the current agent and input, and re-run the loop.
     3. If the LLM produces tool calls, we run those tool calls, append the results, and re-run the loop.
-3. If we exceed the `max_turns` passed, we raise a [`MaxTurnsExceeded`][agents.exceptions.MaxTurnsExceeded] exception. Pass `max_turns=None` to disable this turn limit.
+3. If another turn would exceed `max_turns`, the runner raises [`MaxTurnsExceeded`][agents.exceptions.MaxTurnsExceeded]. You can [inspect completed work](#inspect-completed-work-after-a-turn-limit) or pass `max_turns=None` to disable this limit.
 
 !!! note
 
@@ -281,7 +281,7 @@ There are four common ways to carry state into the next turn:
 
 | Strategy | Where state lives | Best for | What you pass on the next turn |
 | --- | --- | --- | --- |
-| `result.to_input_list()` | Your app memory | Small chat loops, full manual control, any provider | The list from `result.to_input_list()` plus the next user message |
+| `result.to_input_list()` | Your app memory | Small chat loops where you choose which history to send, with any provider | The list from `result.to_input_list()` plus the next user message |
 | `session` | Your storage plus the SDK | Persistent chat state, resumable runs, custom stores | The same `session` instance or another instance pointed at the same store |
 | `conversation_id` | OpenAI Conversations API | A named server-side conversation you want to share across workers or services | The same `conversation_id` plus only the new user turn |
 | `previous_response_id` | OpenAI Responses API | Lightweight server-managed continuation without creating a conversation resource | `result.last_response_id` plus only the new user turn |
@@ -327,6 +327,20 @@ async def main():
         print(result.final_output)
         # California
 ```
+
+Treat earlier tool calls as a record of what the agent requested. `to_input_list()` can preserve a function call's `id`. If the Responses API has stored that item, it can use the ID to retrieve the original call. Editing `arguments` in your local copy does not update the stored call.
+
+For example, suppose a tool displayed an order form with a quantity of one. The user changed the quantity to three and submitted the form. [Append the new information](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged) as a user message. This example uses the `agent` and `result` from the run that displayed the form.
+
+```python
+from agents import Runner
+
+history = result.to_input_list()
+history.append({"role": "user", "content": "I changed the quantity to 3."})
+result = await Runner.run(agent, history)
+```
+
+With a [session](sessions/index.md), pass just the new message and the same session to the runner.
 
 #### Automatic conversation management with sessions
 
@@ -520,6 +534,29 @@ def run_worker(prompt):
 In an async worker, use `await run_batch(prompts)`. For streaming, finish reading the stream before the client closes.
 
 `RunConfig.model_provider` resolves model names. If you pass an `OpenAIResponsesModel` instance, create it inside the `async with` block and pass it the same client. The provider cannot replace the client on an existing model.
+
+### Inspect completed work after a turn limit
+
+A single model turn can request several tools. The tools can finish even if the agent runs out of turns before it can answer. Check which actions already took place before you retry. For example, a tool might have sent an email even though the agent never confirmed it.
+
+Catch `MaxTurnsExceeded` and inspect the [run details][agents.exceptions.RunErrorDetails] on `exc.run_data`. The `input` field holds the run input. The `new_items` list contains the items the runner collected, including tool calls and their results. This example uses your configured `agent` and collects the outputs in that list.
+
+```python
+from agents import MaxTurnsExceeded, Runner, ToolCallOutputItem
+
+try:
+    result = await Runner.run(agent, "Look up the order status.", max_turns=1)
+except MaxTurnsExceeded as exc:
+    if exc.run_data is None:
+        raise
+    tool_outputs = [
+        item.output for item in exc.run_data.new_items if isinstance(item, ToolCallOutputItem)
+    ]
+```
+
+For a [streaming run](streaming.md), catch the exception around the `async for` loop over `result.stream_events()`. You can also inspect `result.new_items` after the exception. If you use a [session](sessions/index.md), call `await session.get_items()` to read the history it saved. Avoid adding the same items to the session again.
+
+To return a fallback answer when the agent runs out of turns, use a [`"max_turns"` error handler](#error-handlers).
 
 ### Error handlers
 
