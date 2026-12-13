@@ -335,6 +335,8 @@ impl std::fmt::Debug for OriginRequestHandle {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, IntoStaticStr)]
 pub(crate) enum AppEvent {
+    /// The local operating system is entering sleep.
+    SystemSleep,
     ThreadViewEvent {
         view_id: crate::backend_id::ThreadViewId,
         event: Box<AppEvent>,
@@ -377,6 +379,10 @@ pub(crate) enum AppEvent {
     CloseMisalignmentReview,
     /// Open the live command center for recent and locally retained root sessions.
     OpenAgentsOverview,
+    /// Carry the opening motion so a held key cannot act on the highlighted task.
+    OpenAgentsOverviewFromKey(crate::key_hint::KeyBinding),
+    /// Suppress held navigation while the modal hands focus back to a task.
+    GuardAgentsTaskKey(crate::key_hint::KeyBinding),
     ShowMoreAgentsOverview,
     SearchAgentsOverview(Uuid, usize),
     AgentsOverviewSearchPage {
@@ -877,6 +883,10 @@ pub(crate) enum AppEvent {
 
     /// Reattach an externally unarchived thread only while it remains displayed and unarchived.
     ResumeUnarchivedThread(ThreadId),
+
+    /// Focus a Command Center conversation while its Cloud subscription prepares.
+    FocusCloudTask(crate::resume_picker::SessionTarget),
+    RetryCloudTask(crate::backend_id::ThreadKey),
 
     /// Attach a conversation through the registered backend that owns it.
     ResumeBackendSession(crate::resume_picker::SessionTarget),
@@ -1437,6 +1447,16 @@ pub(crate) enum AppEvent {
         thread_id: Option<ThreadId>,
     },
 
+    /// Load names only for the originating composer popup, without transcript output.
+    FetchMcpServerNames {
+        request_id: Uuid,
+        environment_id: Option<String>,
+    },
+    McpServerNamesLoaded {
+        request_id: Uuid,
+        names: Option<Vec<String>>,
+    },
+
     StartMcpLogin {
         name: String,
         environment_id: Option<String>,
@@ -1512,6 +1532,10 @@ pub(crate) enum AppEvent {
         control: VoiceControl,
     },
     RealtimeConversationStateChanged,
+    RealtimeSleepStopTimeout {
+        thread_id: ThreadId,
+        attempt_id: u64,
+    },
     RealtimeSessionLockStopped {
         thread_id: ThreadId,
     },
@@ -1979,7 +2003,7 @@ pub(crate) enum AppEvent {
     /// Open the feedback note entry overlay after the user selects a category.
     OpenFeedbackNote {
         category: FeedbackCategory,
-        include_logs: bool,
+        consent: FeedbackConsent,
     },
 
     /// Open the attachment consent popup for feedback after selecting a category.
@@ -1992,9 +2016,12 @@ pub(crate) enum AppEvent {
         category: FeedbackCategory,
         reason: Option<String>,
         turn_id: Option<String>,
-        include_logs: bool,
+        consent: FeedbackConsent,
         destination: FeedbackDestination,
     },
+
+    /// A Cloud receipt or error can outlive the editor that requested it.
+    CloudFeedbackReady(crate::backend_id::ThreadKey, Box<dyn HistoryCell>),
 
     /// Delivery result for the thread that requested feedback.
     FeedbackSubmitted {
@@ -2219,6 +2246,13 @@ pub(crate) enum FeedbackCategory {
 pub(crate) enum FeedbackDestination {
     OpenAi,
     LocalZip,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FeedbackConsent {
+    NoteOnly,
+    SessionLogs,
+    CloudHistory(ThreadId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
