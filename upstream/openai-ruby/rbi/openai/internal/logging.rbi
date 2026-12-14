@@ -40,6 +40,10 @@ module OpenAI
         sig { returns(T.nilable(Symbol)) }
         attr_accessor :stop_reason
 
+        sig { params(redirect_count: Integer).returns(T::Boolean) }
+        def authentication_rejected_at?(redirect_count)
+        end
+
         sig { params(url: URI::Generic).void }
         def begin_attempt(url)
         end
@@ -178,6 +182,10 @@ module OpenAI
         def enabled?(configured_level, event_level)
         end
 
+        sig { params(url: URI::Generic, realtime: T::Boolean).returns(URI::Generic) }
+        def sanitized_uri(url, realtime: false)
+        end
+
         sig { params(url: URI::Generic).returns(String) }
         def safe_path(url)
         end
@@ -196,6 +204,10 @@ module OpenAI
 
         sig { params(name: T.any(String, Symbol)).returns(T::Boolean) }
         def credential_header?(name)
+        end
+
+        sig { params(name: T.any(String, Symbol), value: String).returns(String) }
+        def diagnostic_header_value(name, value)
         end
 
         sig { params(headers: T::Hash[String, String]).returns(String) }

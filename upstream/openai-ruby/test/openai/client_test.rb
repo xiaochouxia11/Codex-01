@@ -615,6 +615,51 @@ class OpenAITest < Minitest::Test
     refute_includes(YAML.dump(response), "raw-page-only-secret")
   end
 
+  def test_page_yaml_excludes_client_request_and_transport_state
+    stub_request(:get, "http://localhost/models").to_return_json(
+      status: 200,
+      headers: {"x-private" => "fake-response"},
+      body: {data: [{id: "model_123", object: "model", created: 123, owned_by: "openai"}], object: "list"}
+    )
+    client = OpenAI::Client.new(
+      base_url: "http://localhost",
+      api_key: "fake-api",
+      admin_api_key: "fake-admin",
+      webhook_secret: "fake-webhook"
+    )
+    page = client.models.list(request_options: {extra_headers: {"x-custom" => "fake-request"}})
+    exported = YAML.dump([page])
+    refute_includes(exported, "fake-")
+    refute_includes(exported, "OpenAI::Client")
+    assert_includes(exported, "model_123")
+    assert_includes(exported, "list")
+    assert_equal("fake-response", page.last_response.headers.fetch("x-private"))
+  end
+
+  def test_cursor_yaml_preserves_only_page_fields
+    metadata = OpenAI::ResponseMetadata.new(status: 200, headers: {"x-secret" => "fake-response"})
+    [
+      OpenAI::Internal::NextCursorPage,
+      OpenAI::Internal::TokenPage,
+      OpenAI::Internal::CursorPage,
+      OpenAI::Internal::ConversationCursorPage
+    ].each do |type|
+      page = type.new(
+        client: "fake-client",
+        req: {model: String, options: {extra_query: {key: "fake-request"}}},
+        response_metadata: metadata,
+        page_data: {data: ["item"], has_more: true, last_id: "last", next: "cursor"}
+      )
+      yaml = YAML.dump(page)
+      refute_includes(yaml, "fake-")
+      snapshot = YAML.safe_load(yaml, permitted_classes: [type])
+      assert_equal(["item"], snapshot.data)
+      assert_equal(true, snapshot.has_more)
+      assert_equal("last", snapshot.last_id) if page.respond_to?(:last_id)
+      assert_equal("cursor", snapshot.next_) if page.respond_to?(:next_)
+    end
+  end
+
   def test_raw_response_body_rejects_streaming_without_starting_a_request
     openai = OpenAI::Client.new(base_url: "http://localhost", api_key: "My API Key")
 
@@ -1152,7 +1197,7 @@ class OpenAITest < Minitest::Test
       headers = request.headers.transform_keys(&:downcase)
       assert_equal("Bearer My API Key", headers["authorization"])
       assert_equal("session=private", headers["cookie"])
-      assert_equal("Basic leaked-proxy", headers["proxy-authorization"])
+      refute_includes(headers, "proxy-authorization")
       assert_equal("spoofed.example", headers["host"])
     end
 
@@ -1213,6 +1258,10 @@ class OpenAITest < Minitest::Test
         "Idempotency-Key" => "retry-safe-id",
         :"X-Idempotency-Key" => "retry-safe-prefixed-id",
         "Vendor_Idempotency_Key" => "retry-safe-underscore-id",
+        "X-Gateway-Auth" => "fake-gateway",
+        "X-Client-Assertion" => "fake-assertion",
+        "X-Opaque" => "fake-opaque",
+        "X-Callback-URL" => "https://example.com/?sig=fake-signed",
         "X-Trace-Id" => "safe-trace"
       }
     )
@@ -1239,6 +1288,7 @@ class OpenAITest < Minitest::Test
     assert_equal("custom-underscore-suffixed-token", first_headers.fetch("vendor_idempotency_token"))
     assert_equal("custom-prefixed-authorization", first_headers.fetch("authorization-idempotency-key"))
 
+    assert_equal("fake-gateway", first_headers.fetch("x-gateway-auth"))
     redirected_headers = requests.fetch(1).headers
     sensitive_headers = %w[
       api-key
@@ -1249,6 +1299,10 @@ class OpenAITest < Minitest::Test
       host
       proxy-authorization
       set-cookie
+      x-gateway-auth
+      x-client-assertion
+      x-opaque
+      x-callback-url
       vendor_idempotency_token
       vendor_token_idempotency_key
       x-amz-security-token

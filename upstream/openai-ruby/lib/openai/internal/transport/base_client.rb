@@ -27,6 +27,30 @@ module OpenAI
           .freeze
         private_constant :REDIRECT_ENTITY_HEADERS
 
+        # Unknown extension headers may be credentials. Apply the same policy
+        # again after providers have prepared an attempt, including on retries.
+        CROSS_ORIGIN_HEADERS = %w[
+          accept
+          accept-encoding
+          accept-language
+          cache-control
+          if-match
+          if-modified-since
+          if-none-match
+          if-range
+          if-unmodified-since
+          pragma
+          range
+          user-agent
+          traceparent
+          x-trace-id
+          x-safe-trace
+          x-stainless-retry-count
+          x-stainless-timeout
+        ]
+          .freeze
+        private_constant :CROSS_ORIGIN_HEADERS
+
         # rubocop:disable Style/MutableConstant
         PLATFORM_HEADERS = {
           "x-stainless-arch" => OpenAI::Internal::Util.arch,
@@ -39,6 +63,14 @@ module OpenAI
         # rubocop:enable Style/MutableConstant
 
         class << self
+          # @api private
+          def cross_origin_header?(name)
+            key = name.to_s.downcase
+            return true if CROSS_ORIGIN_HEADERS.include?(key) || PLATFORM_HEADERS.key?(key)
+
+            /(?:\A|[-_])idempotency[-_]key\z/.match?(key) && !OpenAI::Internal::Logging.credential_header?(key)
+          end
+
           # @api private
           #
           # @param req [Hash{Symbol=>Object}]
@@ -209,9 +241,7 @@ module OpenAI
                 )
               end
 
-              headers = request.fetch(:headers).reject do |name, _|
-                name == "host" || OpenAI::Internal::Logging.credential_header?(name)
-              end
+              headers = request.fetch(:headers).select { |name, _| cross_origin_header?(name) }
 
               request = {**request, headers: headers}
             end
@@ -670,8 +700,7 @@ module OpenAI
             if restore_authorized_url || body_forbidden
               safe_headers = prepared_request.fetch(:headers).reject do |name, _|
                 normalized_name = name.to_s.downcase
-                (restore_authorized_url &&
-                  (normalized_name == "host" || OpenAI::Internal::Logging.credential_header?(name))) ||
+                (restore_authorized_url && !self.class.cross_origin_header?(name)) ||
                   (body_forbidden && REDIRECT_ENTITY_HEADERS.include?(normalized_name))
               end
 
@@ -883,10 +912,12 @@ module OpenAI
         # @yield [URI::Generic, OpenAI::HTTPClient::Response]
         # @return [Object]
         private def perform_request(req, on_response: nil)
+          outcome = :cancelled
+          result = nil
+          handed_off = false
           self.class.validate!(req)
           opts = req[:options].to_h
           OpenAI::RequestOptions.validate!(opts)
-          outcome = :cancelled
           log_context = OpenAI::Internal::Logging::Context.new(
             logger: @logger,
             log_level: @log_level,
@@ -911,7 +942,20 @@ module OpenAI
             send_retry_header: send_retry_header
           ) { log_context }
 
-          result = yield(url, response)
+          # Until conversion returns, the caller cannot close an unread body.
+          begin
+            result = yield(url, response)
+            converted = true
+          ensure
+            unless converted
+              begin
+                OpenAI::Internal::Util.close_fused!(response.body)
+              rescue StandardError
+                # Preserve the original conversion error or cancellation.
+              end
+            end
+          end
+
           if result.is_a?(OpenAI::Internal::Type::BaseStream)
             result = log_context.observe_stream(result, response: response)
           else
@@ -925,7 +969,20 @@ module OpenAI
           log_context&.request_failed(e)
           raise
         ensure
-          log_context&.call_finished(outcome)
+          # Until the observer returns, the caller cannot close the stream.
+          # A cancellation may unwind via throw as well as an exception.
+          begin
+            log_context&.call_finished(outcome)
+            handed_off = outcome == :success
+          ensure
+            if !handed_off && result.is_a?(OpenAI::Internal::Type::BaseStream)
+              begin
+                result.close
+              rescue StandardError
+                # Preserve the cancellation or original error.
+              end
+            end
+          end
         end
 
         # @api private
@@ -986,6 +1043,10 @@ module OpenAI
             stream.set_stream_mode(req[:stream_mode]) if req[:stream_mode]
             stream
           in {page: Class => page}
+            if decoded.is_a?(Enumerator)
+              raise OpenAI::Errors::Error, "Expected a paginated JSON response, received a stream."
+            end
+
             page.new(client: self, req: req, response_metadata: response_metadata, page_data: decoded)
           else
             unwrapped = OpenAI::Internal::Util.dig(decoded, unwrap)

@@ -12,7 +12,25 @@ module OpenAI
 
         # The generated models own the wire fields. This SDK policy governs only
         # diagnostics, including the raw nested hash returned before coercion.
+        VAULT_SECRETS = %w[Create Rotate]
+          .each_with_object({}) do |action, fields|
+            vaults = "OpenAI::Models::Beta::Agents::Vaults"
+            auth = "#{vaults}::CredentialAuth#{action}Param"
+            endpoint = "#{vaults}::McpOauthTokenEndpointAuth#{action}Param"
+            client = {client_secret: true}.freeze
+            refresh = {refresh_token: true, token_endpoint_auth: client}.freeze
+            credentials = {token: true, secret_value: true, access_token: true, refresh: refresh}.freeze
+            fields["#{endpoint}::ClientSecretBasic"] = client
+            fields["#{endpoint}::ClientSecretPost"] = client
+            fields["#{auth}::McpOauth::Refresh"] = refresh
+            %w[McpOauth StaticBearer EnvironmentVariable].each { fields["#{auth}::#{_1}"] = credentials }
+            params = action == "Create" ? "CredentialCreateParams" : "CredentialUpdateParams"
+            fields["#{vaults}::#{params}"] = {auth: credentials}.freeze
+          end
+          .freeze
+
         DIAGNOSTIC_SECRETS = {
+          **VAULT_SECRETS,
           "OpenAI::Models::Admin::Organization::AdminAPIKeyCreateResponse" => {value: true}.freeze,
           "OpenAI::Models::Admin::Organization::Projects::ServiceAccountCreateResponse" => {
             api_key: {value: true}.freeze
@@ -26,11 +44,25 @@ module OpenAI
           "OpenAI::Models::Realtime::ClientSecretCreateResponse" => {value: true}.freeze,
           "OpenAI::Models::Realtime::RealtimeTranslationClientSecretCreateResponse" => {value: true}.freeze,
           "OpenAI::Models::Beta::ChatKit::ChatSession" => {client_secret: true}.freeze,
+          # Raw upload strings can appear before coercion to FilePart or IO.
+          "OpenAI::Models::FileCreateParams" => {file: true}.freeze,
+          "OpenAI::Models::Containers::FileCreateParams" => {file: true}.freeze,
+          "OpenAI::Models::ContentProvenanceCheckCreateParams" => {file: true}.freeze,
+          "OpenAI::Models::Uploads::PartCreateParams" => {data: true}.freeze,
+          "OpenAI::Models::ImageCreateVariationParams" => {image: true}.freeze,
+          "OpenAI::Models::ImageEditParams" => {image: true, markup: true, mask: true}.freeze,
+          "OpenAI::Models::Audio::TranscriptionCreateParams" => {file: true}.freeze,
+          "OpenAI::Models::Audio::TranslationCreateParams" => {file: true}.freeze,
+          "OpenAI::Models::Audio::VoiceConsentCreateParams" => {recording: true}.freeze,
+          "OpenAI::Models::Audio::VoiceCreateParams" => {body: {audio_sample: true}.freeze}.freeze,
+          "OpenAI::Models::Audio::VoiceCreateParams::Body::AudioSample" => {audio_sample: true}.freeze,
+          "OpenAI::Models::SkillCreateParams" => {files: true}.freeze,
+          "OpenAI::Models::Skills::VersionCreateParams" => {files: true}.freeze,
           "OpenAI::Models::Responses::ContainerNetworkPolicyDomainSecret" => DOMAIN_SECRET_FIELDS,
           "OpenAI::Models::Beta::BetaContainerNetworkPolicyDomainSecret" => DOMAIN_SECRET_FIELDS
         }.freeze
 
-        private_constant :DOMAIN_SECRET_FIELDS, :DIAGNOSTIC_SECRETS
+        private_constant :VAULT_SECRETS, :DOMAIN_SECRET_FIELDS, :DIAGNOSTIC_SECRETS
 
         class << self
           # @api private
@@ -429,7 +461,16 @@ module OpenAI
           #
           # @return [Hash{Symbol=>Object}]
           def recursively_to_h(model, convert:, redact_signing_secrets: false)
+            depth = 0
             rec = -> (x, secrets = nil) do
+              depth += 1
+              # Bound only diagnostic output. Explicit raw conversion must
+              # preserve the entire subtree without consuming the Ruby stack.
+              if depth > 64
+                next "[DEPTH OMITTED]" if redact_signing_secrets
+                next copy_deep_data(x) unless convert
+              end
+
               result = case x
               in OpenAI::Internal::Type::BaseModel
                 if redact_signing_secrets && secrets.nil?
@@ -470,6 +511,9 @@ module OpenAI
                 else
                   x.map(&rec)
                 end
+
+              in Pathname | IO | StringIO
+                redact_signing_secrets ? "[FILE OMITTED]" : x
               else
                 x
               end
@@ -480,9 +524,38 @@ module OpenAI
               end
 
               result
+            ensure
+              depth -= 1
             end
 
             rec.call(model)
+          end
+
+          private def copy_deep_data(root)
+            pending = []
+            copies = {}.compare_by_identity
+            copy = lambda do |value|
+              value = value.to_h if value.is_a?(OpenAI::Internal::Type::BaseModel)
+              next value unless value.is_a?(Array) || value.is_a?(Hash)
+
+              copies[value] ||= begin
+                target = value.is_a?(Array) ? [] : {}
+                pending << [value, target]
+                target
+              end
+            end
+
+            result = copy.call(root)
+            until pending.empty?
+              source, target = pending.pop
+              if source.is_a?(Array)
+                source.each { target << copy.call(_1) }
+              else
+                source.each { |key, child| target[key] = copy.call(child) }
+              end
+            end
+
+            result
           end
 
           private def diagnostic_secret(secrets, key)

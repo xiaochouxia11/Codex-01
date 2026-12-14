@@ -24,6 +24,8 @@ module OpenAI
             URI::Generic
           ) -> void)?
         ) -> void
+        def authentication_rejected_at?: (Integer redirect_count) -> bool
+
         attr_accessor stop_reason: Symbol?
         def begin_attempt: (URI::Generic url) -> void
         def measure_wait: { -> top } -> void
@@ -79,11 +81,19 @@ module OpenAI
       def self.validate_logger!: (OpenAI::_Logger? logger) -> void
       def self.default_logger: -> OpenAI::_Logger
       def self.enabled?: (Symbol configured_level, Symbol event_level) -> bool
+      def self.sanitized_uri: (
+        URI::Generic url,
+        ?realtime: bool
+      ) -> URI::Generic
       def self.safe_path: (URI::Generic url) -> String
       def self.safe_url: (URI::Generic url) -> String
       def self.safe_field: (top? value) -> String
       def self.sensitive_header?: (String | Symbol name) -> bool
       def self.credential_header?: (String | Symbol name) -> bool
+      def self.diagnostic_header_value: (
+        String | Symbol name,
+        String value
+      ) -> String
       def self.format_headers: (::Hash[String, String] headers) -> String
       def self.format_body: (
         top body,

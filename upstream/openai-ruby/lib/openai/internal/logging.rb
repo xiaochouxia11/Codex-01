@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "digest/sha2"
+
 module OpenAI
   module Internal
     # Request logging helpers shared by generated clients.
@@ -23,7 +25,9 @@ module OpenAI
       SENSITIVE_BODY_KEY = /(?:api[-_]?key|authorization|credential|password|secret|signature|token)/i
       SENSITIVE_QUERY_KEY = /(?:(?:\A|[-_\[])(?:key|sig)|(?-i:K)ey|api[-_]?key|authorization|credentials?|password|secret|signature|token)(?:\[|\]|\z)/i
       CALL_ID_ALIASES = %w[callid call-id call_id].freeze
-      URL_HEADER_KEY = /(?:\A|[-_])(?:location|url|uri)\z|\A(?:link|refresh)\z/i
+      DIAGNOSTIC_HEADERS = %w[accept content-length content-type content-encoding retry-after retry-after-ms].freeze
+      private_constant :DIAGNOSTIC_HEADERS
+      URL_HEADER_KEY = /\A(?:location|content-location|link|refresh|x-download-url)\z/i
 
       class Context
         def initialize(logger:, log_level:, on_retry:, method:, url: nil, on_call_finished: nil, on_response: nil)
@@ -47,6 +51,11 @@ module OpenAI
 
         # @api private
         attr_accessor :stop_reason
+
+        # @api private
+        def authentication_rejected_at?(redirect_count)
+          @status == 401 && @redirect_count == redirect_count
+        end
 
         # A credential refresh or preparation failure must not carry the last
         # response forward into a new attempt.
@@ -112,7 +121,7 @@ module OpenAI
             "[openai] response received log_id=#{id} attempt=#{@attempts} " \
               "status=#{response.status} request_id=#{request_id_field(response.headers["x-request-id"])} " \
               "duration_ms=#{attempt_duration_ms} " \
-              "headers=#{OpenAI::Internal::Logging.format_headers(response.headers)}"
+              "headers=#{response_headers(response.headers)}"
           end
 
           return response unless enabled?(:debug)
@@ -238,8 +247,14 @@ module OpenAI
         private def request_id_field(value)
           return "none" if value.nil?
 
-          text = value.to_s
-          text.match?(/\A[[:alnum:]_.:-]+\z/) ? text : text.dump
+          "sha256-#{Digest::SHA256.hexdigest(value.to_s)[0, 16]}"
+        end
+
+        # Only render known routing fields through the URL sanitizer. Other
+        # response headers can reflect arbitrary application data.
+        private def response_headers(headers)
+          routing = headers.slice("location", "link", "refresh", "content-location", "x-download-url")
+          OpenAI::Internal::Logging.format_headers(routing)
         end
 
         private def log(event_level)
@@ -363,6 +378,7 @@ module OpenAI
         def sensitive_header?(name)
           normalized_name = name.to_s.downcase
           REDACTED_HEADERS.include?(normalized_name) ||
+            /(?:\A|[-_])(?:auth|authentication|bearer|assertion)(?:[-_]|\z)/.match?(normalized_name) ||
             SENSITIVE_QUERY_KEY.match?(normalized_name) ||
             sensitive_call_id?(normalized_name)
         end
@@ -377,19 +393,17 @@ module OpenAI
           prefix.split(/[-_]/).any? { sensitive_header?(_1) }
         end
 
-        def format_headers(headers)
-          redacted = headers.sort.to_h do |name, value|
-            normalized_name = name.to_s.downcase
-            rendered = if sensitive_header?(normalized_name)
-              "[REDACTED]"
-            elsif URL_HEADER_KEY.match?(normalized_name)
-              sanitized_header_url(value)
-            else
-              value
-            end
+        # @api private
+        def diagnostic_header_value(name, value)
+          normalized = name.to_s.downcase
+          return "[REDACTED]" if sensitive_header?(normalized)
+          return sanitized_header_url(value) if URL_HEADER_KEY.match?(normalized)
 
-            [name, rendered]
-          end
+          DIAGNOSTIC_HEADERS.include?(normalized) ? value : "[REDACTED]"
+        end
+
+        def format_headers(headers)
+          redacted = headers.sort.to_h { |name, value| [name, diagnostic_header_value(name, value)] }
 
           JSON.generate(redacted)
         end
@@ -427,13 +441,16 @@ module OpenAI
         # @api private
         # @param url [URI::Generic]
         # @return [URI::Generic]
-        def sanitized_uri(url)
+        def sanitized_uri(url, realtime: false)
           uri = url.dup
           uri.user = nil
           uri.password = nil
           uri.fragment = nil
           sensitive_route = sanitize_route!(uri)
-          if uri.query
+          if realtime && url.query
+            # Connection errors preserve the original spelling of safe query fields.
+            uri.query = sanitized_query(url.query, redact_call_ids: true, replacement: "[REDACTED]")
+          elsif uri.query
             query = sanitized_query(uri.query, redact_call_ids: sensitive_route)
             uri.query = query && URI.encode_www_form(URI.decode_www_form(query.tr(";", "&")))
           end
@@ -517,10 +534,14 @@ module OpenAI
 
         private def redact_query_field(field, redact_call_ids:, extra_key:, replacement:)
           key, equals, = field.partition("=")
-          return field if equals.empty?
 
           name = URI.decode_www_form_component(key)
-          sensitive = SENSITIVE_QUERY_KEY.match?(name) ||
+          # Filter keys inside metadata brackets are also customer data.
+          return "metadata=#{replacement}" if /\Ametadata(?:\[|\z)/i.match?(name)
+          return field if equals.empty?
+
+          sensitive = /\A(?:actor_)?emails?(?:\[|\z)/i.match?(name) ||
+            SENSITIVE_QUERY_KEY.match?(name) ||
             name == extra_key ||
             (redact_call_ids && sensitive_call_id?(name))
           sensitive ? "#{key}=#{replacement}" : field

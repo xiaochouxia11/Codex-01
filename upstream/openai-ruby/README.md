@@ -17,7 +17,7 @@ To use this gem, install via Bundler by adding the following to your application
 <!-- x-release-please-start-version -->
 
 ```ruby
-gem "openai", "~> 1.11.0"
+gem "openai", "~> 1.12.0"
 ```
 
 <!-- x-release-please-end -->
@@ -152,6 +152,16 @@ puts(buffer.string)
 
 Record a clip and play generated speech with optional FFmpeg/FFplay helpers.
 See the [local audio guide](local-audio.md) for setup, device selection and examples.
+
+### Choosing a WebSocket endpoint
+
+By default the SDK uses the client's API base URL. When you supply
+`websocket_base_url`, the selected server receives the authenticated handshake,
+including API or workload credentials and custom headers. This applies to both
+Realtime and Responses. Choose the entire URL from trusted application
+configuration. Never pass a URL from request data, a model response or a tenant
+directly into this option. For remote connections use `wss://` or `https://`.
+The `ws://` and `http://` forms send credentials in cleartext.
 
 ### Realtime WebSockets
 
@@ -680,6 +690,23 @@ response = client.responses.create(
 )
 ```
 
+### Proxy settings for cloud metadata
+
+The Azure and GCP providers fetch short-lived tokens over HTTP from the local
+metadata service. Ruby's Net::HTTP honors the process proxy settings. A proxy
+on that path can read or replace the token. Before starting the application,
+configure direct access to both metadata hosts unless your deployment requires
+a trusted metadata proxy.
+
+```sh
+# Keep existing exclusions and append the two fixed metadata destinations.
+export no_proxy="${no_proxy:-${NO_PROXY:-}},169.254.169.254,metadata.google.internal"
+```
+
+Check this setting in the running application's environment, including any
+container or service manager overrides. It affects other HTTP clients in the
+same process that honor `no_proxy`.
+
 ### Azure Managed Identity
 
 ```ruby
@@ -1070,7 +1097,7 @@ OPENAI_LOG=info bundle exec ruby app.rb
 A completion message includes the logical request and retry context:
 
 ```text
-[openai] request complete log_id=log_a1b2c3d4e5f6 method=POST path=/v1/responses status=200 request_id=req_123 attempts=1 duration_ms=42.7
+[openai] request complete log_id=log_a1b2c3d4e5f6 method=POST path=/v1/responses status=200 request_id=sha256-30c7954a89574886 attempts=1 duration_ms=42.7
 ```
 
 | Level | Behavior |
@@ -1082,10 +1109,21 @@ A completion message includes the logical request and retry context:
 | `:debug` | Per-attempt headers and bounded structural body diagnostics |
 
 Info, warning, and error logs include operational fields such as the HTTP
-method, sanitized path, status, request ID, duration, and attempt count. They
+method, sanitized path, status, request ID fingerprint, duration, and attempt count. They
 never include headers or bodies. Debug logs redact credential-bearing headers
 and query parameters, including authorization, API-key, cookie, token,
-credential, and signature values.
+credential, and signature values. HTTP debug logs and WebSocket traces hide
+unknown header values by default.
+
+Treat custom authentication headers as specific to the original API origin.
+The SDK preserves them on same-origin requests. On cross-origin redirects it
+forwards only selected HTTP metadata, SDK platform headers, trace identifiers
+and non-credential idempotency headers. Configure an explicit trusted endpoint
+if a gateway requires its own credentials.
+
+The fingerprint uses the first 16 hexadecimal characters of SHA-256 so logs can
+correlate requests without repeating a server-supplied value. Use the explicit
+request ID accessors below when you need the original ID for support.
 
 Debug body diagnostics never include customer-controlled object keys, string
 values, prompts, model responses, tool arguments, form fields, or signed URLs.
