@@ -857,9 +857,18 @@ impl App {
             AppEvent::RequestSideArchive(target) => {
                 sidebar_close::confirm_archive(self, target).await;
             }
-            AppEvent::ArchiveSideThread(target) => {
-                if self.current_displayed_thread_id() == Some(target) {
-                    crate::boxed_future!(sidebar_close::execute(self, tui, app_server, target, sidebar_close::Action::Archive)).await?;
+            AppEvent::ArchiveSideThread { thread_id, key } => {
+                if self.current_displayed_thread_id() == Some(thread_id) {
+                    if let Err(err) = crate::boxed_future!(sidebar_close::execute(self, tui, app_server, thread_id, sidebar_close::Action::Archive)).await
+                        && !self.recover_transport_error(&err)
+                    {
+                        self.chat_widget.add_error_message(err.to_string());
+                    }
+                    self.chat_widget.suppress_current_view_key_until_release(
+                        key,
+                        Instant::now(),
+                        crate::activation_key_guard::ActivationKeySuppression::PressOnlyFallback,
+                    );
                 }
             }
             AppEvent::ArchiveFinished { backend_id, thread_id, result } => {
@@ -1318,6 +1327,7 @@ impl App {
                 }
             }
             event @ (AppEvent::ConsolidateAgentMessage { .. }
+                | AppEvent::DiscardCloudFragment { .. }
                 | AppEvent::CorrectFlushedAgentMessage { .. }
                 | AppEvent::ConsolidateProposedPlan(_)) => self.apply_stream_event(tui, event)?,
             AppEvent::StartCommitAnimation => {
@@ -1563,7 +1573,9 @@ impl App {
                             crate::chatwidget::RealtimeFailureCause::AppServerRequest,
                         );
                     }
-                    if self.recover_transport_error(&err) {
+                    if (voice_thread.is_none() || app_server.backend_id() == self.selected_backend_id())
+                        && self.recover_transport_error(&err)
+                    {
                         return Ok(AppRunControl::Continue);
                     }
                     let chat_widget = self.submission_widget(voice_thread);
@@ -2723,6 +2735,23 @@ impl App {
                     && owner.is_starting_realtime_attempt(thread_id, attempt_id)
                 {
                     let result = match result {
+                        Ok(call)
+                            if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud =>
+                        {
+                            // ICE must start before Cloud can join the existing media call.
+                            owner.accept_realtime_call(call.answer_sdp);
+                            let registration = owner.begin_cloud_realtime_attachment();
+                            let mut server = app_server.request_view();
+                            self.dispatch_cloud_voice_request(async move {
+                                let start = server.thread_realtime_start(thread_id, call.call_id, call.voice_session_id);
+                                let result = futures::future::Abortable::new(start, registration)
+                                    .await
+                                    .ok()?;
+                                Some(AppEvent::CloudRealtimeAttached { thread_id, attempt_id, result })
+                            })
+                            .await;
+                            Ok(())
+                        }
                         Ok(call) => {
                             owner.accept_realtime_call(call.answer_sdp);
                             app_server
@@ -2731,14 +2760,30 @@ impl App {
                         }
                         Err(error) => Err(error),
                     };
-                    if let Err(error) = result
-                        && !self.recover_transport_error(&error)
+                    self.handle_realtime_start_result(thread_id, result);
+                }
+            }
+            AppEvent::CloudRealtimeAttached {
+                thread_id,
+                attempt_id,
+                result,
+            } => {
+                if let Some(owner) = self.voice_widget_for_thread(thread_id)
+                    && owner.finish_cloud_attachment(thread_id, attempt_id)
+                {
+                    self.handle_realtime_start_result(thread_id, result);
+                }
+            }
+            AppEvent::CloudRealtimeStopFailed { thread_id, attempt_id, error } => {
+                if let Some(owner) = self.voice_widget_for_thread(thread_id)
+                    && owner.stopping_realtime_attempt(thread_id) == Some(attempt_id)
+                {
+                    owner.record_realtime_failure(crate::chatwidget::RealtimeFailureCause::AppServerRequest);
+                    if !self.recover_voice_transport_error(thread_id, &error)
                         && let Some(owner) = self.voice_widget_for_thread(thread_id)
                     {
-                        owner.on_realtime_error(
-                            format!("Voice conversation failed: {error:#}"),
-                            crate::chatwidget::RealtimeFailureCause::AppServerRequest,
-                        );
+                        owner.reset_realtime_conversation();
+                        owner.add_realtime_error(format!("Voice conversation failed: {error:#}"));
                     }
                 }
             }
@@ -3668,6 +3713,7 @@ impl App {
             AppEvent::SelectAgentsOverviewThread { thread_id }
                 if self.threads.overview.pending_archives.contains_key(&thread_id) => {}
             AppEvent::SelectAgentsOverviewThread { thread_id } => {
+                let selection = self.docked_selection(thread_id);
                 let result = crate::boxed_future!(self.select_agents_overview_thread(tui, app_server, thread_id)).await;
                 match result? {
                     AppRunControl::Continue
@@ -3675,13 +3721,9 @@ impl App {
                             && self.overview_selected_index().is_none() => {
                         self.open_agents_overview(app_server);
                     }
-                    AppRunControl::Continue
-                        if self.agents_overview.workspace.is_open()
-                            && self.current_displayed_thread_id() == Some(thread_id) => {
-                        self.focus_workspace_composer(tui);
-                        self.repaint_agents_overview();
+                    AppRunControl::Continue => {
+                        self.finish_docked_selection(tui, app_server, selection).await;
                     }
-                    AppRunControl::Continue => {}
                     AppRunControl::Exit(reason) => return Ok(AppRunControl::Exit(reason)),
                 }
             }

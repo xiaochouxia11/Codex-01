@@ -324,6 +324,13 @@ pub(crate) struct AgentPickerThreadRefresh {
         std::collections::HashMap<ThreadId, crate::multi_agents::AgentMetadata>,
 }
 
+/// A queued Cloud switch can only close the dock that requested it.
+#[derive(Debug, Clone)]
+pub(crate) struct CloudTaskFocus {
+    pub(crate) target: crate::resume_picker::SessionTarget,
+    pub(crate) close_dock_id: Option<Uuid>,
+}
+
 pub(crate) struct OriginRequestHandle(pub(crate) codex_app_server_client::AppServerRequestHandle);
 
 impl std::fmt::Debug for OriginRequestHandle {
@@ -885,7 +892,7 @@ pub(crate) enum AppEvent {
     ResumeUnarchivedThread(ThreadId),
 
     /// Focus a Command Center conversation while its Cloud subscription prepares.
-    FocusCloudTask(crate::resume_picker::SessionTarget),
+    FocusCloudTask(CloudTaskFocus),
     RetryCloudTask(crate::backend_id::ThreadKey),
 
     /// Attach a conversation through the registered backend that owns it.
@@ -896,7 +903,10 @@ pub(crate) enum AppEvent {
     /// Show the loss warning for the displayed side chat before archiving.
     RequestSideArchive(ThreadId),
     /// Archive the confirmed side chat, provided it is still displayed.
-    ArchiveSideThread(ThreadId),
+    ArchiveSideThread {
+        thread_id: ThreadId,
+        key: crate::key_hint::KeyBinding,
+    },
     ArchiveFinished {
         backend_id: crate::backend_id::BackendId,
         thread_id: ThreadId,
@@ -1572,6 +1582,14 @@ pub(crate) enum AppEvent {
         deferred_history_cell: Option<Box<dyn HistoryCell>>,
     },
 
+    /// Remove a superseded Cloud fragment, preserving its slot for a late completion.
+    DiscardCloudFragment {
+        item: (String, String),
+        before_item: Option<String>,
+        /// Only the active stream can have unconsolidated cells.
+        emitted_cells: Option<usize>,
+    },
+
     /// Update a message already committed before a tool started with its completed text.
     CorrectFlushedAgentMessage {
         preserve_scrollback: bool,
@@ -1634,6 +1652,19 @@ pub(crate) enum AppEvent {
         thread_id: ThreadId,
         attempt_id: u64,
         result: color_eyre::Result<crate::realtime_call::CreatedCall>,
+    },
+
+    /// Cloud accepted or rejected the sideband attachment for this voice attempt.
+    CloudRealtimeAttached {
+        thread_id: ThreadId,
+        attempt_id: u64,
+        result: color_eyre::Result<()>,
+    },
+
+    CloudRealtimeStopFailed {
+        thread_id: ThreadId,
+        attempt_id: u64,
+        error: color_eyre::Report,
     },
 
     /// Result of establishing the WebRTC connection for an active voice attempt.
