@@ -30,10 +30,16 @@ A stream that fails leaves any text it already wrote in the file.
 Use the exit status to check whether the answer is complete.
 
 In a terminal, list commands show a table below your command when the columns
-fit. Records that need more space or have unfamiliar fields use labeled text.
+fit. Compact tables keep their columns when the API adds ordinary scalar fields.
+Choose `--format text` to see additional fields. The CLI uses labeled text for
+diagnostics, unfamiliar nested data, and records that need more space.
 Pipes, explicit `--format text`, and live streams print individual records as
-they arrive. An empty list shows `No results.`
-and `--max-items 0` writes nothing.
+they arrive. An empty list shows `No results.` and `--max-items 0` writes nothing.
+
+For `openai projects api-keys list`, the table includes `KEY STATUS` when the
+API returns it. Key status and owner access are independent. A dash means the
+API omitted the status. The CLI shows details for a configured spend limit,
+a revocation time, or inactive owner access.
 
 Known API timestamps in readable records use your local time zone and include
 the UTC offset. The CLI uses the first set value of `LC_ALL`, `LC_TIME`, and
@@ -44,6 +50,44 @@ JSON, other data formats, and field extraction keep the original API values.
 In a terminal, `openai admin admin-api-keys list` shows the name, owner, masked
 key, and complete Admin key ID. Readable output uses `[redacted]` for the masked
 key. Choose `--format text` for inventory details such as creation and expiry.
+
+## Extract structured data
+
+Save this example as `extract.json`. Use a model that supports structured outputs in your project.
+
+```json
+{
+  "model": "gpt-4.1-mini",
+  "input": "Extract the item and quantity from: 3 notebooks.",
+  "store": false,
+  "text": {
+    "format": {
+      "type": "json_schema",
+      "name": "order",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "item": {"type": "string"},
+          "quantity": {"type": "integer"}
+        },
+        "required": ["item", "quantity"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
+```
+
+Run the command with an API key that can create responses. This request can incur charges.
+
+```sh
+openai responses create --request-file extract.json --answer-only
+```
+
+The schema requests a JSON object. `--answer-only` prints the answer without the response metadata.
+A successful answer can look like `{"item":"notebooks","quantity":3}`.
+Check the exit status before parsing the answer.
 
 ## Confirming a destructive action
 
