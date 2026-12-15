@@ -78,14 +78,27 @@ const (
 	// Deprecated: Announced shutdown date: 2026-07-23. See
 	// https://developers.openai.com/api/docs/deprecations for details and recommended
 	// replacements.
-	AllModelsGPT5_1CodexMax        AllModels = "gpt-5.1-codex-max"
+	AllModelsGPT5_1CodexMax AllModels = "gpt-5.1-codex-max"
+	// Deprecated: The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are
+	// deprecated. For organizations with an approved exception, retirement is
+	// scheduled for 2026-12-14. Use a supported explicit model ID available to your
+	// project. For response creation requests, choose an access_programs.cyber value
+	// compatible with the model and your approved access. See
+	// https://developers.openai.com/api/docs/guides/daybreak.
 	AllModelsGPTDaybreakBlueLatest AllModels = "gpt-daybreak-blue-latest"
+	// Deprecated: The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are
+	// deprecated. For organizations with an approved exception, retirement is
+	// scheduled for 2026-12-14. Use a supported explicit model ID available to your
+	// project. For response creation requests, choose an access_programs.cyber value
+	// compatible with the model and your approved access. See
+	// https://developers.openai.com/api/docs/guides/daybreak.
 	AllModelsGPTDaybreakRedLatest  AllModels = "gpt-daybreak-red-latest"
 	AllModelsGPT5_6Cyber           AllModels = "gpt-5.6-cyber"
 	AllModelsGPT6Cyber             AllModels = "gpt-6-cyber"
 	AllModelsGPTRosalindResearch   AllModels = "gpt-rosalind-research"
 	AllModelsGPT6Rosalind          AllModels = "gpt-6-rosalind"
 	AllModelsGPT6_2AstraLaw        AllModels = "gpt-6.2-astra-law"
+	AllModelsGPT6_3AstraLaw        AllModels = "gpt-6.3-astra-law"
 	AllModelsGPT6AstraHealthcare   AllModels = "gpt-6-astra-healthcare"
 	AllModelsGPT6_1SolHealthcare   AllModels = "gpt-6.1-sol-healthcare"
 	AllModelsGPT6_2AstraHealthcare AllModels = "gpt-6.2-astra-healthcare"
@@ -1955,14 +1968,27 @@ const (
 	// Deprecated: Announced shutdown date: 2026-07-23. See
 	// https://developers.openai.com/api/docs/deprecations for details and recommended
 	// replacements.
-	ResponsesModelGPT5_1CodexMax        ResponsesModel = "gpt-5.1-codex-max"
+	ResponsesModelGPT5_1CodexMax ResponsesModel = "gpt-5.1-codex-max"
+	// Deprecated: The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are
+	// deprecated. For organizations with an approved exception, retirement is
+	// scheduled for 2026-12-14. Use a supported explicit model ID available to your
+	// project. For response creation requests, choose an access_programs.cyber value
+	// compatible with the model and your approved access. See
+	// https://developers.openai.com/api/docs/guides/daybreak.
 	ResponsesModelGPTDaybreakBlueLatest ResponsesModel = "gpt-daybreak-blue-latest"
+	// Deprecated: The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are
+	// deprecated. For organizations with an approved exception, retirement is
+	// scheduled for 2026-12-14. Use a supported explicit model ID available to your
+	// project. For response creation requests, choose an access_programs.cyber value
+	// compatible with the model and your approved access. See
+	// https://developers.openai.com/api/docs/guides/daybreak.
 	ResponsesModelGPTDaybreakRedLatest  ResponsesModel = "gpt-daybreak-red-latest"
 	ResponsesModelGPT5_6Cyber           ResponsesModel = "gpt-5.6-cyber"
 	ResponsesModelGPT6Cyber             ResponsesModel = "gpt-6-cyber"
 	ResponsesModelGPTRosalindResearch   ResponsesModel = "gpt-rosalind-research"
 	ResponsesModelGPT6Rosalind          ResponsesModel = "gpt-6-rosalind"
 	ResponsesModelGPT6_2AstraLaw        ResponsesModel = "gpt-6.2-astra-law"
+	ResponsesModelGPT6_3AstraLaw        ResponsesModel = "gpt-6.3-astra-law"
 	ResponsesModelGPT6AstraHealthcare   ResponsesModel = "gpt-6-astra-healthcare"
 	ResponsesModelGPT6_1SolHealthcare   ResponsesModel = "gpt-6.1-sol-healthcare"
 	ResponsesModelGPT6_2AstraHealthcare ResponsesModel = "gpt-6.2-astra-healthcare"
