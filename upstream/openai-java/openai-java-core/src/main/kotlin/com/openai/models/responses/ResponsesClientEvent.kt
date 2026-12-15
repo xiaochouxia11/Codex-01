@@ -794,11 +794,11 @@ private constructor(
             accessPrograms,
             background,
             backgroundOptions,
-            contextManagement,
+            contextManagement.map { it.toImmutable() },
             conversation,
             generate,
             image,
-            include,
+            include.map { it.toImmutable() },
             input,
             instructions,
             maxOutputTokens,
@@ -823,7 +823,7 @@ private constructor(
             temperature,
             text,
             toolChoice,
-            tools,
+            tools.map { it.toImmutable() },
             topLogprobs,
             topP,
             truncation,
@@ -1078,7 +1078,14 @@ private constructor(
          * Model ID used to generate the response, like `gpt-6.3-astra`. OpenAI offers a wide range
          * of models with different capabilities, performance characteristics, and price points.
          * Refer to the [model guide](https://developers.openai.com/api/docs/models) to browse and
-         * compare available models. Returns empty if the JSON property is missing or null.
+         * compare available models.
+         *
+         * The Daybreak Blue and Daybreak Red latest aliases are deprecated. For organizations with
+         * an approved exception, retirement is scheduled for 2026-12-14. Use a supported explicit
+         * model ID available to your project. For response creation requests, choose an
+         * access_programs.cyber value compatible with the model and your approved access. See
+         * https://developers.openai.com/api/docs/guides/daybreak. Returns empty if the JSON
+         * property is missing or null.
          *
          * @throws OpenAIInvalidDataException if the value has an unexpected type.
          */
@@ -2369,6 +2376,12 @@ private constructor(
              * range of models with different capabilities, performance characteristics, and price
              * points. Refer to the [model guide](https://developers.openai.com/api/docs/models) to
              * browse and compare available models.
+             *
+             * The Daybreak Blue and Daybreak Red latest aliases are deprecated. For organizations
+             * with an approved exception, retirement is scheduled for 2026-12-14. Use a supported
+             * explicit model ID available to your project. For response creation requests, choose
+             * an access_programs.cyber value compatible with the model and your approved access.
+             * See https://developers.openai.com/api/docs/guides/daybreak.
              */
             fun model(model: ResponsesModel) = model(JsonField.of(model))
 

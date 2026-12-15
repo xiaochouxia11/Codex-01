@@ -15,7 +15,7 @@ The REST API documentation can be found on [platform.openai.com](https://platfor
 ### Gradle
 
 ```kotlin
-implementation("com.openai:openai-java:5.3.0")
+implementation("com.openai:openai-java:5.4.0")
 ```
 
 ### Maven
@@ -24,7 +24,7 @@ implementation("com.openai:openai-java:5.3.0")
 <dependency>
   <groupId>com.openai</groupId>
   <artifactId>openai-java</artifactId>
-  <version>5.3.0</version>
+  <version>5.4.0</version>
 </dependency>
 ```
 
@@ -86,7 +86,7 @@ with normal AWS credentials:
 <!-- x-release-please-start-version -->
 
 ```kotlin
-implementation("com.openai:openai-java-bedrock:5.3.0")
+implementation("com.openai:openai-java-bedrock:5.4.0")
 ```
 
 <!-- x-release-please-end -->
@@ -1451,7 +1451,9 @@ OpenAIClient client = OpenAIOkHttpClient.builder()
         .build();
 ```
 
-See the complete Azure OpenAI example in the [`openai-java-example`](openai-java-example/src/main/java/com/openai/example/AzureEntraIdExample.java) directory. The other examples in the directory also work with Azure as long as the client is configured to use it.
+To run the [Azure Entra ID example](openai-java-example/src/main/java/com/openai/example/AzureEntraIdExample.java)
+or the other Azure examples, set `AZURE_OPENAI_DEPLOYMENT` to the name you gave your chat deployment.
+Pass that name to `.model(...)`, even when it differs from the underlying model ID.
 
 ### Optional: URL path mode configuration
 

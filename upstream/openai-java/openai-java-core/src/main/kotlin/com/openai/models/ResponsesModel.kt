@@ -273,41 +273,105 @@ private constructor(
 
         companion object {
 
-            @JvmField val O1_PRO = of("o1-pro")
+            @Deprecated(
+                "Announced shutdown date: 2026-10-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
+            @JvmField
+            val O1_PRO = of("o1-pro")
 
-            @JvmField val O1_PRO_2025_03_19 = of("o1-pro-2025-03-19")
+            @Deprecated(
+                "Announced shutdown date: 2026-10-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
+            @JvmField
+            val O1_PRO_2025_03_19 = of("o1-pro-2025-03-19")
 
-            @JvmField val O3_PRO = of("o3-pro")
+            @Deprecated(
+                "Announced shutdown date: 2026-12-11. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
+            @JvmField
+            val O3_PRO = of("o3-pro")
 
-            @JvmField val O3_PRO_2025_06_10 = of("o3-pro-2025-06-10")
+            @Deprecated(
+                "Announced shutdown date: 2026-12-11. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
+            @JvmField
+            val O3_PRO_2025_06_10 = of("o3-pro-2025-06-10")
 
-            @JvmField val O3_DEEP_RESEARCH = of("o3-deep-research")
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
+            @JvmField
+            val O3_DEEP_RESEARCH = of("o3-deep-research")
 
-            @JvmField val O3_DEEP_RESEARCH_2025_06_26 = of("o3-deep-research-2025-06-26")
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
+            @JvmField
+            val O3_DEEP_RESEARCH_2025_06_26 = of("o3-deep-research-2025-06-26")
 
-            @JvmField val O4_MINI_DEEP_RESEARCH = of("o4-mini-deep-research")
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
+            @JvmField
+            val O4_MINI_DEEP_RESEARCH = of("o4-mini-deep-research")
 
-            @JvmField val O4_MINI_DEEP_RESEARCH_2025_06_26 = of("o4-mini-deep-research-2025-06-26")
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
+            @JvmField
+            val O4_MINI_DEEP_RESEARCH_2025_06_26 = of("o4-mini-deep-research-2025-06-26")
 
-            @JvmField val COMPUTER_USE_PREVIEW = of("computer-use-preview")
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
+            @JvmField
+            val COMPUTER_USE_PREVIEW = of("computer-use-preview")
 
-            @JvmField val COMPUTER_USE_PREVIEW_2025_03_11 = of("computer-use-preview-2025-03-11")
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
+            @JvmField
+            val COMPUTER_USE_PREVIEW_2025_03_11 = of("computer-use-preview-2025-03-11")
 
             @JvmField val GPT_5_5_PRO = of("gpt-5.5-pro")
 
             @JvmField val GPT_5_5_PRO_2026_04_23 = of("gpt-5.5-pro-2026-04-23")
 
-            @JvmField val GPT_5_CODEX = of("gpt-5-codex")
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
+            @JvmField
+            val GPT_5_CODEX = of("gpt-5-codex")
 
-            @JvmField val GPT_5_PRO = of("gpt-5-pro")
+            @Deprecated(
+                "Announced shutdown date: 2026-12-11. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
+            @JvmField
+            val GPT_5_PRO = of("gpt-5-pro")
 
-            @JvmField val GPT_5_PRO_2025_10_06 = of("gpt-5-pro-2025-10-06")
+            @Deprecated(
+                "Announced shutdown date: 2026-12-11. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
+            @JvmField
+            val GPT_5_PRO_2025_10_06 = of("gpt-5-pro-2025-10-06")
 
-            @JvmField val GPT_5_1_CODEX_MAX = of("gpt-5.1-codex-max")
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
+            @JvmField
+            val GPT_5_1_CODEX_MAX = of("gpt-5.1-codex-max")
 
-            @JvmField val GPT_DAYBREAK_BLUE_LATEST = of("gpt-daybreak-blue-latest")
+            @Deprecated(
+                "The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are deprecated. For organizations with an approved exception, retirement is scheduled for 2026-12-14. Use a supported explicit model ID available to your project. For response creation requests, choose an access_programs.cyber value compatible with the model and your approved access. See https://developers.openai.com/api/docs/guides/daybreak."
+            )
+            @JvmField
+            val GPT_DAYBREAK_BLUE_LATEST = of("gpt-daybreak-blue-latest")
 
-            @JvmField val GPT_DAYBREAK_RED_LATEST = of("gpt-daybreak-red-latest")
+            @Deprecated(
+                "The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are deprecated. For organizations with an approved exception, retirement is scheduled for 2026-12-14. Use a supported explicit model ID available to your project. For response creation requests, choose an access_programs.cyber value compatible with the model and your approved access. See https://developers.openai.com/api/docs/guides/daybreak."
+            )
+            @JvmField
+            val GPT_DAYBREAK_RED_LATEST = of("gpt-daybreak-red-latest")
 
             @JvmField val GPT_5_6_CYBER = of("gpt-5.6-cyber")
 
@@ -318,6 +382,8 @@ private constructor(
             @JvmField val GPT_6_ROSALIND = of("gpt-6-rosalind")
 
             @JvmField val GPT_6_2_ASTRA_LAW = of("gpt-6.2-astra-law")
+
+            @JvmField val GPT_6_3_ASTRA_LAW = of("gpt-6.3-astra-law")
 
             @JvmField val GPT_6_ASTRA_HEALTHCARE = of("gpt-6-astra-healthcare")
 
@@ -338,29 +404,78 @@ private constructor(
 
         /** An enum containing [ResponsesOnlyModel]'s known values. */
         enum class Known {
+            @Deprecated(
+                "Announced shutdown date: 2026-10-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             O1_PRO,
+            @Deprecated(
+                "Announced shutdown date: 2026-10-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             O1_PRO_2025_03_19,
+            @Deprecated(
+                "Announced shutdown date: 2026-12-11. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             O3_PRO,
+            @Deprecated(
+                "Announced shutdown date: 2026-12-11. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             O3_PRO_2025_06_10,
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             O3_DEEP_RESEARCH,
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             O3_DEEP_RESEARCH_2025_06_26,
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             O4_MINI_DEEP_RESEARCH,
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             O4_MINI_DEEP_RESEARCH_2025_06_26,
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             COMPUTER_USE_PREVIEW,
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             COMPUTER_USE_PREVIEW_2025_03_11,
             GPT_5_5_PRO,
             GPT_5_5_PRO_2026_04_23,
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             GPT_5_CODEX,
+            @Deprecated(
+                "Announced shutdown date: 2026-12-11. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             GPT_5_PRO,
+            @Deprecated(
+                "Announced shutdown date: 2026-12-11. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             GPT_5_PRO_2025_10_06,
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             GPT_5_1_CODEX_MAX,
+            @Deprecated(
+                "The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are deprecated. For organizations with an approved exception, retirement is scheduled for 2026-12-14. Use a supported explicit model ID available to your project. For response creation requests, choose an access_programs.cyber value compatible with the model and your approved access. See https://developers.openai.com/api/docs/guides/daybreak."
+            )
             GPT_DAYBREAK_BLUE_LATEST,
+            @Deprecated(
+                "The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are deprecated. For organizations with an approved exception, retirement is scheduled for 2026-12-14. Use a supported explicit model ID available to your project. For response creation requests, choose an access_programs.cyber value compatible with the model and your approved access. See https://developers.openai.com/api/docs/guides/daybreak."
+            )
             GPT_DAYBREAK_RED_LATEST,
             GPT_5_6_CYBER,
             GPT_6_CYBER,
             GPT_ROSALIND_RESEARCH,
             GPT_6_ROSALIND,
             GPT_6_2_ASTRA_LAW,
+            GPT_6_3_ASTRA_LAW,
             GPT_6_ASTRA_HEALTHCARE,
             GPT_6_1_SOL_HEALTHCARE,
             GPT_6_2_ASTRA_HEALTHCARE,
@@ -380,29 +495,78 @@ private constructor(
          * - It was constructed with an arbitrary value using the [of] method.
          */
         enum class Value {
+            @Deprecated(
+                "Announced shutdown date: 2026-10-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             O1_PRO,
+            @Deprecated(
+                "Announced shutdown date: 2026-10-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             O1_PRO_2025_03_19,
+            @Deprecated(
+                "Announced shutdown date: 2026-12-11. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             O3_PRO,
+            @Deprecated(
+                "Announced shutdown date: 2026-12-11. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             O3_PRO_2025_06_10,
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             O3_DEEP_RESEARCH,
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             O3_DEEP_RESEARCH_2025_06_26,
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             O4_MINI_DEEP_RESEARCH,
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             O4_MINI_DEEP_RESEARCH_2025_06_26,
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             COMPUTER_USE_PREVIEW,
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             COMPUTER_USE_PREVIEW_2025_03_11,
             GPT_5_5_PRO,
             GPT_5_5_PRO_2026_04_23,
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             GPT_5_CODEX,
+            @Deprecated(
+                "Announced shutdown date: 2026-12-11. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             GPT_5_PRO,
+            @Deprecated(
+                "Announced shutdown date: 2026-12-11. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             GPT_5_PRO_2025_10_06,
+            @Deprecated(
+                "Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements."
+            )
             GPT_5_1_CODEX_MAX,
+            @Deprecated(
+                "The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are deprecated. For organizations with an approved exception, retirement is scheduled for 2026-12-14. Use a supported explicit model ID available to your project. For response creation requests, choose an access_programs.cyber value compatible with the model and your approved access. See https://developers.openai.com/api/docs/guides/daybreak."
+            )
             GPT_DAYBREAK_BLUE_LATEST,
+            @Deprecated(
+                "The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are deprecated. For organizations with an approved exception, retirement is scheduled for 2026-12-14. Use a supported explicit model ID available to your project. For response creation requests, choose an access_programs.cyber value compatible with the model and your approved access. See https://developers.openai.com/api/docs/guides/daybreak."
+            )
             GPT_DAYBREAK_RED_LATEST,
             GPT_5_6_CYBER,
             GPT_6_CYBER,
             GPT_ROSALIND_RESEARCH,
             GPT_6_ROSALIND,
             GPT_6_2_ASTRA_LAW,
+            GPT_6_3_ASTRA_LAW,
             GPT_6_ASTRA_HEALTHCARE,
             GPT_6_1_SOL_HEALTHCARE,
             GPT_6_2_ASTRA_HEALTHCARE,
@@ -449,6 +613,7 @@ private constructor(
                 GPT_ROSALIND_RESEARCH -> Value.GPT_ROSALIND_RESEARCH
                 GPT_6_ROSALIND -> Value.GPT_6_ROSALIND
                 GPT_6_2_ASTRA_LAW -> Value.GPT_6_2_ASTRA_LAW
+                GPT_6_3_ASTRA_LAW -> Value.GPT_6_3_ASTRA_LAW
                 GPT_6_ASTRA_HEALTHCARE -> Value.GPT_6_ASTRA_HEALTHCARE
                 GPT_6_1_SOL_HEALTHCARE -> Value.GPT_6_1_SOL_HEALTHCARE
                 GPT_6_2_ASTRA_HEALTHCARE -> Value.GPT_6_2_ASTRA_HEALTHCARE
@@ -493,6 +658,7 @@ private constructor(
                 GPT_ROSALIND_RESEARCH -> Known.GPT_ROSALIND_RESEARCH
                 GPT_6_ROSALIND -> Known.GPT_6_ROSALIND
                 GPT_6_2_ASTRA_LAW -> Known.GPT_6_2_ASTRA_LAW
+                GPT_6_3_ASTRA_LAW -> Known.GPT_6_3_ASTRA_LAW
                 GPT_6_ASTRA_HEALTHCARE -> Known.GPT_6_ASTRA_HEALTHCARE
                 GPT_6_1_SOL_HEALTHCARE -> Known.GPT_6_1_SOL_HEALTHCARE
                 GPT_6_2_ASTRA_HEALTHCARE -> Known.GPT_6_2_ASTRA_HEALTHCARE
