@@ -1696,6 +1696,13 @@ export interface BetaResponse {
    * [model guide](https://developers.openai.com/api/docs/models) to browse and
    * compare available models.
    *
+   * The Daybreak Blue and Daybreak Red latest aliases are deprecated. For
+   * organizations with an approved exception, retirement is scheduled for
+   * 2026-12-14. Use a supported explicit model ID available to your project. For
+   * response creation requests, choose an access_programs.cyber value compatible
+   * with the model and your approved access. See
+   * https://developers.openai.com/api/docs/guides/daybreak.
+   *
    * Deprecated values:
    *
    * - "gpt-5.4-nano", "gpt-5.4-nano-2026-03-17", "gpt-5.1", "gpt-5.1-2025-11-13":
@@ -1772,6 +1779,13 @@ export interface BetaResponse {
    * - "gpt-3.5-turbo-1106": Announced shutdown date: 2026-09-28. See
    *   https://developers.openai.com/api/docs/deprecations for details and
    *   recommended replacements.
+   * - "gpt-daybreak-blue-latest", "gpt-daybreak-red-latest": The
+   *   gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are deprecated.
+   *   For organizations with an approved exception, retirement is scheduled for
+   *   2026-12-14. Use a supported explicit model ID available to your project. For
+   *   response creation requests, choose an access_programs.cyber value compatible
+   *   with the model and your approved access. See
+   *   https://developers.openai.com/api/docs/guides/daybreak.
    */
   model:
     | 'gpt-6-astra'
@@ -1890,6 +1904,7 @@ export interface BetaResponse {
     | 'gpt-rosalind-research'
     | 'gpt-6-rosalind'
     | 'gpt-6.2-astra-law'
+    | 'gpt-6.3-astra-law'
     | 'gpt-6-astra-healthcare'
     | 'gpt-6.1-sol-healthcare'
     | 'gpt-6.2-astra-healthcare'
@@ -3009,6 +3024,28 @@ export interface BetaResponseClientVideoReference {
    * The client video ID, 1 to 64 UTF-8 bytes.
    */
   video_id: string;
+
+  /**
+   * Marks the end of the prompt prefix through this reference, before any reads.
+   */
+  prompt_cache_breakpoint?: BetaResponseClientVideoReference.PromptCacheBreakpoint | null;
+}
+
+export namespace BetaResponseClientVideoReference {
+  /**
+   * Marks the end of the prompt prefix through this reference, before any reads.
+   */
+  export interface PromptCacheBreakpoint {
+    /**
+     * The breakpoint mode. Always `explicit`.
+     */
+    mode: 'explicit';
+
+    /**
+     * The minimum lifetime of this cache breakpoint. Defaults to the request TTL.
+     */
+    ttl?: '30m' | '12h';
+  }
 }
 
 /**
@@ -7835,6 +7872,10 @@ export interface BetaResponseFunctionWebSearch {
    * The agent that produced this item.
    */
   agent?: BetaResponseFunctionWebSearch.Agent | null;
+
+  results?: Array<
+    BetaResponseFunctionWebSearch.TextResult | BetaResponseFunctionWebSearch.ImageResult
+  > | null;
 }
 
 export namespace BetaResponseFunctionWebSearch {
@@ -7924,6 +7965,76 @@ export namespace BetaResponseFunctionWebSearch {
      */
     agent_name: string;
   }
+
+  export interface TextResult {
+    type: 'text_result';
+
+    /**
+     * The snippet of the webpage result.
+     */
+    snippet?: string;
+
+    /**
+     * The title of the webpage result.
+     */
+    title?: string;
+
+    /**
+     * The URL of the webpage result.
+     */
+    url?: string;
+  }
+
+  export interface ImageResult {
+    /**
+     * An optional caption describing the image result.
+     */
+    caption: string | null;
+
+    /**
+     * The canonical image URL for the result.
+     */
+    image_url: string;
+
+    /**
+     * The source website that published the image.
+     */
+    source_website_url: string;
+
+    /**
+     * An optional thumbnail URL for the image result.
+     */
+    thumbnail_url: string | null;
+
+    /**
+     * The result type. Always `image_result`.
+     */
+    type: 'image_result';
+
+    /**
+     * Indexed original image height in pixels, when available. May differ from the
+     * current asset.
+     */
+    image_height?: number;
+
+    /**
+     * Indexed original image width in pixels, when available. May differ from the
+     * current asset.
+     */
+    image_width?: number;
+
+    /**
+     * Indexed thumbnail height in pixels, when available. May differ from the current
+     * asset.
+     */
+    thumbnail_height?: number;
+
+    /**
+     * Indexed thumbnail width in pixels, when available. May differ from the current
+     * asset.
+     */
+    thumbnail_width?: number;
+  }
 }
 
 /**
@@ -7938,6 +8049,28 @@ export interface BetaResponseHostedVideoReference {
   file_id: string;
 
   type: 'input_video_reference';
+
+  /**
+   * Marks the end of the prompt prefix through this reference, before any reads.
+   */
+  prompt_cache_breakpoint?: BetaResponseHostedVideoReference.PromptCacheBreakpoint | null;
+}
+
+export namespace BetaResponseHostedVideoReference {
+  /**
+   * Marks the end of the prompt prefix through this reference, before any reads.
+   */
+  export interface PromptCacheBreakpoint {
+    /**
+     * The breakpoint mode. Always `explicit`.
+     */
+    mode: 'explicit';
+
+    /**
+     * The minimum lifetime of this cache breakpoint. Defaults to the request TTL.
+     */
+    ttl?: '30m' | '12h';
+  }
 }
 
 /**
@@ -16121,6 +16254,13 @@ export interface BetaResponseVideoMedia {
   audio?: BetaResponseVideoMedia.Audio;
 
   frames?: Array<BetaResponseVideoMedia.Frame>;
+
+  /**
+   * Marks the exact end of a reusable prompt prefix. When `ttl` is omitted, the
+   * breakpoint inherits the request's `prompt_cache_options.ttl`; the boundary is
+   * not rounded to a token block.
+   */
+  prompt_cache_breakpoint?: BetaResponseVideoMedia.PromptCacheBreakpoint;
 }
 
 export namespace BetaResponseVideoMedia {
@@ -16134,6 +16274,23 @@ export namespace BetaResponseVideoMedia {
     timestamp_seconds: number;
 
     image_url?: string;
+  }
+
+  /**
+   * Marks the exact end of a reusable prompt prefix. When `ttl` is omitted, the
+   * breakpoint inherits the request's `prompt_cache_options.ttl`; the boundary is
+   * not rounded to a token block.
+   */
+  export interface PromptCacheBreakpoint {
+    /**
+     * The breakpoint mode. Always `explicit`.
+     */
+    mode: 'explicit';
+
+    /**
+     * The minimum lifetime of this cache breakpoint. Defaults to the request TTL.
+     */
+    ttl?: '30m' | '12h';
   }
 }
 
@@ -16150,6 +16307,11 @@ export interface BetaResponseVideoMediaInput {
    * even when both were requested.
    */
   frames?: Array<BetaResponseVideoMediaInput.Frame> | null;
+
+  /**
+   * Marks the end of the prompt prefix through all frames and audio in this read.
+   */
+  prompt_cache_breakpoint?: BetaResponseVideoMediaInput.PromptCacheBreakpoint | null;
 }
 
 export namespace BetaResponseVideoMediaInput {
@@ -16181,6 +16343,21 @@ export namespace BetaResponseVideoMediaInput {
      * at the source duration.
      */
     timestamp_seconds: number;
+  }
+
+  /**
+   * Marks the end of the prompt prefix through all frames and audio in this read.
+   */
+  export interface PromptCacheBreakpoint {
+    /**
+     * The breakpoint mode. Always `explicit`.
+     */
+    mode: 'explicit';
+
+    /**
+     * The minimum lifetime of this cache breakpoint. Defaults to the request TTL.
+     */
+    ttl?: '30m' | '12h';
   }
 }
 
@@ -17064,6 +17241,13 @@ export namespace BetaResponsesClientEvent {
      * [model guide](https://developers.openai.com/api/docs/models) to browse and
      * compare available models.
      *
+     * The Daybreak Blue and Daybreak Red latest aliases are deprecated. For
+     * organizations with an approved exception, retirement is scheduled for
+     * 2026-12-14. Use a supported explicit model ID available to your project. For
+     * response creation requests, choose an access_programs.cyber value compatible
+     * with the model and your approved access. See
+     * https://developers.openai.com/api/docs/guides/daybreak.
+     *
      * Deprecated values:
      *
      * - "gpt-5.4-nano", "gpt-5.4-nano-2026-03-17", "gpt-5.1", "gpt-5.1-2025-11-13":
@@ -17140,6 +17324,13 @@ export namespace BetaResponsesClientEvent {
      * - "gpt-3.5-turbo-1106": Announced shutdown date: 2026-09-28. See
      *   https://developers.openai.com/api/docs/deprecations for details and
      *   recommended replacements.
+     * - "gpt-daybreak-blue-latest", "gpt-daybreak-red-latest": The
+     *   gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are deprecated.
+     *   For organizations with an approved exception, retirement is scheduled for
+     *   2026-12-14. Use a supported explicit model ID available to your project. For
+     *   response creation requests, choose an access_programs.cyber value compatible
+     *   with the model and your approved access. See
+     *   https://developers.openai.com/api/docs/guides/daybreak.
      */
     model?:
       | 'gpt-6-astra'
@@ -17258,6 +17449,7 @@ export namespace BetaResponsesClientEvent {
       | 'gpt-rosalind-research'
       | 'gpt-6-rosalind'
       | 'gpt-6.2-astra-law'
+      | 'gpt-6.3-astra-law'
       | 'gpt-6-astra-healthcare'
       | 'gpt-6.1-sol-healthcare'
       | 'gpt-6.2-astra-healthcare'
@@ -19540,6 +19732,16 @@ export interface BetaWebSearchTool {
   filters?: BetaWebSearchTool.Filters | null;
 
   /**
+   * Image settings applied to web search.
+   */
+  image_settings?: BetaWebSearchTool.ImageSettings;
+
+  /**
+   * The content types to include in web search results.
+   */
+  search_content_types?: Array<'text' | 'image'>;
+
+  /**
    * High level guidance for the amount of context window space to use for the
    * search. One of `low`, `medium`, or `high`. `medium` is the default.
    */
@@ -19565,6 +19767,21 @@ export namespace BetaWebSearchTool {
      * Example: `["pubmed.ncbi.nlm.nih.gov"]`
      */
     allowed_domains?: Array<string> | null;
+  }
+
+  /**
+   * Image settings applied to web search.
+   */
+  export interface ImageSettings {
+    /**
+     * Whether to include captions for image results.
+     */
+    caption?: boolean | null;
+
+    /**
+     * The maximum number of image results to return.
+     */
+    max_results?: number | null;
   }
 
   /**
@@ -19714,6 +19931,13 @@ export interface ResponseCreateParamsBase {
    * characteristics, and price points. Refer to the
    * [model guide](https://developers.openai.com/api/docs/models) to browse and
    * compare available models.
+   *
+   * The Daybreak Blue and Daybreak Red latest aliases are deprecated. For
+   * organizations with an approved exception, retirement is scheduled for
+   * 2026-12-14. Use a supported explicit model ID available to your project. For
+   * response creation requests, choose an access_programs.cyber value compatible
+   * with the model and your approved access. See
+   * https://developers.openai.com/api/docs/guides/daybreak.
    */
   model?:
     | 'gpt-6-astra'
@@ -19832,6 +20056,7 @@ export interface ResponseCreateParamsBase {
     | 'gpt-rosalind-research'
     | 'gpt-6-rosalind'
     | 'gpt-6.2-astra-law'
+    | 'gpt-6.3-astra-law'
     | 'gpt-6-astra-healthcare'
     | 'gpt-6.1-sol-healthcare'
     | 'gpt-6.2-astra-healthcare'
@@ -20511,6 +20736,13 @@ export interface ResponseCompactParams {
    * characteristics, and price points. Refer to the
    * [model guide](https://developers.openai.com/api/docs/models) to browse and
    * compare available models.
+   *
+   * The Daybreak Blue and Daybreak Red latest aliases are deprecated. For
+   * organizations with an approved exception, retirement is scheduled for
+   * 2026-12-14. Use a supported explicit model ID available to your project. For
+   * response creation requests, choose an access_programs.cyber value compatible
+   * with the model and your approved access. See
+   * https://developers.openai.com/api/docs/guides/daybreak.
    */
   model:
     | 'gpt-6-astra'
@@ -20629,6 +20861,7 @@ export interface ResponseCompactParams {
     | 'gpt-rosalind-research'
     | 'gpt-6-rosalind'
     | 'gpt-6.2-astra-law'
+    | 'gpt-6.3-astra-law'
     | 'gpt-6-astra-healthcare'
     | 'gpt-6.1-sol-healthcare'
     | 'gpt-6.2-astra-healthcare'

@@ -948,7 +948,7 @@ export interface AgentReasoning {
    * The requested reasoning effort, or `null` when the model selects its own
    * default.
    */
-  effort: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | null;
+  effort: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'persistent' | null;
 
   /**
    * The requested reasoning summary format, or `null` when summaries are disabled.
@@ -999,7 +999,7 @@ export interface AgentReasoningParam {
    * The amount of reasoning effort the model should use. Omission lets the model
    * select it.
    */
-  effort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | null;
+  effort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'persistent' | null;
 
   /**
    * Controls whether the response includes a reasoning summary.
@@ -1188,8 +1188,7 @@ export interface AgentSession {
   prompt_cache_options?: AgentSession.PromptCacheOptions | null;
 
   /**
-   * Review applied to eligible actions in this session. Omitted when review is none
-   * and automatic review is not enabled. Omission means none.
+   * Review applied to eligible actions in this session. Omission means none.
    */
   review?: 'none' | 'auto_review';
 }

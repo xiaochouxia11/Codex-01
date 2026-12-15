@@ -2352,8 +2352,8 @@ paths:
       - Chat
       summary: List Chat Completions
       description: |
-        List stored Chat Completions. Only Chat Completions that have been stored
-        with the `store` parameter set to `true` will be returned.
+        List chat completions stored with `store: true` or by default through
+        your project's [API call logging setting](https://developers.openai.com/api/docs/guides/your-data#v1chatcompletions).
       parameters:
       - name: model
         in: query
@@ -3394,8 +3394,8 @@ paths:
       - Chat
       summary: Get chat completion
       description: |
-        Get a stored chat completion. Only Chat Completions that have been created
-        with the `store` parameter set to `true` will be returned.
+        Get a chat completion stored with `store: true` or by default through
+        your project's [API call logging setting](https://developers.openai.com/api/docs/guides/your-data#v1chatcompletions).
       parameters:
       - in: path
         name: completion_id
@@ -3484,9 +3484,8 @@ paths:
       - Chat
       summary: Update chat completion
       description: |
-        Modify a stored chat completion. Only Chat Completions that have been
-        created with the `store` parameter set to `true` can be modified. Currently,
-        the only supported modification is to update the `metadata` field.
+        Update the `metadata` field of a stored chat completion. This is the only
+        field you can modify.
       parameters:
       - in: path
         name: completion_id
@@ -3595,8 +3594,7 @@ paths:
       - Chat
       summary: Delete chat completion
       description: |
-        Delete a stored chat completion. Only Chat Completions that have been
-        created with the `store` parameter set to `true` can be deleted.
+        Delete a stored chat completion.
       parameters:
       - in: path
         name: completion_id
@@ -3654,9 +3652,7 @@ paths:
       - Chat
       summary: Get chat messages
       description: |
-        Get the messages in a stored chat completion. Only Chat Completions that
-        have been created with the `store` parameter set to `true` will be
-        returned.
+        Get the messages in a stored chat completion.
       parameters:
       - in: path
         name: completion_id
@@ -7496,6 +7492,8 @@ paths:
       - Fine-tuning
       summary: Run grader
       description: |
+        This endpoint shuts down on December 15, 2026. See the [fine-tuning shutdown timeline](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+
         Run a grader.
       requestBody:
         required: true
@@ -7739,6 +7737,8 @@ paths:
       - Fine-tuning
       summary: Validate grader
       description: |
+        This endpoint shuts down on December 15, 2026. See the [fine-tuning shutdown timeline](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+
         Validate a grader.
       requestBody:
         required: true
@@ -7800,6 +7800,8 @@ paths:
       - Fine-tuning
       summary: List checkpoint permissions
       description: |
+        This endpoint shuts down on December 15, 2026. See the [fine-tuning shutdown timeline](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+
         **NOTE:** This endpoint requires an [admin API key](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/admin_api_keys).
 
         Organization owners can use this endpoint to view all permissions for a fine-tuned model checkpoint.
@@ -7896,6 +7898,8 @@ paths:
       - Fine-tuning
       summary: Create checkpoint permissions
       description: |
+        This endpoint shuts down on December 15, 2026. See the [fine-tuning shutdown timeline](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+
         **NOTE:** Calling this endpoint requires an [admin API key](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/admin_api_keys).
 
         This enables organization owners to share fine-tuned models with other projects in their organization.
@@ -7971,6 +7975,8 @@ paths:
       - Fine-tuning
       summary: Delete checkpoint permission
       description: |
+        This endpoint shuts down on December 15, 2026. See the [fine-tuning shutdown timeline](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+
         **NOTE:** This endpoint requires an [admin API key](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/admin_api_keys).
 
         Organization owners can use this endpoint to delete a permission for a fine-tuned model checkpoint.
@@ -8038,6 +8044,8 @@ paths:
       - Fine-tuning
       summary: Create fine-tuning job
       description: |
+        This endpoint shuts down on December 15, 2026. See the [fine-tuning shutdown timeline](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+
         Creates a fine-tuning job which begins the process of creating a new model from a given dataset.
 
         Response includes details of the enqueued job including job status and the name of the fine-tuned models once complete.
@@ -8317,6 +8325,8 @@ paths:
       - Fine-tuning
       summary: List fine-tuning jobs
       description: |
+        This endpoint shuts down on December 15, 2026. See the [fine-tuning shutdown timeline](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+
         List your organization's fine-tuning jobs
       parameters:
       - name: after
@@ -8439,6 +8449,8 @@ paths:
       - Fine-tuning
       summary: Retrieve fine-tuning job
       description: |
+        This endpoint shuts down on December 15, 2026. See the [fine-tuning shutdown timeline](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+
         Get info about a fine-tuning job.
 
         [Learn more about fine-tuning](https://developers.openai.com/api/docs/guides/model-optimization)
@@ -8501,6 +8513,8 @@ paths:
       - Fine-tuning
       summary: Cancel fine-tuning
       description: |
+        This endpoint shuts down on December 15, 2026. See the [fine-tuning shutdown timeline](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+
         Immediately cancel a fine-tune job.
       parameters:
       - in: path
@@ -8566,6 +8580,8 @@ paths:
       - Fine-tuning
       summary: List fine-tuning checkpoints
       description: |
+        This endpoint shuts down on December 15, 2026. See the [fine-tuning shutdown timeline](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+
         List checkpoints for a fine-tuning job.
       parameters:
       - in: path
@@ -8661,6 +8677,8 @@ paths:
       - Fine-tuning
       summary: List fine-tuning events
       description: |
+        This endpoint shuts down on December 15, 2026. See the [fine-tuning shutdown timeline](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+
         Get status updates for a fine-tuning job.
       parameters:
       - in: path
@@ -8770,6 +8788,8 @@ paths:
       - Fine-tuning
       summary: Pause fine-tuning
       description: |
+        This endpoint shuts down on December 15, 2026. See the [fine-tuning shutdown timeline](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+
         Pause a fine-tune job.
       parameters:
       - in: path
@@ -8835,6 +8855,8 @@ paths:
       - Fine-tuning
       summary: Resume fine-tuning
       description: |
+        This endpoint shuts down on December 15, 2026. See the [fine-tuning shutdown timeline](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+
         Resume a fine-tune job.
       parameters:
       - in: path
@@ -40704,7 +40726,7 @@ paths:
       - AdminApiKeyAuth: []
     post:
       summary: Update organization text watermarking settings
-      description: Replace the organization's default text watermarking model selection. Available only to organizations enabled for text watermarking. Otherwise, returns HTTP 403 with code text_watermarking_unavailable, even with a valid Admin API key.
+      description: 'Replace the organization''s default text watermarking model selection. The bare model ID covers every `service_tier` except `ultrafast`, including `default`, `flex`, `fast`, and `priority`. For `auto`, the resolved tier determines the selection. To enable both regular and ultrafast requests where supported, send `{"enabled_model_ids": ["gpt-5.6-sol", "gpt-5.6-sol (ultrafast)"]}`. Use the suffix only in watermarking settings. Keep the bare model ID in generation requests. Available only to organizations enabled for text watermarking. Otherwise, returns HTTP 403 with code text_watermarking_unavailable, even with a valid Admin API key.'
       operationId: Updateorganizationtextwatermarkingsettings
       parameters: []
       requestBody:
@@ -40725,7 +40747,7 @@ paths:
   /organization/projects/{project_id}/text_watermarking:
     get:
       summary: Get project text watermarking settings
-      description: Get a project's effective text watermarking model selection. Available only to organizations enabled for text watermarking. Otherwise, returns HTTP 403 with code text_watermarking_unavailable, even with a valid Admin API key.
+      description: Get a project's effective text watermarking model selection. If the project cannot see all selected fine-tuned models, the read fails with HTTP 409 and `error.code` set to `text_watermarking_selection_incomplete`. Restore access to read the full list. The saved selection stays intact. Available only to organizations enabled for text watermarking. Otherwise, returns HTTP 403 with code text_watermarking_unavailable, even with a valid Admin API key.
       operationId: Getprojecttextwatermarkingsettings
       parameters:
       - name: project_id
@@ -40745,7 +40767,7 @@ paths:
       - AdminApiKeyAuth: []
     post:
       summary: Update project text watermarking settings
-      description: Replace a project's text watermarking selection or restore the organization default. Available only to organizations enabled for text watermarking. Otherwise, returns HTTP 403 with code text_watermarking_unavailable, even with a valid Admin API key.
+      description: 'Replace a project''s text watermarking selection or restore the organization default. The bare model ID covers every `service_tier` except `ultrafast`, including `default`, `flex`, `fast`, and `priority`. For `auto`, the resolved tier determines the selection. To enable both regular and ultrafast requests where supported, send `{"enabled_model_ids": ["gpt-5.6-sol", "gpt-5.6-sol (ultrafast)"]}`. Use the suffix only in watermarking settings. Keep the bare model ID in generation requests. An empty object reads the current settings without changing them. If the project cannot see all selected fine-tuned models, the read fails with HTTP 409 and `error.code` set to `text_watermarking_selection_incomplete`. Restore access to read the full list. The saved selection stays intact. A concurrent write can also return HTTP 409 with a null error code. In that case, read the latest settings and retry. Available only to organizations enabled for text watermarking. Otherwise, returns HTTP 403 with code text_watermarking_unavailable, even with a valid Admin API key.'
       operationId: Updateprojecttextwatermarkingsettings
       parameters:
       - name: project_id
@@ -45847,11 +45869,17 @@ components:
             type:
             - boolean
             - 'null'
-            default: false
             description: |
-              Whether or not to store the output of this chat completion request for
-              use in our [model distillation](https://developers.openai.com/api/docs/guides/supervised-fine-tuning#distilling-from-a-larger-model) or
-              [evals](https://developers.openai.com/api/docs/guides/evals) products.
+              Whether to store this chat completion for later retrieval,
+              [model distillation](https://developers.openai.com/api/docs/guides/supervised-fine-tuning#distilling-from-a-larger-model),
+              or [evals](https://developers.openai.com/api/docs/guides/evals).
+
+              If you omit `store`, the API uses your project's
+              [API call logging setting](https://developers.openai.com/api/docs/guides/your-data#v1chatcompletions).
+              New organizations start with **Enabled per call**, so omitting `store`
+              has the same effect as setting it to `false`. If logging is enabled by
+              default for your project, omitting `store` has the same effect as setting
+              it to `true`. Set `store` to `false` to opt out for this request.
 
               Supports text and image inputs. Note: image inputs over 8MB will be dropped.
           moderation:
@@ -56546,7 +56574,14 @@ components:
       - $ref: '#/components/schemas/ModelIdsResponses'
       - type: string
       - type: 'null'
-      description: Model ID used to generate the response, like `gpt-6.3-astra`. OpenAI offers a wide range of models with different capabilities, performance characteristics, and price points. Refer to the [model guide](https://developers.openai.com/api/docs/models) to browse and compare available models.
+      description: |
+        Model ID used to generate the response, like `gpt-6.3-astra`. OpenAI offers a wide range of models with different capabilities, performance characteristics, and price points. Refer to the [model guide](https://developers.openai.com/api/docs/models) to browse and compare available models.
+
+        The Daybreak Blue and Daybreak Red latest aliases are deprecated. For
+        organizations with an approved exception, retirement is scheduled for 2026-12-14. Use a
+        supported explicit model ID available to your project. For response creation requests, choose
+        an access_programs.cyber value compatible with the model and your approved access. See
+        https://developers.openai.com/api/docs/guides/daybreak.
     ModelIdsLive:
       description: The Live model. Required in the session configuration for every transport; do not pass it as a URL query parameter.
       example: gpt-live-1.1
@@ -56587,6 +56622,7 @@ components:
         - gpt-rosalind-research
         - gpt-6-rosalind
         - gpt-6.2-astra-law
+        - gpt-6.3-astra-law
         - gpt-6-astra-healthcare
         - gpt-6.1-sol-healthcare
         - gpt-6.2-astra-healthcare
@@ -56619,6 +56655,10 @@ components:
             message: 'Announced shutdown date: 2026-12-11. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements.'
           gpt-5.1-codex-max:
             message: 'Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements.'
+          gpt-daybreak-blue-latest:
+            message: The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are deprecated. For organizations with an approved exception, retirement is scheduled for 2026-12-14. Use a supported explicit model ID available to your project. For response creation requests, choose an access_programs.cyber value compatible with the model and your approved access. See https://developers.openai.com/api/docs/guides/daybreak.
+          gpt-daybreak-red-latest:
+            message: The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are deprecated. For organizations with an approved exception, retirement is scheduled for 2026-12-14. Use a supported explicit model ID available to your project. For response creation requests, choose an access_programs.cyber value compatible with the model and your approved access. See https://developers.openai.com/api/docs/guides/daybreak.
           o3-pro:
             message: 'Announced shutdown date: 2026-12-11. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements.'
           gpt-5-pro:
@@ -69978,6 +70018,12 @@ components:
             offers a wide range of models with different capabilities, performance
             characteristics, and price points. Refer to the [model guide](https://developers.openai.com/api/docs/models)
             to browse and compare available models.
+
+            The Daybreak Blue and Daybreak Red latest aliases are deprecated. For
+            organizations with an approved exception, retirement is scheduled for 2026-12-14. Use a
+            supported explicit model ID available to your project. For response creation requests,
+            choose an access_programs.cyber value compatible with the model and your approved access.
+            See https://developers.openai.com/api/docs/guides/daybreak.
           $ref: '#/components/schemas/ModelIdsResponses'
         background:
           anyOf:
@@ -76605,6 +76651,10 @@ components:
           - high
           default: medium
           description: High level guidance for the amount of context window space to use for the search. One of `low`, `medium`, or `high`. `medium` is the default.
+        search_content_types:
+          $ref: '#/components/schemas/search_content_types'
+        image_settings:
+          $ref: '#/components/schemas/WebSearchImageSettingsParam'
       required:
       - type
     WebSearchToolCall:
@@ -76646,6 +76696,8 @@ components:
                 type_name: ActionFind
               ruby:
                 type_name: Find
+        results:
+          $ref: '#/components/schemas/results'
       required:
       - id
       - type
@@ -79077,10 +79129,8 @@ components:
       properties:
         type:
           type: string
-          enum:
-          - image_generation_call
           description: The type of the image generation call. Always `image_generation_call`.
-          x-stainless-const: true
+          const: image_generation_call
         id:
           type: string
           description: The unique ID of the image generation call.
@@ -84393,10 +84443,8 @@ components:
           type: string
         object:
           type: string
-          enum:
-          - safety.case
           default: safety.case
-          x-stainless-const: true
+          const: safety.case
         created_at:
           type: integer
           format: unixtime
@@ -84429,10 +84477,8 @@ components:
           type: string
         object:
           type: string
-          enum:
-          - safety.alert
           default: safety.alert
-          x-stainless-const: true
+          const: safety.alert
         created_at:
           type: integer
           format: unixtime
@@ -84551,10 +84597,8 @@ components:
       properties:
         object:
           type: string
-          enum:
-          - list
           default: list
-          x-stainless-const: true
+          const: list
         data:
           items:
             $ref: '#/components/schemas/ExternalKeyResource'
@@ -84583,10 +84627,8 @@ components:
           description: A friendly name to identify this config
         type:
           type: string
-          enum:
-          - aws
           default: aws
-          x-stainless-const: true
+          const: aws
         role_arn:
           type: string
           pattern: ^arn:aws:iam::\d{12}:role/.+$
@@ -84614,10 +84656,8 @@ components:
           description: A friendly name to identify this config
         type:
           type: string
-          enum:
-          - gcp
           default: gcp
-          x-stainless-const: true
+          const: gcp
         workload_identity_project_number:
           type: string
           pattern: ^[0-9]{1,19}$
@@ -84668,10 +84708,8 @@ components:
           description: A friendly name to identify this config
         type:
           type: string
-          enum:
-          - azure
           default: azure
-          x-stainless-const: true
+          const: azure
         tenant_id:
           type: string
           pattern: ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$
@@ -84705,10 +84743,8 @@ components:
           description: A friendly name to identify this config
         type:
           type: string
-          enum:
-          - oci
           default: oci
-          x-stainless-const: true
+          const: oci
         region:
           type: string
           maxLength: 64
@@ -88038,10 +88074,8 @@ components:
       properties:
         type:
           type: string
-          enum:
-          - input_text
           default: input_text
-          x-stainless-const: true
+          const: input_text
         text:
           type: string
           minLength: 0
@@ -88082,10 +88116,8 @@ components:
           - type: 'null'
         type:
           type: string
-          enum:
-          - input_image
           default: input_image
-          x-stainless-const: true
+          const: input_image
       required:
       - image_url
       - type
@@ -88096,10 +88128,8 @@ components:
       properties:
         type:
           type: string
-          enum:
-          - input_json
           default: input_json
-          x-stainless-const: true
+          const: input_json
         data:
           anyOf:
           - type: object
@@ -88160,18 +88190,14 @@ components:
       properties:
         role:
           type: string
-          enum:
-          - user
           default: user
-          x-stainless-const: true
+          const: user
         content:
           $ref: '#/components/schemas/DecisionInputContent'
         type:
           type: string
-          enum:
-          - message
           default: message
-          x-stainless-const: true
+          const: message
       required:
       - role
       - content
@@ -88196,18 +88222,14 @@ components:
       properties:
         role:
           type: string
-          enum:
-          - developer
           default: developer
-          x-stainless-const: true
+          const: developer
         content:
           $ref: '#/components/schemas/DecisionInputDeveloperContent'
         type:
           type: string
-          enum:
-          - message
           default: message
-          x-stainless-const: true
+          const: message
       required:
       - role
       - content
@@ -88218,18 +88240,14 @@ components:
       properties:
         role:
           type: string
-          enum:
-          - system
           default: system
-          x-stainless-const: true
+          const: system
         content:
           $ref: '#/components/schemas/DecisionInputDeveloperContent'
         type:
           type: string
-          enum:
-          - message
           default: message
-          x-stainless-const: true
+          const: message
       required:
       - role
       - content
@@ -88240,10 +88258,8 @@ components:
       properties:
         type:
           type: string
-          enum:
-          - output_text
           default: output_text
-          x-stainless-const: true
+          const: output_text
         text:
           type: string
           minLength: 0
@@ -88257,10 +88273,8 @@ components:
       properties:
         type:
           type: string
-          enum:
-          - refusal
           default: refusal
-          x-stainless-const: true
+          const: refusal
         refusal:
           type: string
           minLength: 0
@@ -88303,10 +88317,8 @@ components:
       properties:
         role:
           type: string
-          enum:
-          - assistant
           default: assistant
-          x-stainless-const: true
+          const: assistant
         content:
           $ref: '#/components/schemas/DecisionInputAssistantContent'
         phase:
@@ -88316,10 +88328,8 @@ components:
           description: The phase of an assistant message.
         type:
           type: string
-          enum:
-          - message
           default: message
-          x-stainless-const: true
+          const: message
       required:
       - role
       - content
@@ -88385,10 +88395,8 @@ components:
           - type: 'null'
         type:
           type: string
-          enum:
-          - function_call
           default: function_call
-          x-stainless-const: true
+          const: function_call
       required:
       - call_id
       - name
@@ -88440,10 +88448,8 @@ components:
           - type: 'null'
         type:
           type: string
-          enum:
-          - function_call_output
           default: function_call_output
-          x-stainless-const: true
+          const: function_call_output
       required:
       - call_id
       - output
@@ -88484,10 +88490,8 @@ components:
           - type: 'null'
         type:
           type: string
-          enum:
-          - custom_tool_call
           default: custom_tool_call
-          x-stainless-const: true
+          const: custom_tool_call
       required:
       - call_id
       - name
@@ -88515,10 +88519,8 @@ components:
           - type: 'null'
         type:
           type: string
-          enum:
-          - custom_tool_call_output
           default: custom_tool_call_output
-          x-stainless-const: true
+          const: custom_tool_call_output
       required:
       - call_id
       - output
@@ -88560,10 +88562,8 @@ components:
       properties:
         type:
           type: string
-          enum:
-          - input_text
           default: input_text
-          x-stainless-const: true
+          const: input_text
         text:
           type: string
           minLength: 0
@@ -88589,10 +88589,8 @@ components:
           default: auto
         type:
           type: string
-          enum:
-          - input_image
           default: input_image
-          x-stainless-const: true
+          const: input_image
       required:
       - image_url
       - type
@@ -88619,11 +88617,9 @@ components:
       properties:
         type:
           type: string
-          enum:
-          - predicate
           default: predicate
-          x-stainless-const: true
           description: The type of the object. Always `predicate`.
+          const: predicate
         name:
           type: string
           minLength: 0
@@ -88667,11 +88663,9 @@ components:
       properties:
         type:
           type: string
-          enum:
-          - choice
           default: choice
-          x-stainless-const: true
           description: The type of the object. Always `choice`.
+          const: choice
         name:
           type: string
           minLength: 0
@@ -88718,11 +88712,9 @@ components:
       properties:
         type:
           type: string
-          enum:
-          - score
           default: score
-          x-stainless-const: true
           description: The type of the object. Always `score`.
+          const: score
         name:
           type: string
           minLength: 0
@@ -88803,11 +88795,9 @@ components:
           properties:
             ttl:
               type: string
-              enum:
-              - 30m
               default: 30m
-              x-stainless-const: true
               description: The minimum lifetime applied to every implicit and explicit cache breakpoint written by the request. Defaults to `30m`, which is currently the only supported value. The backend may retain cache entries for longer.
+              const: 30m
             mode:
               type:
               - string
@@ -88831,11 +88821,9 @@ components:
       properties:
         type:
           type: string
-          enum:
-          - predicate
           default: predicate
-          x-stainless-const: true
           description: The type of the object. Always `predicate`.
+          const: predicate
         name:
           type:
           - string
@@ -88870,11 +88858,9 @@ components:
       properties:
         type:
           type: string
-          enum:
-          - choice
           default: choice
-          x-stainless-const: true
           description: The type of the object. Always `choice`.
+          const: choice
         name:
           type:
           - string
@@ -88918,11 +88904,9 @@ components:
       properties:
         type:
           type: string
-          enum:
-          - score
           default: score
-          x-stainless-const: true
           description: The type of the object. Always `score`.
+          const: score
         name:
           type:
           - string
@@ -88950,11 +88934,9 @@ components:
       properties:
         type:
           type: string
-          enum:
-          - refusal
           default: refusal
-          x-stainless-const: true
           description: The type of the object. Always `refusal`.
+          const: refusal
         name:
           type:
           - string
@@ -89082,7 +89064,8 @@ components:
       - high
       - xhigh
       - max
-      description: The amount of reasoning effort used by an agent.
+      - persistent
+      description: The amount of reasoning effort used by an agent. `persistent` indicates persistent reasoning in a V2 session.
     ReasoningSummaryResource:
       type: string
       enum:
@@ -90417,7 +90400,8 @@ components:
       - high
       - xhigh
       - max
-      description: The amount of reasoning effort the model should use.
+      - persistent
+      description: The amount of reasoning effort the model should use. Use `persistent` on supported models in V2 sessions to keep working without a fixed reasoning budget. This mode does not set a deadline.
     ReasoningSummaryParam:
       type: string
       enum:
@@ -95783,7 +95767,7 @@ components:
           description: Default prompt cache lifetime for turns in this session, when configured.
         review:
           $ref: '#/components/schemas/SessionReviewResource'
-          description: Review applied to eligible actions in this session. Omitted when review is none and automatic review is not enabled. Omission means none.
+          description: Review applied to eligible actions in this session. Omission means none.
         spend_control:
           $ref: '#/components/schemas/SessionBudgetControlResource'
           description: Spending limit and best-effort consumption, in USD cents. The limit is null for an unlimited session. Consumption is null when unavailable.
@@ -104416,6 +104400,10 @@ components:
           - high
           default: medium
           description: High level guidance for the amount of context window space to use for the search. One of `low`, `medium`, or `high`. `medium` is the default.
+        search_content_types:
+          $ref: '#/components/schemas/Betasearch_content_types'
+        image_settings:
+          $ref: '#/components/schemas/BetaWebSearchImageSettingsParam'
       required:
       - type
     BetaWebSearchApproximateLocation:
@@ -106019,10 +106007,8 @@ components:
           - type: 'null'
         type:
           type: string
-          enum:
-          - image_generation_call
           description: The type of the image generation call. Always `image_generation_call`.
-          x-stainless-const: true
+          const: image_generation_call
         id:
           type: string
           description: The unique ID of the image generation call.
@@ -107220,6 +107206,8 @@ components:
           - $ref: '#/components/schemas/BetaWebSearchActionSearch'
           - $ref: '#/components/schemas/BetaWebSearchActionOpenPage'
           - $ref: '#/components/schemas/BetaWebSearchActionFind'
+        results:
+          $ref: '#/components/schemas/Betaresults'
       required:
       - id
       - type
@@ -108321,7 +108309,14 @@ components:
       - $ref: '#/components/schemas/BetaModelIdsResponses'
       - type: string
       - type: 'null'
-      description: Model ID used to generate the response, like `gpt-6.3-astra`. OpenAI offers a wide range of models with different capabilities, performance characteristics, and price points. Refer to the [model guide](https://developers.openai.com/api/docs/models) to browse and compare available models.
+      description: |
+        Model ID used to generate the response, like `gpt-6.3-astra`. OpenAI offers a wide range of models with different capabilities, performance characteristics, and price points. Refer to the [model guide](https://developers.openai.com/api/docs/models) to browse and compare available models.
+
+        The Daybreak Blue and Daybreak Red latest aliases are deprecated. For
+        organizations with an approved exception, retirement is scheduled for 2026-12-14. Use a
+        supported explicit model ID available to your project. For response creation requests, choose
+        an access_programs.cyber value compatible with the model and your approved access. See
+        https://developers.openai.com/api/docs/guides/daybreak.
     BetaModelIdsResponses:
       example: gpt-6.3-astra
       anyOf:
@@ -108352,6 +108347,7 @@ components:
         - gpt-rosalind-research
         - gpt-6-rosalind
         - gpt-6.2-astra-law
+        - gpt-6.3-astra-law
         - gpt-6-astra-healthcare
         - gpt-6.1-sol-healthcare
         - gpt-6.2-astra-healthcare
@@ -108384,6 +108380,10 @@ components:
             message: 'Announced shutdown date: 2026-12-11. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements.'
           gpt-5.1-codex-max:
             message: 'Announced shutdown date: 2026-07-23. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements.'
+          gpt-daybreak-blue-latest:
+            message: The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are deprecated. For organizations with an approved exception, retirement is scheduled for 2026-12-14. Use a supported explicit model ID available to your project. For response creation requests, choose an access_programs.cyber value compatible with the model and your approved access. See https://developers.openai.com/api/docs/guides/daybreak.
+          gpt-daybreak-red-latest:
+            message: The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are deprecated. For organizations with an approved exception, retirement is scheduled for 2026-12-14. Use a supported explicit model ID available to your project. For response creation requests, choose an access_programs.cyber value compatible with the model and your approved access. See https://developers.openai.com/api/docs/guides/daybreak.
           o3-pro:
             message: 'Announced shutdown date: 2026-12-11. See https://developers.openai.com/api/docs/deprecations for details and recommended replacements.'
           gpt-5-pro:
@@ -110853,6 +110853,12 @@ components:
             offers a wide range of models with different capabilities, performance
             characteristics, and price points. Refer to the [model guide](https://developers.openai.com/api/docs/models)
             to browse and compare available models.
+
+            The Daybreak Blue and Daybreak Red latest aliases are deprecated. For
+            organizations with an approved exception, retirement is scheduled for 2026-12-14. Use a
+            supported explicit model ID available to your project. For response creation requests,
+            choose an access_programs.cyber value compatible with the model and your approved access.
+            See https://developers.openai.com/api/docs/guides/daybreak.
           $ref: '#/components/schemas/BetaModelIdsResponses'
         background:
           anyOf:
@@ -118292,6 +118298,11 @@ components:
           maxLength: 64
           minLength: 1
           description: The client video ID, 1 to 64 UTF-8 bytes.
+        prompt_cache_breakpoint:
+          anyOf:
+          - $ref: '#/components/schemas/PromptCacheBreakpointParam'
+            description: Marks the end of the prompt prefix through this reference, before any reads.
+          - type: 'null'
       type: object
       required:
       - type
@@ -118320,6 +118331,11 @@ components:
           maxLength: 64
           minLength: 1
           pattern: ^file[a-zA-Z0-9_-]*$
+        prompt_cache_breakpoint:
+          anyOf:
+          - $ref: '#/components/schemas/PromptCacheBreakpointParam'
+            description: Marks the end of the prompt prefix through this reference, before any reads.
+          - type: 'null'
       type: object
       required:
       - type
@@ -118644,6 +118660,11 @@ components:
           anyOf:
           - $ref: '#/components/schemas/_VideoAudioParam'
           - type: 'null'
+        prompt_cache_breakpoint:
+          anyOf:
+          - $ref: '#/components/schemas/PromptCacheBreakpointParam'
+            description: Marks the end of the prompt prefix through all frames and audio in this read.
+          - type: 'null'
       type: object
       required: []
       description: Timestamped frames and audio for a requested video interval.
@@ -118913,6 +118934,8 @@ components:
           type: array
         audio:
           $ref: '#/components/schemas/VideoAudio'
+        prompt_cache_breakpoint:
+          $ref: '#/components/schemas/PromptCacheBreakpointConfig'
       type: object
       required: []
       description: Timestamped frames and audio for a requested video interval.
@@ -119079,6 +119102,8 @@ components:
           type: array
         audio:
           $ref: '#/components/schemas/BetaVideoAudio'
+        prompt_cache_breakpoint:
+          $ref: '#/components/schemas/BetaPromptCacheBreakpointConfig'
       type: object
       required: []
       description: Timestamped frames and audio for a requested video interval.
@@ -119363,6 +119388,11 @@ components:
           maxLength: 64
           minLength: 1
           pattern: ^file[a-zA-Z0-9_-]*$
+        prompt_cache_breakpoint:
+          anyOf:
+          - $ref: '#/components/schemas/BetaPromptCacheBreakpointParam'
+            description: Marks the end of the prompt prefix through this reference, before any reads.
+          - type: 'null'
       type: object
       required:
       - type
@@ -119389,6 +119419,11 @@ components:
           maxLength: 64
           minLength: 1
           description: The client video ID, 1 to 64 UTF-8 bytes.
+        prompt_cache_breakpoint:
+          anyOf:
+          - $ref: '#/components/schemas/BetaPromptCacheBreakpointParam'
+            description: Marks the end of the prompt prefix through this reference, before any reads.
+          - type: 'null'
       type: object
       required:
       - type
@@ -119666,6 +119701,11 @@ components:
         audio:
           anyOf:
           - $ref: '#/components/schemas/Beta_VideoAudioParam'
+          - type: 'null'
+        prompt_cache_breakpoint:
+          anyOf:
+          - $ref: '#/components/schemas/BetaPromptCacheBreakpointParam'
+            description: Marks the end of the prompt prefix through all frames and audio in this read.
           - type: 'null'
       type: object
       required: []
@@ -120452,6 +120492,198 @@ components:
           not:
             required:
             - enabled_model_ids
+    BetaWebSearchImageResult:
+      properties:
+        type:
+          type: string
+          const: image_result
+          description: The result type. Always `image_result`.
+          default: image_result
+        image_url:
+          type: string
+          format: uri
+          description: The canonical image URL for the result.
+        thumbnail_url:
+          anyOf:
+          - type: string
+            format: uri
+            description: An optional thumbnail URL for the image result.
+          - type: 'null'
+        source_website_url:
+          type: string
+          format: uri
+          description: The source website that published the image.
+        caption:
+          anyOf:
+          - type: string
+            description: An optional caption describing the image result.
+          - type: 'null'
+        image_width:
+          type: integer
+          description: Indexed original image width in pixels, when available. May differ from the current asset.
+        image_height:
+          type: integer
+          description: Indexed original image height in pixels, when available. May differ from the current asset.
+        thumbnail_width:
+          type: integer
+          description: Indexed thumbnail width in pixels, when available. May differ from the current asset.
+        thumbnail_height:
+          type: integer
+          description: Indexed thumbnail height in pixels, when available. May differ from the current asset.
+      type: object
+      required:
+      - type
+      - image_url
+      - thumbnail_url
+      - source_website_url
+      - caption
+    BetaWebSearchImageSettingsParam:
+      properties:
+        max_results:
+          anyOf:
+          - type: integer
+            minimum: 1
+            description: The maximum number of image results to return.
+          - type: 'null'
+        caption:
+          anyOf:
+          - type: boolean
+            description: Whether to include captions for image results.
+          - type: 'null'
+      type: object
+      required: []
+      description: Image settings applied to web search.
+    BetaWebSearchResult:
+      discriminator:
+        propertyName: type
+      anyOf:
+      - properties:
+          type:
+            type: string
+            const: text_result
+            default: text_result
+          url:
+            type: string
+            format: uri
+            description: The URL of the webpage result.
+          title:
+            type: string
+            description: The title of the webpage result.
+          snippet:
+            type: string
+            description: The snippet of the webpage result.
+        type: object
+        required:
+        - type
+      - $ref: '#/components/schemas/BetaWebSearchImageResult'
+    Betaresults:
+      anyOf:
+      - items:
+          $ref: '#/components/schemas/BetaWebSearchResult'
+        type: array
+      - type: 'null'
+    Betasearch_content_types:
+      items:
+        $ref: '#/components/schemas/BetaSearchContentType'
+      type: array
+      minItems: 1
+      description: The content types to include in web search results.
+    WebSearchImageResult:
+      properties:
+        type:
+          type: string
+          const: image_result
+          description: The result type. Always `image_result`.
+          default: image_result
+        image_url:
+          type: string
+          format: uri
+          description: The canonical image URL for the result.
+        thumbnail_url:
+          anyOf:
+          - type: string
+            format: uri
+            description: An optional thumbnail URL for the image result.
+          - type: 'null'
+        source_website_url:
+          type: string
+          format: uri
+          description: The source website that published the image.
+        caption:
+          anyOf:
+          - type: string
+            description: An optional caption describing the image result.
+          - type: 'null'
+        image_width:
+          type: integer
+          description: Indexed original image width in pixels, when available. May differ from the current asset.
+        image_height:
+          type: integer
+          description: Indexed original image height in pixels, when available. May differ from the current asset.
+        thumbnail_width:
+          type: integer
+          description: Indexed thumbnail width in pixels, when available. May differ from the current asset.
+        thumbnail_height:
+          type: integer
+          description: Indexed thumbnail height in pixels, when available. May differ from the current asset.
+      type: object
+      required:
+      - type
+      - image_url
+      - thumbnail_url
+      - source_website_url
+      - caption
+    WebSearchImageSettingsParam:
+      properties:
+        max_results:
+          anyOf:
+          - type: integer
+            minimum: 1
+            description: The maximum number of image results to return.
+          - type: 'null'
+        caption:
+          anyOf:
+          - type: boolean
+            description: Whether to include captions for image results.
+          - type: 'null'
+      type: object
+      required: []
+      description: Image settings applied to web search.
+    WebSearchResult:
+      discriminator:
+        propertyName: type
+      anyOf:
+      - properties:
+          type:
+            type: string
+            const: text_result
+            default: text_result
+          url:
+            type: string
+            format: uri
+            description: The URL of the webpage result.
+          title:
+            type: string
+            description: The title of the webpage result.
+          snippet:
+            type: string
+            description: The snippet of the webpage result.
+        type: object
+        required:
+        - type
+      - $ref: '#/components/schemas/WebSearchImageResult'
+    results:
+      anyOf:
+      - items:
+          $ref: '#/components/schemas/WebSearchResult'
+        type: array
+      - type: 'null'
+    search_content_types:
+      items:
+        $ref: '#/components/schemas/SearchContentType'
+      type: array
+      minItems: 1
+      description: The content types to include in web search results.
     ReturnedInputMessage:
       type: object
       title: Input message
@@ -120972,11 +121204,9 @@ components:
       properties:
         mode:
           type: string
-          enum:
-          - explicit
           default: explicit
-          x-stainless-const: true
           description: The breakpoint mode. Always `explicit`.
+          const: explicit
       required:
       - mode
       additionalProperties: false
