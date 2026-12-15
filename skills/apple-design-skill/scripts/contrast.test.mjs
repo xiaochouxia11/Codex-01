@@ -1,7 +1,9 @@
 // Run with: node --test scripts/
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -86,4 +88,20 @@ test('references/tokens.md bate com assets/apple-style.css', async () => {
   const { rows, problems } = checkTokenTable(md, css);
   assert.ok(rows >= 5, `só ${rows} linhas de token encontradas`);
   assert.deepEqual(problems, []);
+});
+
+test('roda pela linha de comando também quando chamado por um link simbólico, com ou sem --preserve-symlinks-main', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'contrast-'));
+  try {
+    const link = path.join(dir, 'contrast.mjs');
+    await symlink(path.join(here, 'contrast.mjs'), link);
+    for (const flags of [[], ['--preserve-symlinks-main']]) {
+      const result = spawnSync(process.execPath, [...flags, link, '--fg', '#999999', '--bg', '#ffffff'], { encoding: 'utf8' });
+      const how = flags.join(' ') || 'sem opções';
+      assert.equal(result.status, 1, `${how}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`);
+      assert.match(result.stdout, /2\.85:1/, how);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

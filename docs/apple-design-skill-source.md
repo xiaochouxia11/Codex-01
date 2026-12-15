@@ -1,8 +1,8 @@
 # Apple Design Skill 同步记录
 
 - 上游仓库：https://github.com/dickwu/apple-design-skill
-- 上游提交：`244c4464ceac61de5aedbf5e406fe4734bade999`
-- 上游树：`0f311046e695a7fec89012c3e97c4a61fc4e035d`
+- 上游提交：`eb3fb3a0dccdd957c53a48a28c258cd9163d942b`
+- 上游树：`54e2dfd896622d75b77d7ec45a0a98d4e258766a`
 - 保存目录：`skills/apple-design-skill/`
 - 同步范围：全部受版本控制文件，保留路径、内容和文件模式。
 - 校验：导入目录的 Git tree SHA 与上游一致。
