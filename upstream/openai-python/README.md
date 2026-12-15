@@ -383,7 +383,7 @@ from openai import AsyncOpenAI, OpenAIError
 async def main():
     client = AsyncOpenAI()
 
-    async with client.realtime.connect(model="gpt-realtime-2") as connection:
+    async with client.realtime.connect(model="gpt-realtime-2.1") as connection:
         await connection.session.update(session={"type": "realtime", "output_modalities": ["text"]})
 
         await connection.conversation.item.create(
@@ -426,7 +426,7 @@ to your event loop without raising an exception.
 ```py
 client = AsyncOpenAI()
 
-async with client.realtime.connect(model="gpt-realtime-2") as connection:
+async with client.realtime.connect(model="gpt-realtime-2.1") as connection:
     ...
     async for event in connection:
         if event.type == "error":
@@ -562,7 +562,7 @@ import io
 
 audio = io.BytesIO(audio_bytes)
 transcription = client.audio.transcriptions.create(
-    model="gpt-4o-transcribe",
+    model="gpt-transcribe",
     file=("audio.wav", audio, "audio/wav"),
 )
 ```
@@ -677,9 +677,11 @@ from openai import OpenAI
 client = OpenAI()
 
 try:
-    client.fine_tuning.jobs.create(
-        model="gpt-4o",
-        training_file="file-abc123",
+    # A negative token limit triggers an HTTP 400 BadRequestError.
+    client.responses.create(
+        model="gpt-6.2-sol",
+        input="Hello!",
+        max_output_tokens=-1,
     )
 except openai.APIConnectionError as e:
     print("The server could not be reached")
@@ -748,11 +750,15 @@ except openai.APIStatusError as exc:
 
 ## Retries
 
-For HTTP requests, certain errors are automatically retried 2 times by default, with a short exponential backoff.
-Connection errors (for example, due to a network connectivity problem), 408 Request Timeout, 409 Conflict,
-429 Rate Limit, and >=500 Internal errors are all retried by default.
+By default, the SDK retries HTTP requests up to twice for connection errors and
+HTTP 408, 409, 429, and 5xx responses. It retries only if it can safely resend
+the request body.
 
-Requests are retried only when their body can be safely resent.
+The SDK checks `retry-after-ms` before `Retry-After` and uses exponential backoff
+if it finds no positive delay. In version 2.52.0 and later, the SDK honors delays
+up to 120 seconds. For longer delays, it raises the original error without retrying.
+If you [manage retries yourself](https://developers.openai.com/api/docs/guides/rate-limits#when-to-manage-retries-yourself),
+wait for the full delay before retrying a temporary failure.
 
 You can use the `max_retries` option to configure or disable retry settings:
 
