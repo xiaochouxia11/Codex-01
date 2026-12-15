@@ -20,25 +20,25 @@ See the [`deterministic.py`](./deterministic.py) file for an example of this.
 
 ## Handoffs and routing
 
-In many situations, you have specialized sub-agents that handle specific tasks. You can use handoffs to route the task to the right agent.
+In [`routing.py`](./routing.py), the triage agent uses the user's first message to choose a language specialist. The handoff makes the specialist the active agent and passes along the conversation history by default. The specialist stays active until another handoff or the end of the run.
 
-For example, you might have a frontline agent that receives a request, and then hands off to a specialized agent based on the language of the request. See the [`routing.py`](./routing.py) file for an example of this.
+Control does not automatically return to the previous agent. The [customer service example](../customer_service/main.py) registers handoffs back to the triage agent. The model decides whether to request a return handoff before the specialist produces final output.
 
 ## Agents as tools
 
-The mental model for handoffs is that the new agent "takes over". It sees the previous conversation history, and owns the conversation from that point onwards. However, this is not the only way to use agents. You can also use agents as a tool - the tool agent goes off and runs on its own, and then returns the result to the original agent.
-
-For example, you could model the translation task above as tool calls instead: rather than handing over to the language-specific agent, you could call the agent as a tool, and then use the result in the next step. This enables things like translating multiple languages at once.
+Use `Agent.as_tool()` when the original agent should stay in control and receive the specialist's result. For example, a manager can call several translation agents and combine their translations in one answer.
 
 See the [`agents_as_tools.py`](./agents_as_tools.py) file for an example of this. See the [`agents_as_tools_streaming.py`](./agents_as_tools_streaming.py) file for a streaming variant that taps into nested agent events via `on_stream`. See the [`agents_as_tools_structured.py`](./agents_as_tools_structured.py) file for a structured-input variant using `Agent.as_tool()` parameters.
 
+## Forcing tool use
+
+In [`forcing_tool_use.py`](./forcing_tool_use.py), the agent must call `get_weather` on the first turn. By default, the SDK resets tool choice after the lookup so the model can answer without another call. Use `-t first_tool` to return the weather data directly or `-t custom` to format it in Python.
+
 ## LLM-as-a-judge
 
-LLMs can often improve the quality of their output if given feedback. A common pattern is to generate a response using a model, and then use a second model to provide feedback. You can even use a small model for the initial generation and a larger model for the feedback, to optimize cost.
+In [`llm_as_a_judge.py`](./llm_as_a_judge.py), one agent writes a story outline and a second agent grades it. If the judge asks for changes, the writer uses the feedback in the next draft.
 
-For example, you could use an LLM to generate an outline for a story, and then use a second LLM to evaluate the outline and provide feedback. You can then use the feedback to improve the outline, and repeat until the LLM is satisfied with the outline.
-
-See the [`llm_as_a_judge.py`](./llm_as_a_judge.py) file for an example of this.
+Each round includes one draft and one evaluation. The example stops when the judge approves the outline or after five rounds (three in automated mode). If no outline passes, the example marks the last draft as unapproved.
 
 ## Parallelization
 

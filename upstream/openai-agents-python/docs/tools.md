@@ -532,6 +532,14 @@ For `city="Tokyo"`, the model receives `sunny in Tokyo`. If the wrapper opens a 
 
 The async wrapper runs on the event loop. Move blocking work off the event loop with `asyncio.to_thread` if it's safe to run in a worker thread.
 
+### Save a booking in the background
+
+The [agent loop](running_agents.md#the-agent-loop) waits for an async function tool to finish. To confirm a meeting before the database write completes, move the write to a worker. The tool waits for the calendar to confirm the booking, then submits a save job to a durable queue.
+
+In the [background booking example](https://github.com/openai/openai-agents-python/blob/main/examples/agent_patterns/background_booking.py), the queue accepts the job but the tool times out waiting for a reply. The tool still reports the confirmed booking. The application keeps the original event pending and retries only the save job. The worker uses the calendar ID and event ID as a unique database key. Both deliveries update the same row.
+
+A unique database key cannot prevent a second calendar event. Save one request ID and the approved booking details before calling the calendar. Reuse that ID for retries of the same booking. If the calendar cannot guarantee at most one event per request ID, [reconcile the outcome before retrying](human_in_the_loop.md#recovering-after-a-crash).
+
 ### Returning images or files from function tools
 
 In addition to returning text outputs, you can return one or many images or files as the output of a function tool. To do so, you can return any of:
@@ -710,6 +718,16 @@ def get_user_profile(user_id: str) -> str:
 
 If you are manually creating a `FunctionTool` object, then you must handle errors inside the `on_invoke_tool` function.
 
+### Preserve citations from a LangChain runnable
+
+Wrap the LangChain runnable that produces your answer and citations in one function tool. The [LangChain citations example](https://github.com/openai/openai-agents-python/blob/main/examples/agent_patterns/langchain_citations.py) passes the original question through [local context](context.md#local-context). The agent requires the retrieval tool. [`tool_use_behavior="stop_on_first_tool"`](agents.md#tool-use-behavior) returns the result without another model call.
+
+To use your chain, call `await ask(Search(question, rag_chain.astream, on_text), model)`. The tool forwards each new piece of answer text from [`astream`](https://reference.langchain.com/python/langchain-core/runnables/base/Runnable/astream) to the `on_text` preview callback. If the runnable returns one complete result, the callback receives the whole answer at once. [`Runner.run_streamed()`](streaming.md#choose-what-to-show-users) does not stream text from inside a function tool.
+
+The tool sets `failure_error_function=None` so retrieval errors reach the application before it parses the result. Show the final answer only after the run succeeds and the response matches your citation schema. Discard the preview if either step fails. A schema check cannot tell you whether a cited page supports the answer.
+
+If the runnable needs conversation history, pass that history in the runnable's input. An SDK [session](sessions/index.md) manages history for the agent. The example sends only the current question to the runnable.
+
 ## Agents as tools
 
 In some workflows, you may want a central agent to orchestrate a network of specialized agents, instead of handing off control. You can do this by modeling agents as tools.
@@ -814,32 +832,55 @@ See `examples/agent_patterns/agents_as_tools_structured.py` for a complete runna
 
 ### Custom output extraction
 
-In certain cases, you might want to modify the output of the tool-agents before returning it to the central agent. This may be useful if you want to:
+Pass `custom_output_extractor` to `Agent.as_tool()` to choose what the manager receives. Your async function takes the nested run result and returns a string as the tool output.
 
--   Extract a specific piece of information (e.g., a JSON payload) from the sub-agent's chat history.
--   Convert or reformat the agent’s final answer (e.g., transform Markdown into plain text or CSV).
--   Validate the output or provide a fallback value when the agent’s response is missing or malformed.
+The weather agent below calls a tool that returns a dictionary. [`ToolCallOutputItem.output`][agents.items.ToolCallOutputItem] holds the original value the tool returned.
 
-You can do this by supplying the `custom_output_extractor` argument to the `as_tool` method:
+The extractor checks tool results from newest to oldest. It returns the first JSON object it finds, whether the tool supplied a dictionary or JSON text. It skips malformed text, lists and values it cannot encode as JSON. If it finds no matching object, it returns `"{}"`.
 
 ```python
-async def extract_json_payload(run_result: RunResult) -> str:
-    # Scan the agent’s outputs in reverse order until we find a JSON-like message from a tool call.
+import json
+
+from agents import Agent, RunResult, RunResultStreaming, ToolCallOutputItem
+from agents.decorators import tool
+
+
+@tool
+def get_forecast(city: str) -> dict[str, str]:
+    """Return a sample forecast for a city."""
+    return {"city": city, "forecast": "sunny"}
+
+
+async def extract_json_payload(run_result: RunResult | RunResultStreaming) -> str:
     for item in reversed(run_result.new_items):
-        if isinstance(item, ToolCallOutputItem) and item.output.strip().startswith("{"):
-            return item.output.strip()
-    # Fallback to an empty JSON object if nothing was found
+        if not isinstance(item, ToolCallOutputItem):
+            continue
+        value = item.output
+        try:
+            if isinstance(value, str):
+                value = json.loads(value)
+            if isinstance(value, dict):
+                return json.dumps(value, allow_nan=False)
+        except (TypeError, ValueError):
+            continue
     return "{}"
 
 
+data_agent = Agent(
+    name="Weather agent",
+    instructions="Call get_forecast for the requested city.",
+    tools=[get_forecast],
+)
 json_tool = data_agent.as_tool(
-    tool_name="get_data_json",
-    tool_description="Run the data agent and return only its JSON payload",
+    tool_name="get_forecast_json",
+    tool_description="Return the forecast for a city as a JSON object.",
     custom_output_extractor=extract_json_payload,
 )
 ```
 
-Inside a custom extractor, the nested [`RunResult`][agents.result.RunResult] also exposes [`agent_tool_invocation`][agents.result.RunResultBase.agent_tool_invocation], which is useful when you need the outer tool name, call ID, or raw arguments while post-processing the nested result. See the [Results guide](results.md#agent-as-tool-metadata).
+Add `json_tool` to the manager's `tools` list. Here, `get_forecast` is the only tool in the nested run. If several tools return objects, use `call_id` to match each result to its [`ToolCallItem`][agents.items.ToolCallItem]. Check `tool_name` and validate the fields your application needs before sharing the data.
+
+For the outer tool's name, call ID or raw arguments, read [`agent_tool_invocation`][agents.result.RunResultBase.agent_tool_invocation] on the nested run result. See the [Results guide](results.md#agent-as-tool-metadata).
 
 ### Streaming nested agent runs
 
