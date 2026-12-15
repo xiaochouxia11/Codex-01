@@ -22,6 +22,13 @@ module OpenAI
         # and price points. Refer to the
         # [model guide](https://developers.openai.com/api/docs/models) to browse and
         # compare available models.
+        #
+        # The Daybreak Blue and Daybreak Red latest aliases are deprecated. For
+        # organizations with an approved exception, retirement is scheduled for
+        # 2026-12-14. Use a supported explicit model ID available to your project. For
+        # response creation requests, choose an access_programs.cyber value compatible
+        # with the model and your approved access. See
+        # https://developers.openai.com/api/docs/guides/daybreak.
         sig { returns(T.nilable(T.any(OpenAI::Responses::ResponseCompactParams::Model::OrSymbol, String))) }
         attr_accessor :model
 
@@ -198,6 +205,13 @@ module OpenAI
           # and price points. Refer to the
           # [model guide](https://developers.openai.com/api/docs/models) to browse and
           # compare available models.
+          #
+          # The Daybreak Blue and Daybreak Red latest aliases are deprecated. For
+          # organizations with an approved exception, retirement is scheduled for
+          # 2026-12-14. Use a supported explicit model ID available to your project. For
+          # response creation requests, choose an access_programs.cyber value compatible
+          # with the model and your approved access. See
+          # https://developers.openai.com/api/docs/guides/daybreak.
           model:,
 
           # Request level image options.
@@ -318,6 +332,13 @@ module OpenAI
         # and price points. Refer to the
         # [model guide](https://developers.openai.com/api/docs/models) to browse and
         # compare available models.
+        #
+        # The Daybreak Blue and Daybreak Red latest aliases are deprecated. For
+        # organizations with an approved exception, retirement is scheduled for
+        # 2026-12-14. Use a supported explicit model ID available to your project. For
+        # response creation requests, choose an access_programs.cyber value compatible
+        # with the model and your approved access. See
+        # https://developers.openai.com/api/docs/guides/daybreak.
         module Model
           extend OpenAI::Internal::Type::Union
 
@@ -587,6 +608,7 @@ module OpenAI
           )
           GPT_6_ROSALIND = T.let(:"gpt-6-rosalind", OpenAI::Responses::ResponseCompactParams::Model::TaggedSymbol)
           GPT_6_2_ASTRA_LAW = T.let(:"gpt-6.2-astra-law", OpenAI::Responses::ResponseCompactParams::Model::TaggedSymbol)
+          GPT_6_3_ASTRA_LAW = T.let(:"gpt-6.3-astra-law", OpenAI::Responses::ResponseCompactParams::Model::TaggedSymbol)
           GPT_6_ASTRA_HEALTHCARE = T.let(
             :"gpt-6-astra-healthcare",
             OpenAI::Responses::ResponseCompactParams::Model::TaggedSymbol
