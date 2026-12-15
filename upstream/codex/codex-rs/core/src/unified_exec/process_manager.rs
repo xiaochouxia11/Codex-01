@@ -83,6 +83,7 @@ use codex_protocol::error::SandboxErr;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandSource;
 use codex_protocol::protocol::TerminalInteractionEvent;
+use codex_protocol::sandbox::SandboxType;
 use codex_protocol::shell_environment::is_non_inheritable_env_var;
 use codex_tools::ToolName;
 use codex_utils_head_tail_buffer::HeadTailBuffer;
@@ -378,7 +379,7 @@ fn fail_process_with_message(process: &UnifiedExecProcess, message: String) -> U
 #[allow(clippy::too_many_arguments)]
 async fn emit_failed_initial_exec_end_if_unstored(
     process_stored: bool,
-    sandbox_type: Option<codex_protocol::sandbox::SandboxType>,
+    process: &UnifiedExecProcess,
     context: &UnifiedExecContext,
     request: &ExecCommandRequest,
     cwd: PathUri,
@@ -393,7 +394,7 @@ async fn emit_failed_initial_exec_end_if_unstored(
     }
 
     emit_failed_exec_end_for_unified_exec(
-        sandbox_type,
+        process,
         Arc::clone(&context.session),
         Arc::clone(&context.step_context.turn),
         Arc::clone(&context.step_context.settings.model_info),
@@ -582,6 +583,7 @@ impl UnifiedExecProcessManager {
             }
         };
         let UnifiedExecAttempt {
+            launch_started_at_ms,
             mut command_approval,
             process,
             mut metrics_sidecar,
@@ -671,6 +673,20 @@ impl UnifiedExecProcessManager {
                 );
                 event_ctx.model_context = Some(&model_context);
                 event_ctx.proposal_started_at_ms = started_at_ms;
+                // Legacy waits for the child to spawn, while MXC returns a launcher.
+                // Use the same start for both without moving the output collection deadline.
+                if started_at_ms.is_none()
+                    && matches!(
+                        process.sandbox_type(),
+                        Some(SandboxType::WindowsRestrictedToken | SandboxType::WindowsMxc)
+                    )
+                {
+                    event_ctx
+                        .turn
+                        .turn_timing_state
+                        .record_item_started(context.call_id.clone(), launch_started_at_ms)
+                        .await;
+                }
                 emitter.begin(event_ctx).await;
                 // Serialize remote collection with later polls and final transcript publication.
                 let interaction = if process.output_handles().drain_policy
@@ -811,7 +827,7 @@ impl UnifiedExecProcessManager {
             let message = network_denial_message(deferred_network_approval.take());
             emit_failed_initial_exec_end_if_unstored(
                 process_stored,
-                process.sandbox_type(),
+                &process,
                 context,
                 &request,
                 cwd.clone(),
@@ -829,7 +845,7 @@ impl UnifiedExecProcessManager {
             let finish_result = finish_network_approval(deferred_network_approval.take());
             emit_failed_initial_exec_end_if_unstored(
                 process_stored,
-                process.sandbox_type(),
+                &process,
                 context,
                 &request,
                 cwd.clone(),
@@ -910,7 +926,7 @@ impl UnifiedExecProcessManager {
             if let Err(message) = finish_result {
                 emit_failed_initial_exec_end_if_unstored(
                     process_stored,
-                    process.sandbox_type(),
+                    &process,
                     context,
                     &request,
                     cwd.clone(),
@@ -932,7 +948,7 @@ impl UnifiedExecProcessManager {
                 () = initial_exec_command_guard.finish_plugin_metrics(context, exit) => {}
             }
             emit_exec_end_for_unified_exec(
-                process.sandbox_type(),
+                &process,
                 Arc::clone(&context.session),
                 Arc::clone(&context.step_context.turn),
                 Arc::clone(&context.step_context.settings.model_info),

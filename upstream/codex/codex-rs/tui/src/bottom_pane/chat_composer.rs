@@ -24,6 +24,7 @@
 //! Shortcut help opens a grouped action list above the composer and can switch to a keyboard.
 //! Its close hint replaces the final shortcuts row so input and persistent status stay anchored.
 //! Escape dismisses visible shortcut help before editing, transcript backtracking, or interruption.
+//! A paste that creates a draft dismisses the guide just like typing.
 //! Fullscreen limits the composer height; wheel browsing preserves the caret until editor input.
 //! Transcript interactions borrow the hint footer through `ComposerRenderOptions`;
 //! its resolved presentation drives height, painting, and the focused cursor together.
@@ -670,6 +671,7 @@ impl ChatComposerConfig {
 }
 
 pub(crate) struct ChatComposer {
+    enhanced_keys_supported: bool,
     draft: DraftState,
     // Session switches rebuild the composer on the production stack.
     popups: Box<PopupState>,
@@ -788,6 +790,7 @@ impl ChatComposer {
         let default_keymap = RuntimeKeymap::defaults();
 
         let mut this = Self {
+            enhanced_keys_supported,
             draft: DraftState::new(default_keymap.clone()),
             popups: Box::default(),
             picker_usage: PickerUsage::default(),
@@ -1707,32 +1710,12 @@ impl ChatComposer {
             .set_cursor(visible_cursor.min(self.draft.textarea.text().len()));
     }
 
-    fn current_text_elements(&self) -> Vec<TextElement> {
-        let shift = if self.draft.is_bash_mode { 1 } else { 0 };
-        self.draft
-            .textarea
-            .text_elements()
-            .into_iter()
-            .filter_map(|element| Self::shift_text_element(element, shift))
-            .collect()
-    }
-
-    fn shift_text_element(element: TextElement, shift: isize) -> Option<TextElement> {
-        let start = element.byte_range.start.checked_add_signed(shift)?;
-        let end = element.byte_range.end.checked_add_signed(shift)?;
-        if start >= end {
-            return None;
-        }
-
-        Some(element.map_range(|_| (start..end).into()))
-    }
-
     pub(super) fn snapshot_draft(&self) -> ComposerDraft {
         let (mention_bindings, mention_ranges) = self.snapshot_mention_bindings_with_ranges();
         ComposerDraft {
             command_prefix: self.draft.command_prefix(),
             text: self.current_text(),
-            text_elements: self.current_text_elements(),
+            text_elements: self.draft_text_elements(),
             local_image_paths: self.attachments.local_image_paths(),
             remote_image_urls: self.attachments.remote_image_urls(),
             mention_bindings,
@@ -4812,7 +4795,7 @@ impl ChatComposer {
                         )
                     };
                     let right_line =
-                        if let Some(label) = self.footer.side_conversation_context_label.as_ref() {
+                        if let Some(label) = self.visible_side_conversation_context_label() {
                             Some(side_conversation_context_line(label))
                         } else if let Some(line) = self.shell_mode_footer_line() {
                             Some(line)
@@ -5663,7 +5646,7 @@ mod tests {
             /*disable_paste_burst*/ false,
         );
         composer.set_text_content_with_mention_bindings(
-            "@sample plugin".to_string(),
+            "@sample @sample".to_string(),
             Vec::new(),
             Vec::new(),
             vec![MentionBinding {
@@ -5672,6 +5655,10 @@ mod tests {
                 path: "plugin://sample@test".to_string(),
             }],
         );
+        // An unbound chip from a replayed native mention must not consume the plugin.
+        let selected = composer.current_text_elements();
+        composer.draft.textarea.add_element_range(8..15).unwrap();
+        assert_eq!(composer.current_text_elements(), selected);
         let (result, _) =
             composer.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(result, InputResult::Submitted { .. }));

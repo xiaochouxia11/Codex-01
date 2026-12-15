@@ -18,6 +18,7 @@ use codex_config::ConstrainedWithSource;
 use codex_config::FeatureRequirementsToml;
 use codex_config::ManagedAuthPolicy;
 use codex_config::McpEnterpriseManagedAuthConfig;
+use codex_config::McpServerDisabledReason;
 use codex_config::McpServerRequirement;
 use codex_config::PermissionConfig;
 use codex_config::PluginRequirementsToml;
@@ -791,7 +792,7 @@ pub struct Config {
     pub guardian_v3: Option<Arc<GuardianV3ConfigToml>>,
     /// Shared section limits when synchronous Guardian uses elastic budgeting.
     pub guardian_sync_elastic_budget: Option<codex_guardian_context::ElasticBudgetConfig>,
-    /// The same limits when asynchronous scoring opts into elastic budgeting.
+    /// The same limits when asynchronous scoring uses elastic budgeting.
     pub guardian_async_elastic_budget: Option<codex_guardian_context::ElasticBudgetConfig>,
 
     /// Optional replacement for the gated history-retrieval instructions.
@@ -2535,6 +2536,15 @@ fn filter_mcp_servers_by_requirements(
             .get(name)
             .is_some_and(|requirement| server.matches_requirement(requirement));
         if allowed {
+            // The host may have bound the upstream after this allowlist denied the proxy.
+            // Undo only this source's denial, preserving an explicit disable.
+            if server.upstream_url.is_some()
+                && let Some(McpServerDisabledReason::Requirements { source: denied_by }) =
+                    &server.disabled_reason
+                && *denied_by == source
+            {
+                server.enabled = true;
+            }
             server.disabled_reason = None;
         } else {
             server.disable_by_requirements(source.clone());
@@ -4604,7 +4614,10 @@ impl Config {
             );
         }
         let sync_elastic = guardian.and_then(|g| g.sync_elastic_budgeting);
-        let async_elastic = guardian.is_some_and(|g| g.async_elastic_budgeting == Some(true));
+        let async_elastic = guardian
+            .and_then(|g| g.async_elastic_budgeting)
+            .or(sync_elastic)
+            .unwrap_or(true);
         let sections = guardian.and_then(|g| g.sync_elastic_sections.as_ref());
         // An omitted sync switch selects the built-in policy. With sync explicitly
         // disabled, async can still use the shared table without changing capture.
