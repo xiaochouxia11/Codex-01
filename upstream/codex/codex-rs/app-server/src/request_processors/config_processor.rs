@@ -124,9 +124,8 @@ impl ConfigRequestProcessor {
                 return Err(err);
             }
         };
-        let mut response =
-            ConfigManager::config_read_response(&config.config_layer_stack, params.include_layers)
-                .map_err(map_error)?;
+        let mut response = ConfigManager::config_read_response(&config.config_layer_stack, &params)
+            .map_err(map_error)?;
         for feature_key in SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT {
             let Some(feature) = feature_for_key(feature_key) else {
                 continue;
@@ -669,6 +668,8 @@ pub(crate) fn map_requirements_to_api(
                 .map(|announcement| WorkspaceAnnouncement {
                     id: announcement.id,
                     message: announcement.message,
+                    title: announcement.title,
+                    button_label: announcement.button_label,
                 })
                 .collect()
         }),
