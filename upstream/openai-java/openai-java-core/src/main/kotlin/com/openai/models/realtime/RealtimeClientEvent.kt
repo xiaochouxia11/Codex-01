@@ -167,10 +167,11 @@ private constructor(
      * have been no other audio outputs yet.
      *
      * When the server receives a `session.update`, it will respond with a `session.updated` event
-     * showing the full, effective configuration. Only the fields that are present in the
-     * `session.update` are updated. To clear a field like `instructions`, pass an empty string. To
-     * clear a field like `tools`, pass an empty array. To clear a field like `turn_detection`, pass
-     * `null`.
+     * showing the full, effective configuration. Omitted fields generally keep their current
+     * values. Switching a transcription session to `gpt-live-transcribe` disables voice activity
+     * detection even if you omit `audio.input.turn_detection`. To clear a field like
+     * `instructions`, pass an empty string. To clear a field like `tools`, pass an empty array. To
+     * clear a field like `turn_detection`, pass `null`.
      *
      * To turn off input audio noise reduction, send this Realtime event:
      * ```json
@@ -179,6 +180,24 @@ private constructor(
      *
      * For a transcription session, use `"type":"transcription"` inside `session`. Omitting
      * `audio.input.noise_reduction` from an update leaves its current setting unchanged.
+     *
+     * This event sets an English language hint for live transcription and disables voice activity
+     * detection.
+     *
+     * ```json
+     * {
+     *   "type": "session.update",
+     *   "session": {
+     *     "type": "transcription",
+     *     "audio": {
+     *       "input": {
+     *         "transcription": {"model": "gpt-live-transcribe", "languages": ["en"]},
+     *         "turn_detection": null
+     *       }
+     *     }
+     *   }
+     * }
+     * ```
      */
     fun sessionUpdate(): Optional<SessionUpdateEvent> = Optional.ofNullable(sessionUpdate)
 
@@ -334,10 +353,11 @@ private constructor(
      * have been no other audio outputs yet.
      *
      * When the server receives a `session.update`, it will respond with a `session.updated` event
-     * showing the full, effective configuration. Only the fields that are present in the
-     * `session.update` are updated. To clear a field like `instructions`, pass an empty string. To
-     * clear a field like `tools`, pass an empty array. To clear a field like `turn_detection`, pass
-     * `null`.
+     * showing the full, effective configuration. Omitted fields generally keep their current
+     * values. Switching a transcription session to `gpt-live-transcribe` disables voice activity
+     * detection even if you omit `audio.input.turn_detection`. To clear a field like
+     * `instructions`, pass an empty string. To clear a field like `tools`, pass an empty array. To
+     * clear a field like `turn_detection`, pass `null`.
      *
      * To turn off input audio noise reduction, send this Realtime event:
      * ```json
@@ -346,6 +366,24 @@ private constructor(
      *
      * For a transcription session, use `"type":"transcription"` inside `session`. Omitting
      * `audio.input.noise_reduction` from an update leaves its current setting unchanged.
+     *
+     * This event sets an English language hint for live transcription and disables voice activity
+     * detection.
+     *
+     * ```json
+     * {
+     *   "type": "session.update",
+     *   "session": {
+     *     "type": "transcription",
+     *     "audio": {
+     *       "input": {
+     *         "transcription": {"model": "gpt-live-transcribe", "languages": ["en"]},
+     *         "turn_detection": null
+     *       }
+     *     }
+     *   }
+     * }
+     * ```
      */
     fun asSessionUpdate(): SessionUpdateEvent = sessionUpdate.getOrThrow("sessionUpdate")
 
@@ -781,10 +819,11 @@ private constructor(
          * if there have been no other audio outputs yet.
          *
          * When the server receives a `session.update`, it will respond with a `session.updated`
-         * event showing the full, effective configuration. Only the fields that are present in the
-         * `session.update` are updated. To clear a field like `instructions`, pass an empty string.
-         * To clear a field like `tools`, pass an empty array. To clear a field like
-         * `turn_detection`, pass `null`.
+         * event showing the full, effective configuration. Omitted fields generally keep their
+         * current values. Switching a transcription session to `gpt-live-transcribe` disables voice
+         * activity detection even if you omit `audio.input.turn_detection`. To clear a field like
+         * `instructions`, pass an empty string. To clear a field like `tools`, pass an empty array.
+         * To clear a field like `turn_detection`, pass `null`.
          *
          * To turn off input audio noise reduction, send this Realtime event:
          * ```json
@@ -793,6 +832,24 @@ private constructor(
          *
          * For a transcription session, use `"type":"transcription"` inside `session`. Omitting
          * `audio.input.noise_reduction` from an update leaves its current setting unchanged.
+         *
+         * This event sets an English language hint for live transcription and disables voice
+         * activity detection.
+         *
+         * ```json
+         * {
+         *   "type": "session.update",
+         *   "session": {
+         *     "type": "transcription",
+         *     "audio": {
+         *       "input": {
+         *         "transcription": {"model": "gpt-live-transcribe", "languages": ["en"]},
+         *         "turn_detection": null
+         *       }
+         *     }
+         *   }
+         * }
+         * ```
          */
         @JvmStatic
         fun ofSessionUpdate(sessionUpdate: SessionUpdateEvent) =
@@ -943,10 +1000,11 @@ private constructor(
          * if there have been no other audio outputs yet.
          *
          * When the server receives a `session.update`, it will respond with a `session.updated`
-         * event showing the full, effective configuration. Only the fields that are present in the
-         * `session.update` are updated. To clear a field like `instructions`, pass an empty string.
-         * To clear a field like `tools`, pass an empty array. To clear a field like
-         * `turn_detection`, pass `null`.
+         * event showing the full, effective configuration. Omitted fields generally keep their
+         * current values. Switching a transcription session to `gpt-live-transcribe` disables voice
+         * activity detection even if you omit `audio.input.turn_detection`. To clear a field like
+         * `instructions`, pass an empty string. To clear a field like `tools`, pass an empty array.
+         * To clear a field like `turn_detection`, pass `null`.
          *
          * To turn off input audio noise reduction, send this Realtime event:
          * ```json
@@ -955,6 +1013,24 @@ private constructor(
          *
          * For a transcription session, use `"type":"transcription"` inside `session`. Omitting
          * `audio.input.noise_reduction` from an update leaves its current setting unchanged.
+         *
+         * This event sets an English language hint for live transcription and disables voice
+         * activity detection.
+         *
+         * ```json
+         * {
+         *   "type": "session.update",
+         *   "session": {
+         *     "type": "transcription",
+         *     "audio": {
+         *       "input": {
+         *         "transcription": {"model": "gpt-live-transcribe", "languages": ["en"]},
+         *         "turn_detection": null
+         *       }
+         *     }
+         *   }
+         * }
+         * ```
          */
         fun visitSessionUpdate(sessionUpdate: SessionUpdateEvent): T =
             unknown(JsonValue.from(sessionUpdate))
