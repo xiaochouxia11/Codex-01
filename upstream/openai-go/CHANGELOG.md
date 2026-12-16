@@ -1,5 +1,31 @@
 # Changelog
 
+## [4.11.0](https://github.com/openai/openai-go/compare/v4.10.0...v4.11.0) (2026-12-16)
+
+
+### Features
+
+* **api:** manage organization webhook endpoints ([#1418](https://github.com/openai/openai-go/issues/1418)) ([4c2b52c](https://github.com/openai/openai-go/commit/4c2b52ca82719fa3f92eaf674f343e1db28633a5))
+
+
+### Chores
+
+* **api:** clarify when a transcription update disables turn detection ([#1417](https://github.com/openai/openai-go/issues/1417)) ([47e6505](https://github.com/openai/openai-go/commit/47e65051de16dc95b0e405ee5bd92cc0483bd5ca))
+* **api:** document the current Realtime transcription update event ([#1415](https://github.com/openai/openai-go/issues/1415)) ([6ef376b](https://github.com/openai/openai-go/commit/6ef376b0c388c802882bf796c7136d33a442c6a8))
+
+## [4.10.0](https://github.com/openai/openai-go/compare/v4.9.0...v4.10.0) (2026-12-16)
+
+
+### Features
+
+* **api:** add agent session budget warnings ([#1414](https://github.com/openai/openai-go/issues/1414)) ([9286947](https://github.com/openai/openai-go/commit/928694781319ef1aca3abf7bcce201bba2563a1e))
+
+
+### Bug Fixes
+
+* **api:** mark deprecated model constants and update guidance ([#1413](https://github.com/openai/openai-go/issues/1413)) ([55467a9](https://github.com/openai/openai-go/commit/55467a9d1523cebbcaef1674942e625afcd2d449))
+* **api:** reduce binary size when encoding request objects ([#1411](https://github.com/openai/openai-go/issues/1411)) ([b531937](https://github.com/openai/openai-go/commit/b531937e69c6bba75e96e0d2c86186fc477a051d))
+
 ## [4.9.0](https://github.com/openai/openai-go/compare/v4.8.0...v4.9.0) (2026-12-15)
 
 

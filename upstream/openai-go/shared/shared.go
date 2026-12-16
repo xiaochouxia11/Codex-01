@@ -79,18 +79,16 @@ const (
 	// https://developers.openai.com/api/docs/deprecations for details and recommended
 	// replacements.
 	AllModelsGPT5_1CodexMax AllModels = "gpt-5.1-codex-max"
-	// Deprecated: The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are
-	// deprecated. For organizations with an approved exception, retirement is
-	// scheduled for 2026-12-14. Use a supported explicit model ID available to your
-	// project. For response creation requests, choose an access_programs.cyber value
-	// compatible with the model and your approved access. See
+	// Deprecated: This alias retired on December 14, 2026 for organizations with an
+	// approved exception. Use an explicit model ID approved for your project. For
+	// response creation requests, choose an `access_programs.cyber` value compatible
+	// with the model and your access. See
 	// https://developers.openai.com/api/docs/guides/daybreak.
 	AllModelsGPTDaybreakBlueLatest AllModels = "gpt-daybreak-blue-latest"
-	// Deprecated: The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are
-	// deprecated. For organizations with an approved exception, retirement is
-	// scheduled for 2026-12-14. Use a supported explicit model ID available to your
-	// project. For response creation requests, choose an access_programs.cyber value
-	// compatible with the model and your approved access. See
+	// Deprecated: This alias retired on December 14, 2026 for organizations with an
+	// approved exception. Use an explicit model ID approved for your project. For
+	// response creation requests, choose an `access_programs.cyber` value compatible
+	// with the model and your access. See
 	// https://developers.openai.com/api/docs/guides/daybreak.
 	AllModelsGPTDaybreakRedLatest  AllModels = "gpt-daybreak-red-latest"
 	AllModelsGPT5_6Cyber           AllModels = "gpt-5.6-cyber"
@@ -601,7 +599,7 @@ type ComparisonFilterParam struct {
 
 func (r ComparisonFilterParam) MarshalJSON() (data []byte, err error) {
 	type shadow ComparisonFilterParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *ComparisonFilterParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -736,7 +734,7 @@ type CompoundFilterParam struct {
 
 func (r CompoundFilterParam) MarshalJSON() (data []byte, err error) {
 	type shadow CompoundFilterParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *CompoundFilterParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1004,7 +1002,7 @@ type CustomToolInputFormatTextParam struct {
 
 func (r CustomToolInputFormatTextParam) MarshalJSON() (data []byte, err error) {
 	type shadow CustomToolInputFormatTextParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *CustomToolInputFormatTextParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1029,7 +1027,7 @@ type CustomToolInputFormatGrammarParam struct {
 
 func (r CustomToolInputFormatGrammarParam) MarshalJSON() (data []byte, err error) {
 	type shadow CustomToolInputFormatGrammarParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *CustomToolInputFormatGrammarParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1055,7 +1053,7 @@ type DecisionInputJSONParam struct {
 
 func (r DecisionInputJSONParam) MarshalJSON() (data []byte, err error) {
 	type shadow DecisionInputJSONParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *DecisionInputJSONParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1096,7 +1094,7 @@ type DecisionQuestionInputImageParam struct {
 
 func (r DecisionQuestionInputImageParam) MarshalJSON() (data []byte, err error) {
 	type shadow DecisionQuestionInputImageParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *DecisionQuestionInputImageParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1216,7 +1214,7 @@ type DecisionQuestionInputTextParam struct {
 
 func (r DecisionQuestionInputTextParam) MarshalJSON() (data []byte, err error) {
 	type shadow DecisionQuestionInputTextParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *DecisionQuestionInputTextParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1365,7 +1363,7 @@ type FunctionDefinitionParam struct {
 
 func (r FunctionDefinitionParam) MarshalJSON() (data []byte, err error) {
 	type shadow FunctionDefinitionParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *FunctionDefinitionParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1423,8 +1421,8 @@ type Reasoning struct {
 	// debugging and understanding the model's reasoning process. One of `auto`,
 	// `concise`, or `detailed`.
 	//
-	// `concise` is supported for `computer-use-preview` models and all reasoning
-	// models after `gpt-5`.
+	// Summary formats vary by model. Use `auto` to select the most detailed supported
+	// summary.
 	//
 	// Any of "auto", "concise", "detailed".
 	Summary ReasoningSummary `json:"summary" api:"nullable"`
@@ -1542,8 +1540,8 @@ const (
 // debugging and understanding the model's reasoning process. One of `auto`,
 // `concise`, or `detailed`.
 //
-// `concise` is supported for `computer-use-preview` models and all reasoning
-// models after `gpt-5`.
+// Summary formats vary by model. Use `auto` to select the most detailed supported
+// summary.
 type ReasoningSummary string
 
 const (
@@ -1587,8 +1585,8 @@ type ReasoningParam struct {
 	// debugging and understanding the model's reasoning process. One of `auto`,
 	// `concise`, or `detailed`.
 	//
-	// `concise` is supported for `computer-use-preview` models and all reasoning
-	// models after `gpt-5`.
+	// Summary formats vary by model. Use `auto` to select the most detailed supported
+	// summary.
 	//
 	// Any of "auto", "concise", "detailed".
 	Summary ReasoningSummary `json:"summary,omitzero"`
@@ -1603,7 +1601,7 @@ type ReasoningParam struct {
 
 func (r ReasoningParam) MarshalJSON() (data []byte, err error) {
 	type shadow ReasoningParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *ReasoningParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1621,7 +1619,7 @@ type ReasoningExperimentalParam struct {
 
 func (r ReasoningExperimentalParam) MarshalJSON() (data []byte, err error) {
 	type shadow ReasoningExperimentalParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *ReasoningExperimentalParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1644,7 +1642,7 @@ type ReasoningExperimentalPersistentParam struct {
 
 func (r ReasoningExperimentalPersistentParam) MarshalJSON() (data []byte, err error) {
 	type shadow ReasoningExperimentalPersistentParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *ReasoningExperimentalPersistentParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1726,7 +1724,7 @@ type ResponseFormatJSONObjectParam struct {
 
 func (r ResponseFormatJSONObjectParam) MarshalJSON() (data []byte, err error) {
 	type shadow ResponseFormatJSONObjectParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *ResponseFormatJSONObjectParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1816,7 +1814,7 @@ type ResponseFormatJSONSchemaParam struct {
 
 func (r ResponseFormatJSONSchemaParam) MarshalJSON() (data []byte, err error) {
 	type shadow ResponseFormatJSONSchemaParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *ResponseFormatJSONSchemaParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1846,7 +1844,7 @@ type ResponseFormatJSONSchemaJSONSchemaParam struct {
 
 func (r ResponseFormatJSONSchemaJSONSchemaParam) MarshalJSON() (data []byte, err error) {
 	type shadow ResponseFormatJSONSchemaJSONSchemaParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *ResponseFormatJSONSchemaJSONSchemaParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1901,7 +1899,7 @@ type ResponseFormatTextParam struct {
 
 func (r ResponseFormatTextParam) MarshalJSON() (data []byte, err error) {
 	type shadow ResponseFormatTextParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *ResponseFormatTextParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1969,18 +1967,16 @@ const (
 	// https://developers.openai.com/api/docs/deprecations for details and recommended
 	// replacements.
 	ResponsesModelGPT5_1CodexMax ResponsesModel = "gpt-5.1-codex-max"
-	// Deprecated: The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are
-	// deprecated. For organizations with an approved exception, retirement is
-	// scheduled for 2026-12-14. Use a supported explicit model ID available to your
-	// project. For response creation requests, choose an access_programs.cyber value
-	// compatible with the model and your approved access. See
+	// Deprecated: This alias retired on December 14, 2026 for organizations with an
+	// approved exception. Use an explicit model ID approved for your project. For
+	// response creation requests, choose an `access_programs.cyber` value compatible
+	// with the model and your access. See
 	// https://developers.openai.com/api/docs/guides/daybreak.
 	ResponsesModelGPTDaybreakBlueLatest ResponsesModel = "gpt-daybreak-blue-latest"
-	// Deprecated: The gpt-daybreak-blue-latest and gpt-daybreak-red-latest aliases are
-	// deprecated. For organizations with an approved exception, retirement is
-	// scheduled for 2026-12-14. Use a supported explicit model ID available to your
-	// project. For response creation requests, choose an access_programs.cyber value
-	// compatible with the model and your approved access. See
+	// Deprecated: This alias retired on December 14, 2026 for organizations with an
+	// approved exception. Use an explicit model ID approved for your project. For
+	// response creation requests, choose an `access_programs.cyber` value compatible
+	// with the model and your access. See
 	// https://developers.openai.com/api/docs/guides/daybreak.
 	ResponsesModelGPTDaybreakRedLatest  ResponsesModel = "gpt-daybreak-red-latest"
 	ResponsesModelGPT5_6Cyber           ResponsesModel = "gpt-5.6-cyber"

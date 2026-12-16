@@ -51,26 +51,30 @@ type AudioTranscription struct {
 	// Words or phrases to guide transcription of the input audio. Supported by
 	// `gpt-transcribe` and `gpt-live-transcribe`.
 	Keywords []string `json:"keywords"`
-	// The language of the input audio. Supplying the input language in
-	// [ISO-639-1](https://en.wikipedia.org/wiki/List_of_ISO_639-1_codes) (e.g. `en`)
-	// format will improve accuracy and latency.
+	// An ISO-639-1 language code for models that accept a single hint. For
+	// `gpt-transcribe` and `gpt-live-transcribe`, use `languages` instead. Do not send
+	// both fields.
 	Language string `json:"language"`
 	// Possible languages of the input audio, in
 	// [ISO-639-1](https://en.wikipedia.org/wiki/List_of_ISO_639-1_codes) format.
 	// Supported by `gpt-transcribe` and `gpt-live-transcribe`.
 	Languages []string `json:"languages"`
-	// The model to use for transcription. Current options are `whisper-1`,
-	// `gpt-transcribe`, `gpt-live-transcribe`, `gpt-4o-mini-transcribe`,
-	// `gpt-4o-mini-transcribe-2025-12-15`, `gpt-4o-transcribe`,
-	// `gpt-4o-transcribe-diarize`, and `gpt-realtime-whisper`. Use
-	// `gpt-4o-transcribe-diarize` when you need diarization with speaker labels.
+	// Use `gpt-live-transcribe` for
+	// [live transcription](https://developers.openai.com/api/docs/guides/realtime-transcription).
+	// This model does not support voice activity detection (VAD). To update a
+	// transcription session over WebSocket, send `session.update` with `session.type`
+	// set to `transcription`. Set `session.audio.input.transcription` to the model and
+	// language configuration and `session.audio.input.turn_detection` to `null`. If
+	// you omit `turn_detection`, models that support VAD keep the current setting.
+	// Switching to `gpt-live-transcribe` disables VAD even when you omit the field.
+	// Use `gpt-transcribe` for committed audio over WebSocket. The legacy Whisper 1
+	// and GPT-4o transcription models are scheduled to shut down on February 26, 2027.
 	Model AudioTranscriptionModel `json:"model"`
-	// An optional text to guide the model's style or continue a previous audio
-	// segment. For `whisper-1`, the
-	// [prompt is a list of keywords](https://developers.openai.com/api/docs/guides/speech-to-text#prompting).
-	// For `gpt-4o-transcribe` models (excluding `gpt-4o-transcribe-diarize`), the
-	// prompt is a free text string, for example "expect words related to technology".
-	// Prompt is not supported with `gpt-realtime-whisper` in GA Realtime sessions.
+	// Provide context about the recording, such as its topic or setting, for
+	// `gpt-live-transcribe` or `gpt-transcribe`. Use `keywords` for specific terms.
+	// The `gpt-realtime-whisper` model does not support prompts. For legacy
+	// `whisper-1` requests, supply a
+	// [list of keywords](https://developers.openai.com/api/docs/guides/speech-to-text#prompting).
 	Prompt string `json:"prompt"`
 	// JSON contains metadata for fields, check presence with [respjson.Field.Valid].
 	JSON struct {
@@ -113,11 +117,16 @@ const (
 	AudioTranscriptionDelayXhigh   AudioTranscriptionDelay = "xhigh"
 )
 
-// The model to use for transcription. Current options are `whisper-1`,
-// `gpt-transcribe`, `gpt-live-transcribe`, `gpt-4o-mini-transcribe`,
-// `gpt-4o-mini-transcribe-2025-12-15`, `gpt-4o-transcribe`,
-// `gpt-4o-transcribe-diarize`, and `gpt-realtime-whisper`. Use
-// `gpt-4o-transcribe-diarize` when you need diarization with speaker labels.
+// Use `gpt-live-transcribe` for
+// [live transcription](https://developers.openai.com/api/docs/guides/realtime-transcription).
+// This model does not support voice activity detection (VAD). To update a
+// transcription session over WebSocket, send `session.update` with `session.type`
+// set to `transcription`. Set `session.audio.input.transcription` to the model and
+// language configuration and `session.audio.input.turn_detection` to `null`. If
+// you omit `turn_detection`, models that support VAD keep the current setting.
+// Switching to `gpt-live-transcribe` disables VAD even when you omit the field.
+// Use `gpt-transcribe` for committed audio over WebSocket. The legacy Whisper 1
+// and GPT-4o transcription models are scheduled to shut down on February 26, 2027.
 type AudioTranscriptionModel string
 
 const (
@@ -147,16 +156,15 @@ const (
 )
 
 type AudioTranscriptionParam struct {
-	// The language of the input audio. Supplying the input language in
-	// [ISO-639-1](https://en.wikipedia.org/wiki/List_of_ISO_639-1_codes) (e.g. `en`)
-	// format will improve accuracy and latency.
+	// An ISO-639-1 language code for models that accept a single hint. For
+	// `gpt-transcribe` and `gpt-live-transcribe`, use `languages` instead. Do not send
+	// both fields.
 	Language param.Opt[string] `json:"language,omitzero"`
-	// An optional text to guide the model's style or continue a previous audio
-	// segment. For `whisper-1`, the
-	// [prompt is a list of keywords](https://developers.openai.com/api/docs/guides/speech-to-text#prompting).
-	// For `gpt-4o-transcribe` models (excluding `gpt-4o-transcribe-diarize`), the
-	// prompt is a free text string, for example "expect words related to technology".
-	// Prompt is not supported with `gpt-realtime-whisper` in GA Realtime sessions.
+	// Provide context about the recording, such as its topic or setting, for
+	// `gpt-live-transcribe` or `gpt-transcribe`. Use `keywords` for specific terms.
+	// The `gpt-realtime-whisper` model does not support prompts. For legacy
+	// `whisper-1` requests, supply a
+	// [list of keywords](https://developers.openai.com/api/docs/guides/speech-to-text#prompting).
 	Prompt param.Opt[string] `json:"prompt,omitzero"`
 	// Controls how long the model waits before emitting transcription text. Higher
 	// values can improve transcription accuracy at the cost of latency. Only supported
@@ -171,18 +179,23 @@ type AudioTranscriptionParam struct {
 	// [ISO-639-1](https://en.wikipedia.org/wiki/List_of_ISO_639-1_codes) format.
 	// Supported by `gpt-transcribe` and `gpt-live-transcribe`.
 	Languages []string `json:"languages,omitzero"`
-	// The model to use for transcription. Current options are `whisper-1`,
-	// `gpt-transcribe`, `gpt-live-transcribe`, `gpt-4o-mini-transcribe`,
-	// `gpt-4o-mini-transcribe-2025-12-15`, `gpt-4o-transcribe`,
-	// `gpt-4o-transcribe-diarize`, and `gpt-realtime-whisper`. Use
-	// `gpt-4o-transcribe-diarize` when you need diarization with speaker labels.
+	// Use `gpt-live-transcribe` for
+	// [live transcription](https://developers.openai.com/api/docs/guides/realtime-transcription).
+	// This model does not support voice activity detection (VAD). To update a
+	// transcription session over WebSocket, send `session.update` with `session.type`
+	// set to `transcription`. Set `session.audio.input.transcription` to the model and
+	// language configuration and `session.audio.input.turn_detection` to `null`. If
+	// you omit `turn_detection`, models that support VAD keep the current setting.
+	// Switching to `gpt-live-transcribe` disables VAD even when you omit the field.
+	// Use `gpt-transcribe` for committed audio over WebSocket. The legacy Whisper 1
+	// and GPT-4o transcription models are scheduled to shut down on February 26, 2027.
 	Model AudioTranscriptionModel `json:"model,omitzero"`
 	paramObj
 }
 
 func (r AudioTranscriptionParam) MarshalJSON() (data []byte, err error) {
 	type shadow AudioTranscriptionParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *AudioTranscriptionParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -784,7 +797,7 @@ type ConversationItemCreateEventParam struct {
 
 func (r ConversationItemCreateEventParam) MarshalJSON() (data []byte, err error) {
 	type shadow ConversationItemCreateEventParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *ConversationItemCreateEventParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -850,7 +863,7 @@ type ConversationItemDeleteEventParam struct {
 
 func (r ConversationItemDeleteEventParam) MarshalJSON() (data []byte, err error) {
 	type shadow ConversationItemDeleteEventParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *ConversationItemDeleteEventParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1237,7 +1250,7 @@ type ConversationItemRetrieveEventParam struct {
 
 func (r ConversationItemRetrieveEventParam) MarshalJSON() (data []byte, err error) {
 	type shadow ConversationItemRetrieveEventParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *ConversationItemRetrieveEventParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1278,7 +1291,7 @@ type ConversationItemTruncateEventParam struct {
 
 func (r ConversationItemTruncateEventParam) MarshalJSON() (data []byte, err error) {
 	type shadow ConversationItemTruncateEventParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *ConversationItemTruncateEventParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1352,7 +1365,7 @@ type InputAudioBufferAppendEventParam struct {
 
 func (r InputAudioBufferAppendEventParam) MarshalJSON() (data []byte, err error) {
 	type shadow InputAudioBufferAppendEventParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *InputAudioBufferAppendEventParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1375,7 +1388,7 @@ type InputAudioBufferClearEventParam struct {
 
 func (r InputAudioBufferClearEventParam) MarshalJSON() (data []byte, err error) {
 	type shadow InputAudioBufferClearEventParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *InputAudioBufferClearEventParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1426,7 +1439,7 @@ type InputAudioBufferCommitEventParam struct {
 
 func (r InputAudioBufferCommitEventParam) MarshalJSON() (data []byte, err error) {
 	type shadow InputAudioBufferCommitEventParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *InputAudioBufferCommitEventParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1733,7 +1746,7 @@ type OutputAudioBufferClearEventParam struct {
 
 func (r OutputAudioBufferClearEventParam) MarshalJSON() (data []byte, err error) {
 	type shadow OutputAudioBufferClearEventParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *OutputAudioBufferClearEventParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -1796,6 +1809,11 @@ func (r *RateLimitsUpdatedEventRateLimit) UnmarshalJSON(data []byte) error {
 
 // Configuration for input and output audio.
 type RealtimeAudioConfig struct {
+	// Leave turn detection at its default for automatic replies. For manual turns with
+	// gpt-live-transcribe, set TurnDetection to
+	// param.NullStruct[realtime.RealtimeAudioInputTurnDetectionUnionParam](). Send
+	// input_audio_buffer.commit after each turn, then response.create to trigger a
+	// reply.
 	Input  RealtimeAudioConfigInput  `json:"input"`
 	Output RealtimeAudioConfigOutput `json:"output"`
 	// JSON contains metadata for fields, check presence with [respjson.Field.Valid].
@@ -1824,6 +1842,11 @@ func (r RealtimeAudioConfig) ToParam() RealtimeAudioConfigParam {
 
 // Configuration for input and output audio.
 type RealtimeAudioConfigParam struct {
+	// Leave turn detection at its default for automatic replies. For manual turns with
+	// gpt-live-transcribe, set TurnDetection to
+	// param.NullStruct[realtime.RealtimeAudioInputTurnDetectionUnionParam](). Send
+	// input_audio_buffer.commit after each turn, then response.create to trigger a
+	// reply.
 	Input  RealtimeAudioConfigInputParam  `json:"input,omitzero"`
 	Output RealtimeAudioConfigOutputParam `json:"output,omitzero"`
 	paramObj
@@ -1831,12 +1854,17 @@ type RealtimeAudioConfigParam struct {
 
 func (r RealtimeAudioConfigParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeAudioConfigParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeAudioConfigParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
 }
 
+// Leave turn detection at its default for automatic replies. For manual turns with
+// gpt-live-transcribe, set TurnDetection to
+// param.NullStruct[realtime.RealtimeAudioInputTurnDetectionUnionParam](). Send
+// input_audio_buffer.commit after each turn, then response.create to trigger a
+// reply.
 type RealtimeAudioConfigInput struct {
 	// The format of the input audio.
 	Format RealtimeAudioFormatsUnion `json:"format"`
@@ -1847,16 +1875,13 @@ type RealtimeAudioConfigInput struct {
 	// detection accuracy (reducing false positives) and model performance by improving
 	// perception of the input audio.
 	NoiseReduction RealtimeAudioConfigInputNoiseReduction `json:"noise_reduction" api:"nullable"`
-	// Configuration for input audio transcription, defaults to off and can be set to
-	// `null` to turn off once on. Input audio transcription is not native to the
-	// model, since the model consumes audio directly. Transcription runs
-	// asynchronously through
-	// [the /audio/transcriptions endpoint](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create)
-	// and should be treated as guidance of input audio content rather than precisely
-	// what the model heard. The client can optionally set the language and prompt for
-	// transcription, these offer additional guidance to the transcription service.
+	// Optional input transcription runs separately from the voice model. The
+	// transcript may differ from what the model heard. Set this field to `null` to
+	// turn transcription off. See
+	// [Realtime transcription](https://developers.openai.com/api/docs/guides/realtime-transcription)
+	// for model and language options.
 	Transcription AudioTranscription `json:"transcription"`
-	// Configuration for turn detection, ether Server VAD or Semantic VAD. This can be
+	// Configuration for turn detection, either Server VAD or Semantic VAD. This can be
 	// set to `null` to turn off, in which case the client must manually trigger model
 	// response.
 	//
@@ -1870,8 +1895,8 @@ type RealtimeAudioConfigInput struct {
 	// wait longer for the user to continue speaking. This can be useful for more
 	// natural conversations, but may have a higher latency.
 	//
-	// For `gpt-realtime-whisper` transcription sessions, turn detection must be set to
-	// `null`; VAD is not supported.
+	// For `gpt-live-transcribe` or `gpt-realtime-whisper` transcription sessions, turn
+	// detection must be set to `null`. These models do not support VAD.
 	TurnDetection RealtimeAudioInputTurnDetectionUnion `json:"turn_detection" api:"nullable"`
 	// JSON contains metadata for fields, check presence with [respjson.Field.Valid].
 	JSON struct {
@@ -1932,6 +1957,11 @@ func (r *RealtimeAudioConfigInputNoiseReduction) UnmarshalJSON(data []byte) erro
 	return apijson.UnmarshalRoot(data, r)
 }
 
+// Leave turn detection at its default for automatic replies. For manual turns with
+// gpt-live-transcribe, set TurnDetection to
+// param.NullStruct[realtime.RealtimeAudioInputTurnDetectionUnionParam](). Send
+// input_audio_buffer.commit after each turn, then response.create to trigger a
+// reply.
 type RealtimeAudioConfigInputParam struct {
 	// When you supply a `noise_reduction` object, you must set `type` to `near_field`
 	// or `far_field`. Set `noise_reduction` to `null` to turn off input audio noise
@@ -1940,7 +1970,7 @@ type RealtimeAudioConfigInputParam struct {
 	// detection accuracy (reducing false positives) and model performance by improving
 	// perception of the input audio.
 	NoiseReduction RealtimeAudioConfigInputNoiseReductionParam `json:"noise_reduction,omitzero"`
-	// Configuration for turn detection, ether Server VAD or Semantic VAD. This can be
+	// Configuration for turn detection, either Server VAD or Semantic VAD. This can be
 	// set to `null` to turn off, in which case the client must manually trigger model
 	// response.
 	//
@@ -1954,26 +1984,23 @@ type RealtimeAudioConfigInputParam struct {
 	// wait longer for the user to continue speaking. This can be useful for more
 	// natural conversations, but may have a higher latency.
 	//
-	// For `gpt-realtime-whisper` transcription sessions, turn detection must be set to
-	// `null`; VAD is not supported.
+	// For `gpt-live-transcribe` or `gpt-realtime-whisper` transcription sessions, turn
+	// detection must be set to `null`. These models do not support VAD.
 	TurnDetection RealtimeAudioInputTurnDetectionUnionParam `json:"turn_detection,omitzero"`
 	// The format of the input audio.
 	Format RealtimeAudioFormatsUnionParam `json:"format,omitzero"`
-	// Configuration for input audio transcription, defaults to off and can be set to
-	// `null` to turn off once on. Input audio transcription is not native to the
-	// model, since the model consumes audio directly. Transcription runs
-	// asynchronously through
-	// [the /audio/transcriptions endpoint](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create)
-	// and should be treated as guidance of input audio content rather than precisely
-	// what the model heard. The client can optionally set the language and prompt for
-	// transcription, these offer additional guidance to the transcription service.
+	// Optional input transcription runs separately from the voice model. The
+	// transcript may differ from what the model heard. Set this field to `null` to
+	// turn transcription off. See
+	// [Realtime transcription](https://developers.openai.com/api/docs/guides/realtime-transcription)
+	// for model and language options.
 	Transcription AudioTranscriptionParam `json:"transcription,omitzero"`
 	paramObj
 }
 
 func (r RealtimeAudioConfigInputParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeAudioConfigInputParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeAudioConfigInputParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -2001,7 +2028,7 @@ type RealtimeAudioConfigInputNoiseReductionParam struct {
 
 func (r RealtimeAudioConfigInputNoiseReductionParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeAudioConfigInputNoiseReductionParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeAudioConfigInputNoiseReductionParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -2144,7 +2171,7 @@ type RealtimeAudioConfigOutputParam struct {
 
 func (r RealtimeAudioConfigOutputParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeAudioConfigOutputParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeAudioConfigOutputParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -2180,7 +2207,7 @@ type RealtimeAudioConfigOutputVoiceIDParam struct {
 
 func (r RealtimeAudioConfigOutputVoiceIDParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeAudioConfigOutputVoiceIDParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeAudioConfigOutputVoiceIDParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -2395,7 +2422,7 @@ type RealtimeAudioFormatsAudioPCMParam struct {
 
 func (r RealtimeAudioFormatsAudioPCMParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeAudioFormatsAudioPCMParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeAudioFormatsAudioPCMParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -2421,7 +2448,7 @@ type RealtimeAudioFormatsAudioPCMUParam struct {
 
 func (r RealtimeAudioFormatsAudioPCMUParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeAudioFormatsAudioPCMUParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeAudioFormatsAudioPCMUParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -2444,7 +2471,7 @@ type RealtimeAudioFormatsAudioPCMAParam struct {
 
 func (r RealtimeAudioFormatsAudioPCMAParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeAudioFormatsAudioPCMAParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeAudioFormatsAudioPCMAParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -2778,7 +2805,7 @@ type RealtimeAudioInputTurnDetectionServerVadParam struct {
 
 func (r RealtimeAudioInputTurnDetectionServerVadParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeAudioInputTurnDetectionServerVadParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeAudioInputTurnDetectionServerVadParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -2812,7 +2839,7 @@ type RealtimeAudioInputTurnDetectionSemanticVadParam struct {
 
 func (r RealtimeAudioInputTurnDetectionSemanticVadParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeAudioInputTurnDetectionSemanticVadParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeAudioInputTurnDetectionSemanticVadParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -3203,7 +3230,7 @@ type RealtimeConversationItemAssistantMessageParam struct {
 
 func (r RealtimeConversationItemAssistantMessageParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeConversationItemAssistantMessageParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeConversationItemAssistantMessageParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -3229,7 +3256,7 @@ type RealtimeConversationItemAssistantMessageContentParam struct {
 
 func (r RealtimeConversationItemAssistantMessageContentParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeConversationItemAssistantMessageContentParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeConversationItemAssistantMessageContentParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -3345,7 +3372,7 @@ type RealtimeConversationItemFunctionCallParam struct {
 
 func (r RealtimeConversationItemFunctionCallParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeConversationItemFunctionCallParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeConversationItemFunctionCallParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -3449,7 +3476,7 @@ type RealtimeConversationItemFunctionCallOutputParam struct {
 
 func (r RealtimeConversationItemFunctionCallOutputParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeConversationItemFunctionCallOutputParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeConversationItemFunctionCallOutputParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -3584,7 +3611,7 @@ type RealtimeConversationItemSystemMessageParam struct {
 
 func (r RealtimeConversationItemSystemMessageParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeConversationItemSystemMessageParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeConversationItemSystemMessageParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -3602,7 +3629,7 @@ type RealtimeConversationItemSystemMessageContentParam struct {
 
 func (r RealtimeConversationItemSystemMessageContentParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeConversationItemSystemMessageContentParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeConversationItemSystemMessageContentParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -3753,7 +3780,7 @@ type RealtimeConversationItemUserMessageParam struct {
 
 func (r RealtimeConversationItemUserMessageParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeConversationItemUserMessageParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeConversationItemUserMessageParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -3787,7 +3814,7 @@ type RealtimeConversationItemUserMessageContentParam struct {
 
 func (r RealtimeConversationItemUserMessageContentParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeConversationItemUserMessageContentParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeConversationItemUserMessageContentParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -3920,7 +3947,7 @@ type RealtimeFunctionToolParam struct {
 
 func (r RealtimeFunctionToolParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeFunctionToolParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeFunctionToolParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -3988,7 +4015,7 @@ type RealtimeMcpApprovalRequestParam struct {
 
 func (r RealtimeMcpApprovalRequestParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeMcpApprovalRequestParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeMcpApprovalRequestParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -4056,7 +4083,7 @@ type RealtimeMcpApprovalResponseParam struct {
 
 func (r RealtimeMcpApprovalResponseParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeMcpApprovalResponseParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeMcpApprovalResponseParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -4144,7 +4171,7 @@ type RealtimeMcpListToolsParam struct {
 
 func (r RealtimeMcpListToolsParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeMcpListToolsParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeMcpListToolsParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -4167,7 +4194,7 @@ type RealtimeMcpListToolsToolParam struct {
 
 func (r RealtimeMcpListToolsToolParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeMcpListToolsToolParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeMcpListToolsToolParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -4214,7 +4241,7 @@ type RealtimeMcpProtocolErrorParam struct {
 
 func (r RealtimeMcpProtocolErrorParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeMcpProtocolErrorParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeMcpProtocolErrorParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -4334,7 +4361,7 @@ type RealtimeMcpToolCallParam struct {
 
 func (r RealtimeMcpToolCallParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeMcpToolCallParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeMcpToolCallParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -4439,7 +4466,7 @@ type RealtimeMcpToolExecutionErrorParam struct {
 
 func (r RealtimeMcpToolExecutionErrorParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeMcpToolExecutionErrorParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeMcpToolExecutionErrorParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -4485,16 +4512,16 @@ type RealtimeMcphttpErrorParam struct {
 
 func (r RealtimeMcphttpErrorParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeMcphttpErrorParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeMcphttpErrorParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
 }
 
-// Configuration for reasoning-capable Realtime models such as `gpt-realtime-2`.
+// Configuration for reasoning-capable Realtime models such as `gpt-realtime-2.1`.
 type RealtimeReasoning struct {
 	// Constrains effort on reasoning for reasoning-capable Realtime models such as
-	// `gpt-realtime-2`.
+	// `gpt-realtime-2.1`.
 	//
 	// Any of "minimal", "low", "medium", "high", "xhigh".
 	Effort RealtimeReasoningEffort `json:"effort"`
@@ -4521,10 +4548,10 @@ func (r RealtimeReasoning) ToParam() RealtimeReasoningParam {
 	return param.Override[RealtimeReasoningParam](json.RawMessage(r.RawJSON()))
 }
 
-// Configuration for reasoning-capable Realtime models such as `gpt-realtime-2`.
+// Configuration for reasoning-capable Realtime models such as `gpt-realtime-2.1`.
 type RealtimeReasoningParam struct {
 	// Constrains effort on reasoning for reasoning-capable Realtime models such as
-	// `gpt-realtime-2`.
+	// `gpt-realtime-2.1`.
 	//
 	// Any of "minimal", "low", "medium", "high", "xhigh".
 	Effort RealtimeReasoningEffort `json:"effort,omitzero"`
@@ -4533,14 +4560,14 @@ type RealtimeReasoningParam struct {
 
 func (r RealtimeReasoningParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeReasoningParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeReasoningParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
 }
 
 // Constrains effort on reasoning for reasoning-capable Realtime models such as
-// `gpt-realtime-2`.
+// `gpt-realtime-2.1`.
 type RealtimeReasoningEffort string
 
 const (
@@ -4726,7 +4753,7 @@ type RealtimeResponseCreateAudioOutputParam struct {
 
 func (r RealtimeResponseCreateAudioOutputParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeResponseCreateAudioOutputParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeResponseCreateAudioOutputParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -4748,7 +4775,7 @@ type RealtimeResponseCreateAudioOutputOutputParam struct {
 
 func (r RealtimeResponseCreateAudioOutputOutputParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeResponseCreateAudioOutputOutputParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeResponseCreateAudioOutputOutputParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -4799,7 +4826,7 @@ type RealtimeResponseCreateAudioOutputOutputVoiceIDParam struct {
 
 func (r RealtimeResponseCreateAudioOutputOutputVoiceIDParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeResponseCreateAudioOutputOutputVoiceIDParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeResponseCreateAudioOutputOutputVoiceIDParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -4873,7 +4900,7 @@ type RealtimeResponseCreateMcpToolParam struct {
 
 func (r RealtimeResponseCreateMcpToolParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeResponseCreateMcpToolParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeResponseCreateMcpToolParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -4909,7 +4936,7 @@ type RealtimeResponseCreateMcpToolAllowedToolsMcpToolFilterParam struct {
 
 func (r RealtimeResponseCreateMcpToolAllowedToolsMcpToolFilterParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeResponseCreateMcpToolAllowedToolsMcpToolFilterParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeResponseCreateMcpToolAllowedToolsMcpToolFilterParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -4977,7 +5004,7 @@ type RealtimeResponseCreateMcpToolRequireApprovalMcpToolApprovalFilterParam stru
 
 func (r RealtimeResponseCreateMcpToolRequireApprovalMcpToolApprovalFilterParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeResponseCreateMcpToolRequireApprovalMcpToolApprovalFilterParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeResponseCreateMcpToolRequireApprovalMcpToolApprovalFilterParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -4997,7 +5024,7 @@ type RealtimeResponseCreateMcpToolRequireApprovalMcpToolApprovalFilterAlwaysPara
 
 func (r RealtimeResponseCreateMcpToolRequireApprovalMcpToolApprovalFilterAlwaysParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeResponseCreateMcpToolRequireApprovalMcpToolApprovalFilterAlwaysParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeResponseCreateMcpToolRequireApprovalMcpToolApprovalFilterAlwaysParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -5017,7 +5044,7 @@ type RealtimeResponseCreateMcpToolRequireApprovalMcpToolApprovalFilterNeverParam
 
 func (r RealtimeResponseCreateMcpToolRequireApprovalMcpToolApprovalFilterNeverParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeResponseCreateMcpToolRequireApprovalMcpToolApprovalFilterNeverParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeResponseCreateMcpToolRequireApprovalMcpToolApprovalFilterNeverParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -5046,7 +5073,7 @@ type RealtimeResponseCreateParams struct {
 	// `session.created` event at the start of the session.
 	Instructions param.Opt[string] `json:"instructions,omitzero"`
 	// Whether the model may call multiple tools in parallel. Only supported by
-	// reasoning Realtime models such as `gpt-realtime-2`.
+	// reasoning Realtime models such as `gpt-realtime-2.1`.
 	ParallelToolCalls param.Opt[bool] `json:"parallel_tool_calls,omitzero"`
 	// Set of 16 key-value pairs that can be attached to an object. This can be useful
 	// for storing additional information about the object in a structured format.
@@ -5087,7 +5114,7 @@ type RealtimeResponseCreateParams struct {
 	//
 	// Any of "text", "audio".
 	OutputModalities []string `json:"output_modalities,omitzero"`
-	// Configuration for reasoning-capable Realtime models such as `gpt-realtime-2`.
+	// Configuration for reasoning-capable Realtime models such as `gpt-realtime-2.1`.
 	Reasoning RealtimeReasoningParam `json:"reasoning,omitzero"`
 	// How the model chooses tools. Provide one of the string modes or force a specific
 	// function/MCP tool.
@@ -5099,7 +5126,7 @@ type RealtimeResponseCreateParams struct {
 
 func (r RealtimeResponseCreateParams) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeResponseCreateParams
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeResponseCreateParams) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -6380,7 +6407,7 @@ type RealtimeSessionCreateRequest struct {
 	// Additional fields to include in server outputs.
 	//
 	// `item.input_audio_transcription.logprobs`: Include logprobs for input audio
-	// transcription.
+	// transcription on supported models. Omit this option with `gpt-live-transcribe`.
 	//
 	// Any of "item.input_audio_transcription.logprobs".
 	Include []string `json:"include"`
@@ -6410,7 +6437,7 @@ type RealtimeSessionCreateRequest struct {
 	// Any of "text", "audio".
 	OutputModalities []string `json:"output_modalities"`
 	// Whether the model may call multiple tools in parallel. Only supported by
-	// reasoning Realtime models such as `gpt-realtime-2`.
+	// reasoning Realtime models such as `gpt-realtime-2.1`.
 	ParallelToolCalls bool `json:"parallel_tool_calls"`
 	// Reference to a prompt template and its variables.
 	//
@@ -6420,7 +6447,7 @@ type RealtimeSessionCreateRequest struct {
 	//
 	// Deprecated: deprecated
 	Prompt responses.ResponsePrompt `json:"prompt" api:"nullable"`
-	// Configuration for reasoning-capable Realtime models such as `gpt-realtime-2`.
+	// Configuration for reasoning-capable Realtime models such as `gpt-realtime-2.1`.
 	Reasoning RealtimeReasoning `json:"reasoning"`
 	// How the model chooses tools. Provide one of the string modes or force a specific
 	// function/MCP tool.
@@ -6535,25 +6562,49 @@ const (
 	// Deprecated: Announced shutdown date: 2027-01-20. See
 	// https://developers.openai.com/api/docs/deprecations for details and recommended
 	// replacements.
-	RealtimeSessionCreateRequestModelGPTRealtime        RealtimeSessionCreateRequestModel = "gpt-realtime"
-	RealtimeSessionCreateRequestModelGPTRealtime1_5     RealtimeSessionCreateRequestModel = "gpt-realtime-1.5"
+	RealtimeSessionCreateRequestModelGPTRealtime    RealtimeSessionCreateRequestModel = "gpt-realtime"
+	RealtimeSessionCreateRequestModelGPTRealtime1_5 RealtimeSessionCreateRequestModel = "gpt-realtime-1.5"
+	// Deprecated: Announced shutdown date: 2027-06-01. See
+	// https://developers.openai.com/api/docs/deprecations for details and recommended
+	// replacements.
 	RealtimeSessionCreateRequestModelGPTRealtime2       RealtimeSessionCreateRequestModel = "gpt-realtime-2"
 	RealtimeSessionCreateRequestModelGPTRealtime2_1     RealtimeSessionCreateRequestModel = "gpt-realtime-2.1"
 	RealtimeSessionCreateRequestModelGPTRealtime2_1Mini RealtimeSessionCreateRequestModel = "gpt-realtime-2.1-mini"
 	// Deprecated: Announced shutdown date: 2027-01-20. See
 	// https://developers.openai.com/api/docs/deprecations for details and recommended
 	// replacements.
-	RealtimeSessionCreateRequestModelGPTRealtime2025_08_28              RealtimeSessionCreateRequestModel = "gpt-realtime-2025-08-28"
-	RealtimeSessionCreateRequestModelGPT4oRealtimePreview               RealtimeSessionCreateRequestModel = "gpt-4o-realtime-preview"
-	RealtimeSessionCreateRequestModelGPT4oRealtimePreview2024_10_01     RealtimeSessionCreateRequestModel = "gpt-4o-realtime-preview-2024-10-01"
-	RealtimeSessionCreateRequestModelGPT4oRealtimePreview2024_12_17     RealtimeSessionCreateRequestModel = "gpt-4o-realtime-preview-2024-12-17"
-	RealtimeSessionCreateRequestModelGPT4oRealtimePreview2025_06_03     RealtimeSessionCreateRequestModel = "gpt-4o-realtime-preview-2025-06-03"
-	RealtimeSessionCreateRequestModelGPT4oMiniRealtimePreview           RealtimeSessionCreateRequestModel = "gpt-4o-mini-realtime-preview"
+	RealtimeSessionCreateRequestModelGPTRealtime2025_08_28 RealtimeSessionCreateRequestModel = "gpt-realtime-2025-08-28"
+	// Deprecated: Announced shutdown date: 2026-05-07. See
+	// https://developers.openai.com/api/docs/deprecations for details and recommended
+	// replacements.
+	RealtimeSessionCreateRequestModelGPT4oRealtimePreview RealtimeSessionCreateRequestModel = "gpt-4o-realtime-preview"
+	// Deprecated: Announced shutdown date: 2025-10-10. See
+	// https://developers.openai.com/api/docs/deprecations for details and recommended
+	// replacements.
+	RealtimeSessionCreateRequestModelGPT4oRealtimePreview2024_10_01 RealtimeSessionCreateRequestModel = "gpt-4o-realtime-preview-2024-10-01"
+	// Deprecated: Announced shutdown date: 2026-05-07. See
+	// https://developers.openai.com/api/docs/deprecations for details and recommended
+	// replacements.
+	RealtimeSessionCreateRequestModelGPT4oRealtimePreview2024_12_17 RealtimeSessionCreateRequestModel = "gpt-4o-realtime-preview-2024-12-17"
+	// Deprecated: Announced shutdown date: 2026-05-07. See
+	// https://developers.openai.com/api/docs/deprecations for details and recommended
+	// replacements.
+	RealtimeSessionCreateRequestModelGPT4oRealtimePreview2025_06_03 RealtimeSessionCreateRequestModel = "gpt-4o-realtime-preview-2025-06-03"
+	// Deprecated: Announced shutdown date: 2026-05-07. See
+	// https://developers.openai.com/api/docs/deprecations for details and recommended
+	// replacements.
+	RealtimeSessionCreateRequestModelGPT4oMiniRealtimePreview RealtimeSessionCreateRequestModel = "gpt-4o-mini-realtime-preview"
+	// Deprecated: Announced shutdown date: 2026-05-07. See
+	// https://developers.openai.com/api/docs/deprecations for details and recommended
+	// replacements.
 	RealtimeSessionCreateRequestModelGPT4oMiniRealtimePreview2024_12_17 RealtimeSessionCreateRequestModel = "gpt-4o-mini-realtime-preview-2024-12-17"
 	// Deprecated: Announced shutdown date: 2027-01-20. See
 	// https://developers.openai.com/api/docs/deprecations for details and recommended
 	// replacements.
-	RealtimeSessionCreateRequestModelGPTRealtimeMini           RealtimeSessionCreateRequestModel = "gpt-realtime-mini"
+	RealtimeSessionCreateRequestModelGPTRealtimeMini RealtimeSessionCreateRequestModel = "gpt-realtime-mini"
+	// Deprecated: Announced shutdown date: 2026-07-23. See
+	// https://developers.openai.com/api/docs/deprecations for details and recommended
+	// replacements.
 	RealtimeSessionCreateRequestModelGPTRealtimeMini2025_10_06 RealtimeSessionCreateRequestModel = "gpt-realtime-mini-2025-10-06"
 	// Deprecated: Announced shutdown date: 2027-01-20. See
 	// https://developers.openai.com/api/docs/deprecations for details and recommended
@@ -6563,7 +6614,10 @@ const (
 	// Deprecated: Announced shutdown date: 2027-01-20. See
 	// https://developers.openai.com/api/docs/deprecations for details and recommended
 	// replacements.
-	RealtimeSessionCreateRequestModelGPTAudioMini           RealtimeSessionCreateRequestModel = "gpt-audio-mini"
+	RealtimeSessionCreateRequestModelGPTAudioMini RealtimeSessionCreateRequestModel = "gpt-audio-mini"
+	// Deprecated: Announced shutdown date: 2026-07-23. See
+	// https://developers.openai.com/api/docs/deprecations for details and recommended
+	// replacements.
 	RealtimeSessionCreateRequestModelGPTAudioMini2025_10_06 RealtimeSessionCreateRequestModel = "gpt-audio-mini-2025-10-06"
 	// Deprecated: Announced shutdown date: 2027-01-20. See
 	// https://developers.openai.com/api/docs/deprecations for details and recommended
@@ -6588,7 +6642,7 @@ type RealtimeSessionCreateRequestParam struct {
 	// session.
 	Instructions param.Opt[string] `json:"instructions,omitzero"`
 	// Whether the model may call multiple tools in parallel. Only supported by
-	// reasoning Realtime models such as `gpt-realtime-2`.
+	// reasoning Realtime models such as `gpt-realtime-2.1`.
 	ParallelToolCalls param.Opt[bool] `json:"parallel_tool_calls,omitzero"`
 	// Reference to a prompt template and its variables.
 	//
@@ -6611,7 +6665,7 @@ type RealtimeSessionCreateRequestParam struct {
 	// Additional fields to include in server outputs.
 	//
 	// `item.input_audio_transcription.logprobs`: Include logprobs for input audio
-	// transcription.
+	// transcription on supported models. Omit this option with `gpt-live-transcribe`.
 	//
 	// Any of "item.input_audio_transcription.logprobs".
 	Include []string `json:"include,omitzero"`
@@ -6628,7 +6682,7 @@ type RealtimeSessionCreateRequestParam struct {
 	//
 	// Any of "text", "audio".
 	OutputModalities []string `json:"output_modalities,omitzero"`
-	// Configuration for reasoning-capable Realtime models such as `gpt-realtime-2`.
+	// Configuration for reasoning-capable Realtime models such as `gpt-realtime-2.1`.
 	Reasoning RealtimeReasoningParam `json:"reasoning,omitzero"`
 	// How the model chooses tools. Provide one of the string modes or force a specific
 	// function/MCP tool.
@@ -6663,7 +6717,7 @@ type RealtimeSessionCreateRequestParam struct {
 
 func (r RealtimeSessionCreateRequestParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeSessionCreateRequestParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeSessionCreateRequestParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -7342,7 +7396,7 @@ type RealtimeToolsConfigUnionMcpParam struct {
 
 func (r RealtimeToolsConfigUnionMcpParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeToolsConfigUnionMcpParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeToolsConfigUnionMcpParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -7384,7 +7438,7 @@ type RealtimeToolsConfigUnionMcpAllowedToolsMcpToolFilterParam struct {
 
 func (r RealtimeToolsConfigUnionMcpAllowedToolsMcpToolFilterParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeToolsConfigUnionMcpAllowedToolsMcpToolFilterParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeToolsConfigUnionMcpAllowedToolsMcpToolFilterParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -7420,7 +7474,7 @@ type RealtimeToolsConfigUnionMcpRequireApprovalMcpToolApprovalFilterParam struct
 
 func (r RealtimeToolsConfigUnionMcpRequireApprovalMcpToolApprovalFilterParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeToolsConfigUnionMcpRequireApprovalMcpToolApprovalFilterParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeToolsConfigUnionMcpRequireApprovalMcpToolApprovalFilterParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -7440,7 +7494,7 @@ type RealtimeToolsConfigUnionMcpRequireApprovalMcpToolApprovalFilterAlwaysParam 
 
 func (r RealtimeToolsConfigUnionMcpRequireApprovalMcpToolApprovalFilterAlwaysParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeToolsConfigUnionMcpRequireApprovalMcpToolApprovalFilterAlwaysParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeToolsConfigUnionMcpRequireApprovalMcpToolApprovalFilterAlwaysParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -7460,7 +7514,7 @@ type RealtimeToolsConfigUnionMcpRequireApprovalMcpToolApprovalFilterNeverParam s
 
 func (r RealtimeToolsConfigUnionMcpRequireApprovalMcpToolApprovalFilterNeverParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeToolsConfigUnionMcpRequireApprovalMcpToolApprovalFilterNeverParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeToolsConfigUnionMcpRequireApprovalMcpToolApprovalFilterNeverParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -7576,7 +7630,7 @@ type RealtimeTracingConfigTracingConfigurationParam struct {
 
 func (r RealtimeTracingConfigTracingConfigurationParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTracingConfigTracingConfigurationParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTracingConfigTracingConfigurationParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -7617,7 +7671,7 @@ type RealtimeTranscriptionSessionAudioParam struct {
 
 func (r RealtimeTranscriptionSessionAudioParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranscriptionSessionAudioParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranscriptionSessionAudioParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -7632,16 +7686,13 @@ type RealtimeTranscriptionSessionAudioInput struct {
 	// detection accuracy (reducing false positives) and model performance by improving
 	// perception of the input audio.
 	NoiseReduction RealtimeTranscriptionSessionAudioInputNoiseReduction `json:"noise_reduction" api:"nullable"`
-	// Configuration for input audio transcription, defaults to off and can be set to
-	// `null` to turn off once on. Input audio transcription is not native to the
-	// model, since the model consumes audio directly. Transcription runs
-	// asynchronously through
-	// [the /audio/transcriptions endpoint](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create)
-	// and should be treated as guidance of input audio content rather than precisely
-	// what the model heard. The client can optionally set the language and prompt for
-	// transcription, these offer additional guidance to the transcription service.
+	// Configure
+	// [live transcription](https://developers.openai.com/api/docs/guides/realtime-transcription)
+	// with `gpt-live-transcribe`. Use `languages` for expected languages and `prompt`
+	// or `keywords` for context. For transcription after a committed audio turn over
+	// WebSocket, use `gpt-transcribe`.
 	Transcription AudioTranscription `json:"transcription"`
-	// Configuration for turn detection, ether Server VAD or Semantic VAD. This can be
+	// Configuration for turn detection, either Server VAD or Semantic VAD. This can be
 	// set to `null` to turn off, in which case the client must manually trigger model
 	// response.
 	//
@@ -7655,8 +7706,8 @@ type RealtimeTranscriptionSessionAudioInput struct {
 	// wait longer for the user to continue speaking. This can be useful for more
 	// natural conversations, but may have a higher latency.
 	//
-	// For `gpt-realtime-whisper` transcription sessions, turn detection must be set to
-	// `null`; VAD is not supported.
+	// For `gpt-live-transcribe` or `gpt-realtime-whisper` transcription sessions, turn
+	// detection must be set to `null`. These models do not support VAD.
 	TurnDetection RealtimeTranscriptionSessionAudioInputTurnDetectionUnion `json:"turn_detection" api:"nullable"`
 	// JSON contains metadata for fields, check presence with [respjson.Field.Valid].
 	JSON struct {
@@ -7723,7 +7774,7 @@ type RealtimeTranscriptionSessionAudioInputParam struct {
 	// detection accuracy (reducing false positives) and model performance by improving
 	// perception of the input audio.
 	NoiseReduction RealtimeTranscriptionSessionAudioInputNoiseReductionParam `json:"noise_reduction,omitzero"`
-	// Configuration for turn detection, ether Server VAD or Semantic VAD. This can be
+	// Configuration for turn detection, either Server VAD or Semantic VAD. This can be
 	// set to `null` to turn off, in which case the client must manually trigger model
 	// response.
 	//
@@ -7737,26 +7788,23 @@ type RealtimeTranscriptionSessionAudioInputParam struct {
 	// wait longer for the user to continue speaking. This can be useful for more
 	// natural conversations, but may have a higher latency.
 	//
-	// For `gpt-realtime-whisper` transcription sessions, turn detection must be set to
-	// `null`; VAD is not supported.
+	// For `gpt-live-transcribe` or `gpt-realtime-whisper` transcription sessions, turn
+	// detection must be set to `null`. These models do not support VAD.
 	TurnDetection RealtimeTranscriptionSessionAudioInputTurnDetectionUnionParam `json:"turn_detection,omitzero"`
 	// The PCM audio format. Only a 24kHz sample rate is supported.
 	Format RealtimeAudioFormatsUnionParam `json:"format,omitzero"`
-	// Configuration for input audio transcription, defaults to off and can be set to
-	// `null` to turn off once on. Input audio transcription is not native to the
-	// model, since the model consumes audio directly. Transcription runs
-	// asynchronously through
-	// [the /audio/transcriptions endpoint](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create)
-	// and should be treated as guidance of input audio content rather than precisely
-	// what the model heard. The client can optionally set the language and prompt for
-	// transcription, these offer additional guidance to the transcription service.
+	// Configure
+	// [live transcription](https://developers.openai.com/api/docs/guides/realtime-transcription)
+	// with `gpt-live-transcribe`. Use `languages` for expected languages and `prompt`
+	// or `keywords` for context. For transcription after a committed audio turn over
+	// WebSocket, use `gpt-transcribe`.
 	Transcription AudioTranscriptionParam `json:"transcription,omitzero"`
 	paramObj
 }
 
 func (r RealtimeTranscriptionSessionAudioInputParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranscriptionSessionAudioInputParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranscriptionSessionAudioInputParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -7783,7 +7831,7 @@ type RealtimeTranscriptionSessionAudioInputNoiseReductionParam struct {
 
 func (r RealtimeTranscriptionSessionAudioInputNoiseReductionParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranscriptionSessionAudioInputNoiseReductionParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranscriptionSessionAudioInputNoiseReductionParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -8119,7 +8167,7 @@ type RealtimeTranscriptionSessionAudioInputTurnDetectionServerVadParam struct {
 
 func (r RealtimeTranscriptionSessionAudioInputTurnDetectionServerVadParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranscriptionSessionAudioInputTurnDetectionServerVadParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranscriptionSessionAudioInputTurnDetectionServerVadParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -8153,7 +8201,7 @@ type RealtimeTranscriptionSessionAudioInputTurnDetectionSemanticVadParam struct 
 
 func (r RealtimeTranscriptionSessionAudioInputTurnDetectionSemanticVadParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranscriptionSessionAudioInputTurnDetectionSemanticVadParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranscriptionSessionAudioInputTurnDetectionSemanticVadParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -8175,7 +8223,7 @@ type RealtimeTranscriptionSessionCreateRequest struct {
 	// Additional fields to include in server outputs.
 	//
 	// `item.input_audio_transcription.logprobs`: Include logprobs for input audio
-	// transcription.
+	// transcription on supported models. Omit this option with `gpt-live-transcribe`.
 	//
 	// Any of "item.input_audio_transcription.logprobs".
 	Include []string `json:"include"`
@@ -8214,7 +8262,7 @@ type RealtimeTranscriptionSessionCreateRequestParam struct {
 	// Additional fields to include in server outputs.
 	//
 	// `item.input_audio_transcription.logprobs`: Include logprobs for input audio
-	// transcription.
+	// transcription on supported models. Omit this option with `gpt-live-transcribe`.
 	//
 	// Any of "item.input_audio_transcription.logprobs".
 	Include []string `json:"include,omitzero"`
@@ -8228,7 +8276,7 @@ type RealtimeTranscriptionSessionCreateRequestParam struct {
 
 func (r RealtimeTranscriptionSessionCreateRequestParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranscriptionSessionCreateRequestParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranscriptionSessionCreateRequestParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -8329,7 +8377,7 @@ type RealtimeTranslationClientSecretCreateRequestParam struct {
 
 func (r RealtimeTranslationClientSecretCreateRequestParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationClientSecretCreateRequestParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationClientSecretCreateRequestParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -8355,7 +8403,7 @@ type RealtimeTranslationClientSecretCreateRequestExpiresAfterParam struct {
 
 func (r RealtimeTranslationClientSecretCreateRequestExpiresAfterParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationClientSecretCreateRequestExpiresAfterParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationClientSecretCreateRequestExpiresAfterParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -8426,7 +8474,7 @@ type RealtimeTranslationInputAudioBufferAppendEventParam struct {
 
 func (r RealtimeTranslationInputAudioBufferAppendEventParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationInputAudioBufferAppendEventParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationInputAudioBufferAppendEventParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -8882,7 +8930,7 @@ type RealtimeTranslationSessionCloseEventParam struct {
 
 func (r RealtimeTranslationSessionCloseEventParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationSessionCloseEventParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationSessionCloseEventParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -8923,7 +8971,7 @@ type RealtimeTranslationSessionCreateRequestParam struct {
 
 func (r RealtimeTranslationSessionCreateRequestParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationSessionCreateRequestParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationSessionCreateRequestParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -8938,7 +8986,7 @@ type RealtimeTranslationSessionCreateRequestAudioParam struct {
 
 func (r RealtimeTranslationSessionCreateRequestAudioParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationSessionCreateRequestAudioParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationSessionCreateRequestAudioParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -8956,7 +9004,7 @@ type RealtimeTranslationSessionCreateRequestAudioInputParam struct {
 
 func (r RealtimeTranslationSessionCreateRequestAudioInputParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationSessionCreateRequestAudioInputParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationSessionCreateRequestAudioInputParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -8981,7 +9029,7 @@ type RealtimeTranslationSessionCreateRequestAudioInputNoiseReductionParam struct
 
 func (r RealtimeTranslationSessionCreateRequestAudioInputNoiseReductionParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationSessionCreateRequestAudioInputNoiseReductionParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationSessionCreateRequestAudioInputNoiseReductionParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -9000,7 +9048,7 @@ type RealtimeTranslationSessionCreateRequestAudioInputTranscriptionParam struct 
 
 func (r RealtimeTranslationSessionCreateRequestAudioInputTranscriptionParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationSessionCreateRequestAudioInputTranscriptionParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationSessionCreateRequestAudioInputTranscriptionParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -9014,7 +9062,7 @@ type RealtimeTranslationSessionCreateRequestAudioOutputParam struct {
 
 func (r RealtimeTranslationSessionCreateRequestAudioOutputParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationSessionCreateRequestAudioOutputParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationSessionCreateRequestAudioOutputParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -9066,7 +9114,7 @@ type RealtimeTranslationSessionUpdateEventParam struct {
 
 func (r RealtimeTranslationSessionUpdateEventParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationSessionUpdateEventParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationSessionUpdateEventParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -9081,7 +9129,7 @@ type RealtimeTranslationSessionUpdateRequestParam struct {
 
 func (r RealtimeTranslationSessionUpdateRequestParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationSessionUpdateRequestParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationSessionUpdateRequestParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -9096,7 +9144,7 @@ type RealtimeTranslationSessionUpdateRequestAudioParam struct {
 
 func (r RealtimeTranslationSessionUpdateRequestAudioParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationSessionUpdateRequestAudioParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationSessionUpdateRequestAudioParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -9114,7 +9162,7 @@ type RealtimeTranslationSessionUpdateRequestAudioInputParam struct {
 
 func (r RealtimeTranslationSessionUpdateRequestAudioInputParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationSessionUpdateRequestAudioInputParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationSessionUpdateRequestAudioInputParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -9139,7 +9187,7 @@ type RealtimeTranslationSessionUpdateRequestAudioInputNoiseReductionParam struct
 
 func (r RealtimeTranslationSessionUpdateRequestAudioInputNoiseReductionParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationSessionUpdateRequestAudioInputNoiseReductionParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationSessionUpdateRequestAudioInputNoiseReductionParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -9158,7 +9206,7 @@ type RealtimeTranslationSessionUpdateRequestAudioInputTranscriptionParam struct 
 
 func (r RealtimeTranslationSessionUpdateRequestAudioInputTranscriptionParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationSessionUpdateRequestAudioInputTranscriptionParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationSessionUpdateRequestAudioInputTranscriptionParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -9172,7 +9220,7 @@ type RealtimeTranslationSessionUpdateRequestAudioOutputParam struct {
 
 func (r RealtimeTranslationSessionUpdateRequestAudioOutputParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTranslationSessionUpdateRequestAudioOutputParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTranslationSessionUpdateRequestAudioOutputParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -9374,7 +9422,7 @@ type RealtimeTruncationRetentionRatioParam struct {
 
 func (r RealtimeTruncationRetentionRatioParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTruncationRetentionRatioParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTruncationRetentionRatioParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -9394,7 +9442,7 @@ type RealtimeTruncationRetentionRatioTokenLimitsParam struct {
 
 func (r RealtimeTruncationRetentionRatioTokenLimitsParam) MarshalJSON() (data []byte, err error) {
 	type shadow RealtimeTruncationRetentionRatioTokenLimitsParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *RealtimeTruncationRetentionRatioTokenLimitsParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -9566,7 +9614,7 @@ type ResponseCancelEventParam struct {
 
 func (r ResponseCancelEventParam) MarshalJSON() (data []byte, err error) {
 	type shadow ResponseCancelEventParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *ResponseCancelEventParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -9746,7 +9794,7 @@ type ResponseCreateEventParam struct {
 
 func (r ResponseCreateEventParam) MarshalJSON() (data []byte, err error) {
 	type shadow ResponseCreateEventParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *ResponseCreateEventParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -10232,10 +10280,12 @@ func (r *SessionCreatedEventSessionUnion) UnmarshalJSON(data []byte) error {
 // can be updated only if there have been no other audio outputs yet.
 //
 // When the server receives a `session.update`, it will respond with a
-// `session.updated` event showing the full, effective configuration. Only the
-// fields that are present in the `session.update` are updated. To clear a field
-// like `instructions`, pass an empty string. To clear a field like `tools`, pass
-// an empty array. To clear a field like `turn_detection`, pass `null`.
+// `session.updated` event showing the full, effective configuration. Omitted
+// fields generally keep their current values. Switching a transcription session to
+// `gpt-live-transcribe` disables voice activity detection even if you omit
+// `audio.input.turn_detection`. To clear a field like `instructions`, pass an
+// empty string. To clear a field like `tools`, pass an empty array. To clear a
+// field like `turn_detection`, pass `null`.
 //
 // To turn off input audio noise reduction, send this Realtime event:
 //
@@ -10251,6 +10301,26 @@ func (r *SessionCreatedEventSessionUnion) UnmarshalJSON(data []byte) error {
 // For a transcription session, use `"type":"transcription"` inside `session`.
 // Omitting `audio.input.noise_reduction` from an update leaves its current setting
 // unchanged.
+//
+// This event sets an English language hint for live transcription and disables
+// voice activity detection.
+//
+// ```json
+// {
+//
+//	"type": "session.update",
+//	"session": {
+//	  "type": "transcription",
+//	  "audio": {
+//	    "input": {
+//	      "transcription": { "model": "gpt-live-transcribe", "languages": ["en"] },
+//	      "turn_detection": null
+//	    }
+//	  }
+//	}
+//
+// }
+// ```
 //
 // The properties Session, Type are required.
 type SessionUpdateEventParam struct {
@@ -10271,7 +10341,7 @@ type SessionUpdateEventParam struct {
 
 func (r SessionUpdateEventParam) MarshalJSON() (data []byte, err error) {
 	type shadow SessionUpdateEventParam
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *SessionUpdateEventParam) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)

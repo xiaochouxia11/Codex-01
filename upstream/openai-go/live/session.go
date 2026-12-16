@@ -198,7 +198,7 @@ type SessionAcceptParams struct {
 
 func (r SessionAcceptParams) MarshalJSON() (data []byte, err error) {
 	type shadow SessionAcceptParams
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *SessionAcceptParams) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -251,7 +251,7 @@ type SessionAcceptParamsSession struct {
 
 func (r SessionAcceptParamsSession) MarshalJSON() (data []byte, err error) {
 	type shadow SessionAcceptParamsSession
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *SessionAcceptParamsSession) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -260,6 +260,9 @@ func (r *SessionAcceptParamsSession) UnmarshalJSON(data []byte) error {
 type SessionAcceptParamsSessionModel string
 
 const (
+	// Deprecated: Announced shutdown date: 2027-06-01. See
+	// https://developers.openai.com/api/docs/deprecations for details and recommended
+	// replacements.
 	SessionAcceptParamsSessionModelGPTLive1   SessionAcceptParamsSessionModel = "gpt-live-1"
 	SessionAcceptParamsSessionModelGPTLive1_1 SessionAcceptParamsSessionModel = "gpt-live-1.1"
 )
@@ -276,7 +279,7 @@ type SessionAcceptParamsSessionAudio struct {
 
 func (r SessionAcceptParamsSessionAudio) MarshalJSON() (data []byte, err error) {
 	type shadow SessionAcceptParamsSessionAudio
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *SessionAcceptParamsSessionAudio) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -293,7 +296,7 @@ type SessionAcceptParamsSessionAudioOutput struct {
 
 func (r SessionAcceptParamsSessionAudioOutput) MarshalJSON() (data []byte, err error) {
 	type shadow SessionAcceptParamsSessionAudioOutput
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *SessionAcceptParamsSessionAudioOutput) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -406,7 +409,7 @@ type SessionAcceptParamsSessionDelegationResponses struct {
 
 func (r SessionAcceptParamsSessionDelegationResponses) MarshalJSON() (data []byte, err error) {
 	type shadow SessionAcceptParamsSessionDelegationResponses
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *SessionAcceptParamsSessionDelegationResponses) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -428,7 +431,7 @@ type SessionAcceptParamsSessionDelegationDecisions struct {
 
 func (r SessionAcceptParamsSessionDelegationDecisions) MarshalJSON() (data []byte, err error) {
 	type shadow SessionAcceptParamsSessionDelegationDecisions
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *SessionAcceptParamsSessionDelegationDecisions) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -445,7 +448,7 @@ type SessionForkParams struct {
 
 func (r SessionForkParams) MarshalJSON() (data []byte, err error) {
 	type shadow SessionForkParams
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *SessionForkParams) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -466,7 +469,7 @@ type SessionForkParamsTransport struct {
 
 func (r SessionForkParamsTransport) MarshalJSON() (data []byte, err error) {
 	type shadow SessionForkParamsTransport
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *SessionForkParamsTransport) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -481,7 +484,7 @@ type SessionReferParams struct {
 
 func (r SessionReferParams) MarshalJSON() (data []byte, err error) {
 	type shadow SessionReferParams
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *SessionReferParams) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
@@ -495,7 +498,7 @@ type SessionRejectParams struct {
 
 func (r SessionRejectParams) MarshalJSON() (data []byte, err error) {
 	type shadow SessionRejectParams
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *SessionRejectParams) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)

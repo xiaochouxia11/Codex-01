@@ -59,7 +59,7 @@ func (r *AdminOrganizationProjectTextWatermarkingService) Get(ctx context.Contex
 // including `default`, `flex`, `fast`, and `priority`. For `auto`, the resolved
 // tier determines the selection. To enable both regular and ultrafast requests
 // where supported, send
-// `{"enabled_model_ids": ["gpt-5.6-sol", "gpt-5.6-sol (ultrafast)"]}`. Use the
+// `{"enabled_model_ids": ["gpt-6.2-sol", "gpt-6.2-sol (ultrafast)"]}`. Use the
 // suffix only in watermarking settings. Keep the bare model ID in generation
 // requests. An empty object reads the current settings without changing them. If
 // the project cannot see all selected fine-tuned models, the read fails with HTTP
@@ -124,7 +124,7 @@ type AdminOrganizationProjectTextWatermarkingUpdateParams struct {
 
 func (r AdminOrganizationProjectTextWatermarkingUpdateParams) MarshalJSON() (data []byte, err error) {
 	type shadow AdminOrganizationProjectTextWatermarkingUpdateParams
-	return param.MarshalObject(r, (*shadow)(&r))
+	return param.MarshalObject(r.paramObj, (*shadow)(&r))
 }
 func (r *AdminOrganizationProjectTextWatermarkingUpdateParams) UnmarshalJSON(data []byte) error {
 	return apijson.UnmarshalRoot(data, r)
