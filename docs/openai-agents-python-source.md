@@ -1,8 +1,8 @@
 # openai/openai-agents-python 同步记录
 
 - 上游：https://github.com/openai/openai-agents-python
-- 上游提交：856612f2e23919237bc4514acbc9f072d5134c07
-- 上游 tree：766dab48194f21370f5553cb0c7428f7265d079a
+- 上游提交：f7ac2cad8e334d781edc43ec7e1b7362093242f1
+- 上游 tree：9d69a1d03c3655831fc8a3e519ae796a48ee6823
 - 目录：upstream/openai-agents-python/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
