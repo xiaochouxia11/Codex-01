@@ -1901,18 +1901,24 @@ export class OpenAI {
         /timed? ?out/i.test(String(response) + ('cause' in response ? String(response.cause) : ''));
       const shouldRetry = !x509Authentication || isTransientX509ConnectionError(response);
       if (retriesRemaining && !hasStreamingBody && shouldRetry) {
-        loggerFor(this).info(
-          `[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} - ${retryMessage}`,
-        );
-        loggerFor(this).debug(
-          `[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} (${retryMessage})`,
-          formatRequestDetails({
-            retryOfRequestLogID,
-            url,
-            durationMs: headersTime - startTime,
-            message: x509Authentication ? 'X.509 workload identity API connection failed.' : response.message,
-          }),
-        );
+        if (this.logLevel === 'info' || this.logLevel === 'debug') {
+          loggerFor(this).info(
+            `[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} - ${retryMessage}`,
+          );
+        }
+        if (this.logLevel === 'debug') {
+          loggerFor(this).debug(
+            `[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} (${retryMessage})`,
+            formatRequestDetails({
+              retryOfRequestLogID,
+              url,
+              durationMs: headersTime - startTime,
+              message: x509Authentication
+                ? 'X.509 workload identity API connection failed.'
+                : response.message,
+            }),
+          );
+        }
         return this.retryRequest(
           options,
           retriesRemaining,
@@ -1935,18 +1941,22 @@ export class OpenAI {
         : hasStreamingBody
           ? 'error; streaming body cannot be retried'
           : 'error; no more retries left';
-      loggerFor(this).info(
-        `[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} - ${terminalMessage}`,
-      );
-      loggerFor(this).debug(
-        `[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} (${terminalMessage})`,
-        formatRequestDetails({
-          retryOfRequestLogID,
-          url,
-          durationMs: headersTime - startTime,
-          message: x509Authentication ? 'X.509 workload identity API connection failed.' : response.message,
-        }),
-      );
+      if (this.logLevel === 'info' || this.logLevel === 'debug') {
+        loggerFor(this).info(
+          `[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} - ${terminalMessage}`,
+        );
+      }
+      if (this.logLevel === 'debug') {
+        loggerFor(this).debug(
+          `[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} (${terminalMessage})`,
+          formatRequestDetails({
+            retryOfRequestLogID,
+            url,
+            durationMs: headersTime - startTime,
+            message: x509Authentication ? 'X.509 workload identity API connection failed.' : response.message,
+          }),
+        );
+      }
       if (response instanceof OAuthError || response instanceof SubjectTokenProviderError) {
         throw response;
       }
@@ -1979,15 +1989,17 @@ export class OpenAI {
     }
 
     observer?.received(response);
-    const specialHeaders = [...response.headers.entries()]
-      .filter(([name]) => name === 'x-request-id')
-      .map(([name, value]) => ', ' + name + ': ' + JSON.stringify(value))
-      .join('');
-    const responseInfo = `[${requestLogID}${retryLogStr}${specialHeaders}] ${req.method} ${redactURL(url)} ${
-      response.ok ? 'succeeded' : 'failed'
-    } with status ${response.status} in ${headersTime - startTime}ms`;
+    const formatResponseInfo = (received: Response, requestID = received.headers.get('x-request-id')) => {
+      const requestIDHeader = requestID == null ? '' : ', x-request-id: ' + JSON.stringify(requestID);
+      return `[${requestLogID}${retryLogStr}${requestIDHeader}] ${req.method} ${redactURL(url)} ${
+        received.ok ? 'succeeded' : 'failed'
+      } with status ${received.status} in ${headersTime - startTime}ms`;
+    };
 
     if (!response.ok) {
+      // A custom transport can change both the headers and log level during cancellation.
+      // Snapshot the original request ID before awaiting the retry decision.
+      const originalRequestID = response.headers.get('x-request-id');
       const rejectedX509Credential =
         response.status === 401 &&
         x509Authentication &&
@@ -2038,17 +2050,21 @@ export class OpenAI {
         } else {
           await Shims.CancelReadableStream(response.body);
         }
-        loggerFor(this).info(`${responseInfo} - ${retryMessage}`);
-        loggerFor(this).debug(
-          `[${requestLogID}] response error (${retryMessage})`,
-          formatRequestDetails({
-            retryOfRequestLogID,
-            url: response.url,
-            status: response.status,
-            headers: response.headers,
-            durationMs: headersTime - startTime,
-          }),
-        );
+        if (this.logLevel === 'info' || this.logLevel === 'debug') {
+          loggerFor(this).info(`${formatResponseInfo(response, originalRequestID)} - ${retryMessage}`);
+        }
+        if (this.logLevel === 'debug') {
+          loggerFor(this).debug(
+            `[${requestLogID}] response error (${retryMessage})`,
+            formatRequestDetails({
+              retryOfRequestLogID,
+              url: response.url,
+              status: response.status,
+              headers: response.headers,
+              durationMs: headersTime - startTime,
+            }),
+          );
+        }
         return this.retryRequest(
           options,
           retriesRemaining,
@@ -2075,7 +2091,9 @@ export class OpenAI {
           : `error; no more retries left`
         : `error; not retryable`;
 
-      loggerFor(this).info(`${responseInfo} - ${retryMessage}`);
+      if (this.logLevel === 'info' || this.logLevel === 'debug') {
+        loggerFor(this).info(`${formatResponseInfo(response, originalRequestID)} - ${retryMessage}`);
+      }
 
       const errText = x509Authentication
         ? await this.readX509ResponseError(response, options, timeout, controller, x509Authentication)
@@ -2083,33 +2101,39 @@ export class OpenAI {
       const errJSON = safeJSON(errText) as any;
       const errMessage = errJSON ? undefined : errText;
 
-      loggerFor(this).debug(
-        `[${requestLogID}] response error (${retryMessage})`,
-        formatRequestDetails({
-          retryOfRequestLogID,
-          url: response.url,
-          status: response.status,
-          headers: response.headers,
-          message: errMessage,
-          durationMs: Date.now() - startTime,
-        }),
-      );
+      if (this.logLevel === 'debug') {
+        loggerFor(this).debug(
+          `[${requestLogID}] response error (${retryMessage})`,
+          formatRequestDetails({
+            retryOfRequestLogID,
+            url: response.url,
+            status: response.status,
+            headers: response.headers,
+            message: errMessage,
+            durationMs: Date.now() - startTime,
+          }),
+        );
+      }
 
       const err = this.makeStatusError(response.status, errJSON, errMessage, response.headers);
       throw err;
     }
 
-    loggerFor(this).info(responseInfo);
-    loggerFor(this).debug(
-      `[${requestLogID}] response start`,
-      formatRequestDetails({
-        retryOfRequestLogID,
-        url: response.url,
-        status: response.status,
-        headers: response.headers,
-        durationMs: headersTime - startTime,
-      }),
-    );
+    if (this.logLevel === 'info' || this.logLevel === 'debug') {
+      loggerFor(this).info(formatResponseInfo(response));
+    }
+    if (this.logLevel === 'debug') {
+      loggerFor(this).debug(
+        `[${requestLogID}] response start`,
+        formatRequestDetails({
+          retryOfRequestLogID,
+          url: response.url,
+          status: response.status,
+          headers: response.headers,
+          durationMs: headersTime - startTime,
+        }),
+      );
+    }
 
     const continueRequest = x509Authentication?.continuation();
     x509Authentication?.releaseRequestCredentials();
@@ -2278,29 +2302,82 @@ export class OpenAI {
     let timeoutMillis: number | undefined;
     let delaySource: RetryEvent['delaySource'] = 'backoff';
 
-    // Note the `retry-after-ms` header may not be standard, but is a good idea and we'd like proactive support for it.
-    const retryAfterMillisHeader = responseHeaders?.get('retry-after-ms');
+    // Number requires the whole value. Exclude its non-decimal forms and skip empty headers.
+    const parseDelay = (value: string) => (/^0[box]/i.test(value) ? NaN : Number(value));
+    const retryAfterMillisHeader = responseHeaders?.get('retry-after-ms')?.trim();
+    let rejectedMillis: number | undefined;
     if (retryAfterMillisHeader) {
-      const timeoutMs = parseFloat(retryAfterMillisHeader);
-      if (!Number.isNaN(timeoutMs)) {
-        timeoutMillis = timeoutMs;
-        delaySource = 'retry-after-ms';
+      const timeoutMs = parseDelay(retryAfterMillisHeader);
+      if (Number.isFinite(timeoutMs)) {
+        if (timeoutMs < 0) {
+          rejectedMillis = timeoutMs;
+        } else {
+          timeoutMillis = timeoutMs;
+          delaySource = 'retry-after-ms';
+        }
       }
     }
 
-    // About the Retry-After header: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Retry-After
-    const retryAfterHeader = responseHeaders?.get('retry-after');
+    // Keep the existing parser for secondary fields that were already eligible.
+    const newlyConsidered =
+      timeoutMillis === undefined &&
+      retryAfterMillisHeader !== undefined &&
+      !Number.isNaN(parseFloat(retryAfterMillisHeader));
+    const rawRetryAfter = responseHeaders?.get('retry-after');
+    // Check before trim() can erase a non-ASCII space or control character.
+    const retryAfterHeader =
+      newlyConsidered && rawRetryAfter && /[^\t\x20-\x7e]/.test(rawRetryAfter)
+        ? undefined
+        : rawRetryAfter?.trim();
+
+    const parseDateDelay = (value: string): number => {
+      if (!newlyConsidered) return Date.parse(value) - Date.now();
+
+      // Normalize the two obsolete HTTP forms to GMT and reject dates the runtime silently fixes.
+      const now = Date.now();
+      let standard = value;
+      if (value.length === 24) {
+        standard = value
+          .replace(/^(\w{3}) (\w{3}) ([ \d]\d) (\d\d:\d\d:\d\d) (\d{4})$/, '$1, $3 $2 $5 $4 GMT')
+          .replace(',  ', ', 0');
+      } else if (value.indexOf(',') > 3) {
+        const rfc850 =
+          /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d\d)-(\w{3})-(\d\d) (\d\d:\d\d:\d\d) GMT$/.exec(
+            value,
+          );
+        if (!rfc850) return NaN;
+        // A two-digit year more than 50 years ahead belongs in the previous century.
+        const limit = new Date(now);
+        const month = limit.getUTCMonth();
+        limit.setUTCFullYear(limit.getUTCFullYear() + 50);
+        // Keep a February 29 cutoff from rolling into March in a non-leap year.
+        if (limit.getUTCMonth() !== month) limit.setUTCHours(0, 0, 0, -1);
+        const year = Math.floor(limit.getUTCFullYear() / 100) * 100 + Number(rfc850[4]);
+        const format = (yyyy: number) =>
+          `${value.slice(0, 3)}, ${rfc850[2]} ${rfc850[3]} ${yyyy} ${rfc850[5]} GMT`;
+        standard = format(year);
+        if (Date.parse(standard) > limit.getTime()) standard = format(year - 100);
+      }
+      if (standard.length !== 29) return NaN;
+      const date = Date.parse(standard);
+      return new Date(date).toUTCString() === standard ? date - now : NaN;
+    };
+
     if (retryAfterHeader && timeoutMillis === undefined) {
       delaySource = 'retry-after';
-      const timeoutSeconds = parseFloat(retryAfterHeader);
+      const timeoutSeconds = parseDelay(retryAfterHeader);
       if (!Number.isNaN(timeoutSeconds)) {
         timeoutMillis = timeoutSeconds * 1000;
-      } else {
-        timeoutMillis = Date.parse(retryAfterHeader) - Date.now();
+      } else if (Number.isNaN(parseFloat(retryAfterHeader))) {
+        // Date.parse can read a malformed numeric delay such as "1junk" as a date.
+        timeoutMillis = parseDateDelay(retryAfterHeader);
       }
     }
 
-    const serverDelayMs = timeoutMillis;
+    const serverDelayMs =
+      timeoutMillis !== undefined && Number.isFinite(timeoutMillis) && timeoutMillis >= 0
+        ? timeoutMillis
+        : (rejectedMillis ?? timeoutMillis);
     // If the API asks us to wait a certain amount of time, just do what it
     // says, but otherwise calculate a default
     if (

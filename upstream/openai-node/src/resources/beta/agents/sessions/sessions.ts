@@ -19,6 +19,14 @@ import * as EventsAPI from './events';
 import { EventCreateParams, EventStreamParams, Events } from './events';
 import * as ItemsAPI from './items';
 import { ItemListParams, Items } from './items';
+import * as OutcomeEvaluationsAPI from './outcome-evaluations';
+import {
+  OutcomeEvaluation,
+  OutcomeEvaluationListParams,
+  OutcomeEvaluationRetrieveParams,
+  OutcomeEvaluations,
+  OutcomeEvaluationsPage,
+} from './outcome-evaluations';
 import * as TracesAPI from './traces';
 import { SessionTrace, SessionTracesPage, TraceListParams, Traces } from './traces';
 import * as SubagentsAPI from './subagents/subagents';
@@ -49,13 +57,6 @@ import {
 import type { AgentOutputFormat } from '../../../../lib/beta/agents/output-format-types';
 import { captureAgentOutput } from '../../../../lib/beta/agents/parse-result';
 
-function resolveResourceRequestOptions(
-  options: RequestOptions | undefined,
-  buildOptions: (options: RequestOptions | undefined) => RequestOptions | Promise<RequestOptions>,
-): Promise<RequestOptions> {
-  return Promise.resolve(options).then(buildOptions);
-}
-
 function withBodyFinalization<T extends RequestOptions>(
   options: T,
   finalization: { streamFromBody?: true; finalizeMultipart?: true },
@@ -70,6 +71,9 @@ export class Sessions extends APIResource {
   events: EventsAPI.Events = new EventsAPI.Events(this._client);
   traces: TracesAPI.Traces = new TracesAPI.Traces(this._client);
   turns: TurnsAPI.Turns = new TurnsAPI.Turns(this._client);
+  outcomeEvaluations: OutcomeEvaluationsAPI.OutcomeEvaluations = new OutcomeEvaluationsAPI.OutcomeEvaluations(
+    this._client,
+  );
 
   /**
    * Creates a managed agent session, optionally submits initial input, and returns
@@ -103,7 +107,7 @@ export class Sessions extends APIResource {
     const request = (body: typeof output.body, options?: RequestOptions) =>
       this._client.post<AgentsAPI.AgentSession | Stream<AgentsAPI.AgentSessionEvent>>(
         '/agents/sessions',
-        resolveResourceRequestOptions(options, (options) =>
+        Promise.resolve(options).then<RequestOptions>((options) =>
           withBodyFinalization(
             {
               body,
@@ -144,7 +148,7 @@ export class Sessions extends APIResource {
   retrieve(sessionID: string, options?: RequestOptions): APIPromise<AgentsAPI.AgentSession> {
     return this._client.get(
       path`/agents/sessions/${sessionID}`,
-      resolveResourceRequestOptions(options, (options) => ({
+      Promise.resolve(options).then<RequestOptions>((options) => ({
         ...options,
         headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
         __security: { bearerAuth: true },
@@ -171,7 +175,7 @@ export class Sessions extends APIResource {
   ): APIPromise<AgentsAPI.AgentSession> {
     return this._client.post(
       path`/agents/sessions/${sessionID}`,
-      resolveResourceRequestOptions(options, (options) => ({
+      Promise.resolve(options).then<RequestOptions>((options) => ({
         body,
         ...options,
         headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -217,7 +221,7 @@ export class Sessions extends APIResource {
     return this._client.getAPIList(
       '/agents/sessions',
       CursorPage<AgentsAPI.AgentSession>,
-      resolveResourceRequestOptions(options, (options) => ({
+      Promise.resolve(options).then<RequestOptions>((options) => ({
         query,
         ...options,
         headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -243,7 +247,7 @@ export class Sessions extends APIResource {
   delete(sessionID: string, options?: RequestOptions): APIPromise<AgentsAPI.AgentSessionDeleted> {
     return this._client.delete(
       path`/agents/sessions/${sessionID}`,
-      resolveResourceRequestOptions(options, (options) => ({
+      Promise.resolve(options).then<RequestOptions>((options) => ({
         ...options,
         headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
         __security: { bearerAuth: true },
@@ -286,6 +290,12 @@ export interface SessionCreateParamsBase {
    * unchanged.
    */
   agent_id?: string;
+
+  /**
+   * Initial events may contain a set_outcome command, a message, or both in that
+   * order. Supply a message in either input or events, never both.
+   */
+  events?: Array<AgentsAPI.AgentSessionInputParam> | null;
 
   /**
    * Inactivity timeout. Send null to disable expiration. If session expiration is
@@ -672,6 +682,7 @@ Sessions.Items = Items;
 Sessions.Events = Events;
 Sessions.Traces = Traces;
 Sessions.Turns = Turns;
+Sessions.OutcomeEvaluations = OutcomeEvaluations;
 
 export declare namespace Sessions {
   export {
@@ -720,6 +731,14 @@ export declare namespace Sessions {
     type TurnsPage as TurnsPage,
     type TurnRetrieveParams as TurnRetrieveParams,
     type TurnListParams as TurnListParams,
+  };
+
+  export {
+    OutcomeEvaluations as OutcomeEvaluations,
+    type OutcomeEvaluation as OutcomeEvaluation,
+    type OutcomeEvaluationsPage as OutcomeEvaluationsPage,
+    type OutcomeEvaluationRetrieveParams as OutcomeEvaluationRetrieveParams,
+    type OutcomeEvaluationListParams as OutcomeEvaluationListParams,
   };
 }
 

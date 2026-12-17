@@ -2,6 +2,7 @@
 
 import { APIResource } from '../../../core/resource';
 import * as AgentsAPI from './agents';
+import * as OutcomeEvaluationsAPI from './sessions/outcome-evaluations';
 import * as TurnsAPI from './sessions/turns/turns';
 import * as AutomationsAPI from './automations/automations';
 import {
@@ -81,13 +82,6 @@ import {
   type QueryRequestOptions,
 } from '../../../internal/query-request-options';
 
-function resolveResourceRequestOptions(
-  options: RequestOptions | undefined,
-  buildOptions: (options: RequestOptions | undefined) => RequestOptions | Promise<RequestOptions>,
-): Promise<RequestOptions> {
-  return Promise.resolve(options).then(buildOptions);
-}
-
 export class Agents extends APIResource {
   automations: AutomationsAPI.Automations = new AutomationsAPI.Automations(this._client);
   environments: EnvironmentsAPI.Environments = new EnvironmentsAPI.Environments(this._client);
@@ -110,7 +104,7 @@ export class Agents extends APIResource {
   create(body: AgentCreateParams, options?: RequestOptions): APIPromise<Agent> {
     return this._client.post(
       '/agents',
-      resolveResourceRequestOptions(options, (options) => ({
+      Promise.resolve(options).then<RequestOptions>((options) => ({
         body,
         ...options,
         headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -131,7 +125,7 @@ export class Agents extends APIResource {
   retrieve(agentID: string, options?: RequestOptions): APIPromise<Agent> {
     return this._client.get(
       path`/agents/${agentID}`,
-      resolveResourceRequestOptions(options, (options) => ({
+      Promise.resolve(options).then<RequestOptions>((options) => ({
         ...options,
         headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
         __security: { bearerAuth: true },
@@ -155,7 +149,7 @@ export class Agents extends APIResource {
   ): APIPromise<Agent> {
     return this._client.post(
       path`/agents/${agentID}`,
-      resolveResourceRequestOptions(options, (options) => ({
+      Promise.resolve(options).then<RequestOptions>((options) => ({
         body,
         ...options,
         headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -194,7 +188,7 @@ export class Agents extends APIResource {
     return this._client.getAPIList(
       '/agents',
       CursorPage<Agent>,
-      resolveResourceRequestOptions(options, (options) => ({
+      Promise.resolve(options).then<RequestOptions>((options) => ({
         query,
         ...options,
         headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
@@ -217,7 +211,7 @@ export class Agents extends APIResource {
   delete(agentID: string, options?: RequestOptions): APIPromise<AgentDeleted> {
     return this._client.delete(
       path`/agents/${agentID}`,
-      resolveResourceRequestOptions(options, (options) => ({
+      Promise.resolve(options).then<RequestOptions>((options) => ({
         ...options,
         headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
         __security: { bearerAuth: true },
@@ -1183,6 +1177,11 @@ export interface AgentSession {
   expires_after?: AgentSessionExpiration | null;
 
   /**
+   * The outcome configured by input events, if any.
+   */
+  outcome?: AgentSession.Outcome | null;
+
+  /**
    * Default prompt cache lifetime for turns in this session, when configured.
    */
   prompt_cache_options?: AgentSession.PromptCacheOptions | null;
@@ -1525,6 +1524,24 @@ export namespace AgentSession {
      * The cyber access program explicitly selected for this session.
      */
     cyber: 'standard' | 'daybreak_blue' | 'daybreak_red';
+  }
+
+  /**
+   * The outcome configured by input events, if any.
+   */
+  export interface Outcome {
+    id: string;
+
+    /**
+     * The evaluation criteria, optionally accompanied by reference images.
+     */
+    input: string | Array<AgentsAPI.InputContent>;
+
+    max_iterations: number;
+
+    model: string;
+
+    remaining_iterations: number;
   }
 
   /**
@@ -2115,7 +2132,158 @@ export type AgentSessionEvent =
   | AgentSessionTurnReasoningSummaryPartAddedEvent
   | AgentSessionTurnReasoningSummaryPartDoneEvent
   | AgentSessionTurnReasoningSummaryTextDeltaEvent
-  | AgentSessionTurnReasoningSummaryTextDoneEvent;
+  | AgentSessionTurnReasoningSummaryTextDoneEvent
+  | AgentSessionEvent.SessionEventAgentSessionOutcomeSet
+  | AgentSessionEvent.SessionEventAgentSessionOutcomeCleared
+  | AgentSessionEvent.SessionEventAgentSessionOutcomeEvaluationStarted
+  | AgentSessionEvent.SessionEventAgentSessionOutcomeEvaluationHeartbeat
+  | AgentSessionEvent.SessionEventAgentSessionOutcomeEvaluationCompleted
+  | AgentSessionEvent.SessionEventAgentSessionOutcomeEvaluationFailed
+  | AgentSessionEvent.SessionEventAgentSessionOutcomeEvaluationInterrupted;
+
+export namespace AgentSessionEvent {
+  /**
+   * The outcome is available for evaluation lookups, even before the first turn.
+   */
+  export interface SessionEventAgentSessionOutcomeSet {
+    event_id: string;
+
+    outcome_id: string;
+
+    session_id: string;
+
+    /**
+     * The type of the object. Always `agent.session.outcome.set`.
+     */
+    type: 'agent.session.outcome.set';
+
+    /**
+     * Random alphanumeric padding. Present when stream obfuscation is enabled.
+     */
+    obfuscation?: string;
+  }
+
+  /**
+   * The outcome removed by a clear_outcome command.
+   */
+  export interface SessionEventAgentSessionOutcomeCleared {
+    event_id: string;
+
+    outcome_id: string;
+
+    session_id: string;
+
+    /**
+     * The type of the object. Always `agent.session.outcome.cleared`.
+     */
+    type: 'agent.session.outcome.cleared';
+
+    /**
+     * Random alphanumeric padding. Present when stream obfuscation is enabled.
+     */
+    obfuscation?: string;
+  }
+
+  export interface SessionEventAgentSessionOutcomeEvaluationStarted {
+    evaluation: OutcomeEvaluationsAPI.OutcomeEvaluation;
+
+    event_id: string;
+
+    session_id: string;
+
+    turn_id: string;
+
+    /**
+     * The type of the object. Always `agent.session.outcome.evaluation.started`.
+     */
+    type: 'agent.session.outcome.evaluation.started';
+
+    /**
+     * Random alphanumeric padding. Present when stream obfuscation is enabled.
+     */
+    obfuscation?: string;
+  }
+
+  export interface SessionEventAgentSessionOutcomeEvaluationHeartbeat {
+    evaluation: OutcomeEvaluationsAPI.OutcomeEvaluation;
+
+    event_id: string;
+
+    session_id: string;
+
+    turn_id: string;
+
+    /**
+     * The type of the object. Always `agent.session.outcome.evaluation.heartbeat`.
+     */
+    type: 'agent.session.outcome.evaluation.heartbeat';
+
+    /**
+     * Random alphanumeric padding. Present when stream obfuscation is enabled.
+     */
+    obfuscation?: string;
+  }
+
+  export interface SessionEventAgentSessionOutcomeEvaluationCompleted {
+    evaluation: OutcomeEvaluationsAPI.OutcomeEvaluation;
+
+    event_id: string;
+
+    session_id: string;
+
+    turn_id: string;
+
+    /**
+     * The type of the object. Always `agent.session.outcome.evaluation.completed`.
+     */
+    type: 'agent.session.outcome.evaluation.completed';
+
+    /**
+     * Random alphanumeric padding. Present when stream obfuscation is enabled.
+     */
+    obfuscation?: string;
+  }
+
+  export interface SessionEventAgentSessionOutcomeEvaluationFailed {
+    evaluation: OutcomeEvaluationsAPI.OutcomeEvaluation;
+
+    event_id: string;
+
+    session_id: string;
+
+    turn_id: string;
+
+    /**
+     * The type of the object. Always `agent.session.outcome.evaluation.failed`.
+     */
+    type: 'agent.session.outcome.evaluation.failed';
+
+    /**
+     * Random alphanumeric padding. Present when stream obfuscation is enabled.
+     */
+    obfuscation?: string;
+  }
+
+  export interface SessionEventAgentSessionOutcomeEvaluationInterrupted {
+    evaluation: OutcomeEvaluationsAPI.OutcomeEvaluation;
+
+    event_id: string;
+
+    session_id: string;
+
+    turn_id: string;
+
+    /**
+     * The type of the object. Always `agent.session.outcome.evaluation.interrupted`.
+     */
+    type: 'agent.session.outcome.evaluation.interrupted';
+
+    /**
+     * Random alphanumeric padding. Present when stream obfuscation is enabled.
+     */
+    obfuscation?: string;
+  }
+}
 
 export interface AgentSessionExpiration {
   /**
@@ -2265,6 +2433,8 @@ export interface AgentSessionInputMessageParam {
  * Input submitted to an existing session.
  */
 export type AgentSessionInputParam =
+  | AgentSessionInputParam.SessionInputParamAgentSessionInputSetOutcome
+  | AgentSessionInputParam.SessionInputParamAgentSessionInputClearOutcome
   | AgentSessionInputParam.SessionInputParamAgentSessionInputMcpApprovalRequestResult
   | AgentSessionInputParam.SessionInputParamAgentSessionInputComputerUseApprovalRequestResult
   | AgentSessionInputParam.SessionInputParamAgentSessionInputMessage
@@ -2272,6 +2442,53 @@ export type AgentSessionInputParam =
   | AgentSessionInputParam.SessionInputParamAgentSessionInputToolResult;
 
 export namespace AgentSessionInputParam {
+  /**
+   * Install an outcome for the current and subsequent turns, replacing any previous
+   * outcome.
+   */
+  export interface SessionInputParamAgentSessionInputSetOutcome {
+    /**
+     * An outcome is evaluated after successful root turns until its iteration limit is
+     * reached.
+     */
+    outcome: SessionInputParamAgentSessionInputSetOutcome.Outcome;
+
+    /**
+     * The type of the object. Always `agent.session.input.set_outcome`.
+     */
+    type: 'agent.session.input.set_outcome';
+  }
+
+  export namespace SessionInputParamAgentSessionInputSetOutcome {
+    /**
+     * An outcome is evaluated after successful root turns until its iteration limit is
+     * reached.
+     */
+    export interface Outcome {
+      /**
+       * The evaluation criteria, optionally accompanied by reference images.
+       */
+      input: string | Array<AgentsAPI.InputContentParam>;
+
+      /**
+       * Maximum number of evaluations, from 1 to 10.
+       */
+      max_iterations: number;
+
+      model: string;
+    }
+  }
+
+  /**
+   * Stop pending evaluations and leave the writer running.
+   */
+  export interface SessionInputParamAgentSessionInputClearOutcome {
+    /**
+     * The type of the object. Always `agent.session.input.clear_outcome`.
+     */
+    type: 'agent.session.input.clear_outcome';
+  }
+
   /**
    * Responds to a pending MCP tool-call approval request.
    */
