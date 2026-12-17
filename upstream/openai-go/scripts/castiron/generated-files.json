@@ -379,7 +379,7 @@
     },
     "api.md": {
       "mode": "100644",
-      "sha256": "0f28ad5026c0c08289b1c0f19b2bf8072df0d56ff114577a2b69de8b48d6cf85"
+      "sha256": "afb6b1f038c840cee2b8f6a299098b8007ed44ffaca9f4064631c4e85d5ec800"
     },
     "audio.go": {
       "mode": "100644",
@@ -447,7 +447,7 @@
     },
     "betaagent.go": {
       "mode": "100644",
-      "sha256": "db96da457cf93251474904ff2dfd7a610e91e5dff8b0ee12cc364851553571db"
+      "sha256": "b4b64b98cd9e0b895fafdf8479d8029ddccd4d3a58eafccf1275db8818f19880"
     },
     "betaagent_test.go": {
       "mode": "100644",
@@ -527,11 +527,11 @@
     },
     "betaagentsession.go": {
       "mode": "100644",
-      "sha256": "e2bf3a146daf14c814faffc823ee0f2d4caf306800e1439dff713eeb9a483f7f"
+      "sha256": "8fc5156063b65efba51da2ebcde18eedea05e8cba1494bf19ffdf888200b4c52"
     },
     "betaagentsession_test.go": {
       "mode": "100644",
-      "sha256": "6a53137f23a4888c04cbdf306cd3eef7ad0d3a1a5434e033aed735fc5df2ba2e"
+      "sha256": "053f93e85b1e08f6aa8b99f2dd4940ac18f311687624f27ffb84b2f3d5977470"
     },
     "betaagentsessionartifact.go": {
       "mode": "100644",
@@ -547,7 +547,7 @@
     },
     "betaagentsessionevent_test.go": {
       "mode": "100644",
-      "sha256": "e2ddc13069c69eb6a7f1ee9f5f2d51befe3dec9ca693eaf0f394b9679ec583cd"
+      "sha256": "7434a7f523d7bac99d961c26b108216d4d3ba1b89b79cc9268620d7609147460"
     },
     "betaagentsessionitem.go": {
       "mode": "100644",
@@ -556,6 +556,14 @@
     "betaagentsessionitem_test.go": {
       "mode": "100644",
       "sha256": "5291cc45d38b94ca47f66e07d89d3f87cfc944cfb8522d386a4c395a36c85fdc"
+    },
+    "betaagentsessionoutcomeevaluation.go": {
+      "mode": "100644",
+      "sha256": "cd8fed5b6e375c61e27ebd8188525265faeba6d0036c78d500df1ac626295ac0"
+    },
+    "betaagentsessionoutcomeevaluation_test.go": {
+      "mode": "100644",
+      "sha256": "714797b438e6276e8c926fa2e7cd030a8bf93788a73bcb69b5c1bf71c18e8fcb"
     },
     "betaagentsessionsubagent.go": {
       "mode": "100644",
@@ -651,7 +659,7 @@
     },
     "betaresponse.go": {
       "mode": "100644",
-      "sha256": "a648dc44011890fc76999929d6e3f19a9474af6a98e95945fb26de29133476f8"
+      "sha256": "930f1cf78b613c7a3dbbec6826982ef6382b0d71a35bb8dd3622685794ecd57e"
     },
     "betaresponse_test.go": {
       "mode": "100644",
@@ -759,7 +767,7 @@
     },
     "conversations/item.go": {
       "mode": "100644",
-      "sha256": "c229fcf54f593c21a24a266599ab7c18e561f841aabb3bac53c0e77fa9ab205f"
+      "sha256": "08d874928ea04881ffc27ddbd13eef82bc3544581cea222729481243649c2f36"
     },
     "conversations/item_test.go": {
       "mode": "100644",
@@ -1019,7 +1027,7 @@
     },
     "responses/api.md": {
       "mode": "100644",
-      "sha256": "f4585b13d93175d314f0bb5386357f0291352d589d6cad42f96507f4d6280d98"
+      "sha256": "bfceb24127908e17c0ab864cc53df3d91466158b3de3442e935d94fb3b0fdbb2"
     },
     "responses/inputitem.go": {
       "mode": "100644",
@@ -1039,7 +1047,7 @@
     },
     "responses/response.go": {
       "mode": "100644",
-      "sha256": "dbd2ae9792f8c6da8fb1d9790ab70cde91f25ff8790c838e86748b04a1d68552"
+      "sha256": "a835e343c7deae228befadcf17d8adccb4376cf5f230e13edecb745ad9abdc09"
     },
     "responses/response_test.go": {
       "mode": "100644",
@@ -1079,7 +1087,7 @@
     },
     "shared/constant/constants.go": {
       "mode": "100644",
-      "sha256": "9f52d4c948e347ff10cf6a5d8792bfde4d5f3ecaf60d3b65278d4cb902f954af"
+      "sha256": "14e76deb8e436917c8fb287fefcbbdb1519887176aec9c6d555a4ad78e215854"
     },
     "shared/shared.go": {
       "mode": "100644",
