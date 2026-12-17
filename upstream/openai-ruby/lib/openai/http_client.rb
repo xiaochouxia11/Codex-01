@@ -169,6 +169,11 @@ module OpenAI
     #
     # @return [String, nil]
     def request_id = @response&.request_id
+
+    # Keep response headers, URLs, and exception messages out of diagnostics.
+    #
+    # @return [String]
+    def inspect = "#<#{self.class} attempt=#{@attempt} max_attempts=#{@max_attempts}>"
   end
 
   # One SDK call through response decoding or stream handoff. Durations are
@@ -187,6 +192,13 @@ module OpenAI
     def inspect = "#<#{self.class} outcome=#{outcome} status=#{status}>"
 
     alias to_s inspect
+
+    # Data's default pretty printer exposes every field, including request IDs.
+    #
+    # @api private
+    # @param printer [PP]
+    # @return [void]
+    def pretty_print(printer) = printer.text(inspect)
   end
 
   # The transport boundary used by {OpenAI::Client}.
@@ -195,6 +207,11 @@ module OpenAI
   # class is optional; any object that implements the same method is accepted.
   # Most applications should use {OpenAI::NetHTTPClient}.
   class HTTPClient
+    # NetHTTPClient has already advanced this reader past the headers. Let
+    # Response apply the one-shot wrapper and cleanup together, exactly once.
+    ExternalBody = Data.define(:reader, :on_close)
+    private_constant :ExternalBody
+
     # An HTTP request prepared by the SDK.
     class Request
       # @return [Symbol]
@@ -251,19 +268,23 @@ module OpenAI
       # @param headers [Hash{String=>String}]
       # @param body [String, Enumerable<String>]
       def initialize(status:, headers:, body:)
-        unless body.is_a?(String) || body.respond_to?(:each)
+        unless body.is_a?(String) || body.respond_to?(:each) || body.is_a?(ExternalBody)
           raise ArgumentError, "`body` must be a String or respond to `each`"
         end
 
         @metadata = OpenAI::ResponseMetadata.new(status: status, headers: headers)
         @status = @metadata.status
         @headers = @metadata.headers
-        source = body.is_a?(String) ? [body].freeze : body
-        @body = OpenAI::Internal::Util.fused_enum(source) do
-          if source.respond_to?(:close)
-            source.close
-          else
-            OpenAI::Internal::Util.close_fused!(source)
+        @body = if body.is_a?(ExternalBody)
+          OpenAI::Internal::Util.fused_enum(body.reader, external: true, &body.on_close)
+        else
+          source = body.is_a?(String) ? [body].freeze : body
+          OpenAI::Internal::Util.fused_enum(source) do
+            if source.respond_to?(:close)
+              source.close
+            else
+              OpenAI::Internal::Util.close_fused!(source)
+            end
           end
         end
 
