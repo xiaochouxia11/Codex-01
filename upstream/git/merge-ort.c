@@ -33,6 +33,7 @@
 #include "environment.h"
 #include "gettext.h"
 #include "hex.h"
+#include "khash.h"
 #include "entry.h"
 #include "merge-ll.h"
 #include "match-trees.h"
@@ -79,6 +80,9 @@ enum merge_side {
 };
 
 static unsigned RESULT_INITIALIZED = 0x1abe11ed; /* unlikely accidental value */
+
+/* Siblings share a prefix, so checking their names suffices during discovery. */
+KHASH_INIT(ort_names, const char *, int, 0, kh_str_hash_func, kh_str_hash_equal)
 
 struct traversal_callback_data {
 	unsigned long mask;
@@ -306,6 +310,16 @@ struct rename_info {
 	unsigned redo_after_renames;
 
 	/*
+	 * A forced walk can stop recording paths once the ordinary
+	 * restart threshold is reached. Zero keeps the full map.
+	 */
+	size_t compact_after;
+	/* Entries omitted from the path map for the current discovery pass. */
+	size_t compact_omitted;
+	/* Tree buffers keep these sibling names alive during traversal. */
+	kh_ort_names_t *compact_names;
+
+	/*
 	 * needed_limit: value needed for inexact rename detection to run
 	 *
 	 * If the current rename limit wasn't high enough for inexact
@@ -412,6 +426,9 @@ struct merge_options_internal {
 	 */
 	const char *current_dir_name;
 	const char *toplevel_dir;
+
+	/* Active only during a forced walk of one side's deferred roots. */
+	struct tree_batch *tree_batch;
 
 	/* call_depth: recursion level counter for merging merge bases */
 	int call_depth;
@@ -1026,6 +1043,30 @@ static int traverse_trees_wrapper(struct index_state *istate,
 	return ret < 0 ? ret : 0;
 }
 
+static int traverse_merge_trees(struct merge_options *opt,
+				struct tree_desc *t, struct traverse_info *info)
+{
+	struct rename_info *renames = &opt->priv->renames;
+	kh_ort_names_t names = { 0 }, *parent = renames->compact_names;
+	int ret;
+
+	/*
+	 * setup_path_info() normally rejects duplicate paths. Track all
+	 * siblings, even those seen before we reach the restart threshold.
+	 */
+	if (renames->compact_after)
+		renames->compact_names = &names;
+	if (renames->dir_rename_mask == 0 || renames->dir_rename_mask == 0x07)
+		ret = traverse_trees(NULL, 3, t, info);
+	else
+		ret = traverse_trees_wrapper(NULL, 3, t, info);
+	if (renames->compact_names) {
+		kh_release_ort_names(&names);
+		renames->compact_names = parent;
+	}
+	return ret;
+}
+
 static int setup_path_info(struct merge_options *opt,
 			   struct string_list_item *result,
 			   const char *current_dir_name,
@@ -1256,6 +1297,369 @@ static void collect_rename_info(struct merge_options *opt,
 	}
 }
 
+/*
+ * Read ahead only for a forced, one-sided walk. The foreground still
+ * visits every path in order, decides relevance and queues all pairs.
+ * Workers share immutable tree bytes by object ID for this one walk.
+ */
+#ifdef HAVE_MERGE_RENAME_WORKERS
+/* Leave the foreground traversal running alongside a small read-ahead pool. */
+#define TREE_READERS 3
+#define TREE_MAX_JOBS (1U << 19)
+#define TREE_SLOTS (1U << 20)
+#define TREE_CACHE_BYTES (256U << 20)
+
+/* A null ID means the directory is missing on that side. */
+struct tree_job {
+	struct object_id base, side;
+	unsigned ready;
+};
+
+/* Readers may use a slot only after its writer publishes TREE_READY. */
+enum tree_slot_state { TREE_EMPTY, TREE_WRITING, TREE_READY };
+
+/* A published slot and its bytes remain valid until the walk ends. */
+struct raw_tree_slot {
+	struct object_id oid;
+	unsigned offset, size;
+	/* Use integer storage for atomic operations on tree_slot_state. */
+	unsigned state;
+};
+
+/*
+ * The queue and cache are append-only. Workers claim jobs in order but
+ * never wait for the foreground. Saturation only costs speculative reads.
+ * A single anonymous mapping reserves the bounds without touching every
+ * page at startup.
+ */
+struct tree_batch {
+	unsigned stop, queued, claimed, finished;
+	/* Next free byte in the tree arena. */
+	unsigned reserved;
+	/* Only the foreground process manages children and counts hits. */
+	unsigned nr_workers;
+	pid_t pids[TREE_READERS];
+	uint64_t hits, misses;
+	struct tree_job jobs[TREE_MAX_JOBS];
+	struct raw_tree_slot slots[TREE_SLOTS];
+	unsigned char arena[TREE_CACHE_BYTES];
+};
+
+/*
+ * Readers never wait for a writer, even if it dies halfway through
+ * publication. Full object IDs disambiguate hash collisions. Bound the
+ * search to avoid long probe chains as the table fills.
+ */
+static struct raw_tree_slot *tree_cache_slot(struct tree_batch *batch,
+					     const struct object_id *oid,
+					     int insert)
+{
+	unsigned h = oidhash(oid);
+
+	for (int i = 0; i < 16; i++) {
+		struct raw_tree_slot *slot = &batch->slots[(h + i) & (TREE_SLOTS - 1)];
+		unsigned state = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
+
+		if (state == TREE_EMPTY) {
+			if (!insert)
+				return NULL;
+			if (__sync_bool_compare_and_swap(&slot->state,
+							 TREE_EMPTY, TREE_WRITING))
+				return slot;
+		} else if (state == TREE_READY && oideq(oid, &slot->oid)) {
+			return insert ? NULL : slot;
+		}
+	}
+	return NULL;
+}
+
+static void publish_tree_bytes(struct tree_batch *batch,
+			       const struct object_id *oid, const void *buf,
+			       size_t size)
+{
+	struct raw_tree_slot *slot;
+	unsigned pos = __atomic_load_n(&batch->reserved, __ATOMIC_RELAXED);
+
+	if (size >= TREE_CACHE_BYTES - pos)
+		return;
+	slot = tree_cache_slot(batch, oid, 1);
+	if (!slot)
+		return;
+
+	/* Keep Git's trailing NUL byte even for an empty tree. */
+	do {
+		if (size >= TREE_CACHE_BYTES - pos)
+			return;
+	} while (!__atomic_compare_exchange_n(&batch->reserved, &pos,
+					      pos + size + 1, 0,
+					      __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+	memcpy(batch->arena + pos, buf, size);
+	batch->arena[pos + size] = '\0';
+	oidcpy(&slot->oid, oid);
+	slot->size = size;
+	slot->offset = pos;
+	__atomic_store_n(&slot->state, TREE_READY, __ATOMIC_RELEASE);
+}
+
+/*
+ * The caller frees the return value after consuming the descriptor.
+ * On a hit the shared bytes outlive the descriptor, so there is no
+ * separate buffer to release.
+ */
+static void *fill_deferred_tree(struct merge_options *opt, struct tree_desc *t,
+				const struct object_id *oid)
+{
+	struct tree_batch *batch = opt->priv->tree_batch;
+	struct raw_tree_slot *slot;
+	void *buf;
+
+	if (!batch || !oid)
+		return fill_tree_descriptor(opt->repo, t, oid);
+
+	slot = tree_cache_slot(batch, oid, 0);
+	if (slot) {
+		batch->hits++;
+		init_tree_desc(t, oid, batch->arena + slot->offset, slot->size);
+		return NULL;
+	}
+
+	/* The foreground can get here before a worker. Share its read too. */
+	batch->misses++;
+	buf = fill_tree_descriptor(opt->repo, t, oid);
+	publish_tree_bytes(batch, oid, buf, t->size);
+	return buf;
+}
+
+static void queue_tree_pair(struct tree_batch *batch,
+			    const struct object_id *base,
+			    const struct object_id *side)
+{
+	unsigned pos = __atomic_load_n(&batch->queued, __ATOMIC_RELAXED);
+	struct tree_job *job;
+
+	do {
+		if (pos >= TREE_MAX_JOBS)
+			return;
+	} while (!__atomic_compare_exchange_n(&batch->queued, &pos, pos + 1, 0,
+					      __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+	job = &batch->jobs[pos];
+	if (base)
+		oidcpy(&job->base, base);
+	if (side)
+		oidcpy(&job->side, side);
+	__atomic_store_n(&job->ready, 1, __ATOMIC_RELEASE);
+}
+
+/* Leave missing objects, peeling and any recovery to the normal walk. */
+static int read_ahead_tree(struct repository *repo, struct tree_batch *batch,
+			   const struct object_id *oid, struct tree_desc *t,
+			   void **owned)
+{
+	struct raw_tree_slot *slot;
+	struct object_info oi = OBJECT_INFO_INIT;
+	enum object_type type;
+	size_t size;
+
+	if (is_null_oid(oid)) {
+		t->size = 0;
+		return 0;
+	}
+	slot = tree_cache_slot(batch, oid, 0);
+	if (slot) {
+		init_tree_desc(t, oid, batch->arena + slot->offset, slot->size);
+		return 0;
+	}
+
+	oi.typep = &type;
+	oi.sizep = &size;
+	oi.contentp = owned;
+	if (odb_read_object_info_extended(repo->objects, oid, &oi,
+					  OBJECT_INFO_FOR_PREFETCH) ||
+	    type != OBJ_TREE)
+		return -1;
+	init_tree_desc(t, oid, *owned, size);
+	publish_tree_bytes(batch, oid, *owned, size);
+	return 0;
+}
+
+/* Compare directory names only. File entries cannot lead to more reads. */
+static void scan_tree_pair(struct repository *repo, struct tree_batch *batch,
+			   const struct tree_job *job)
+{
+	struct tree_desc a, b;
+	void *buf[2] = { NULL, NULL };
+
+	if (read_ahead_tree(repo, batch, &job->base, &a, &buf[0]) ||
+	    read_ahead_tree(repo, batch, &job->side, &b, &buf[1]))
+		goto done;
+
+	while ((a.size || b.size) &&
+	       !__atomic_load_n(&batch->stop, __ATOMIC_RELAXED)) {
+		int cmp;
+
+		if (a.size && !S_ISDIR(a.entry.mode)) {
+			update_tree_entry(&a);
+			continue;
+		}
+		if (b.size && !S_ISDIR(b.entry.mode)) {
+			update_tree_entry(&b);
+			continue;
+		}
+		cmp = !a.size ? 1 : !b.size ? -1 :
+			base_name_compare(a.entry.path, a.entry.pathlen, a.entry.mode,
+					  b.entry.path, b.entry.pathlen, b.entry.mode);
+		if (cmp || !oideq(&a.entry.oid, &b.entry.oid))
+			queue_tree_pair(batch,
+					cmp <= 0 ? &a.entry.oid : NULL,
+					cmp >= 0 ? &b.entry.oid : NULL);
+		if (cmp <= 0)
+			update_tree_entry(&a);
+		if (cmp >= 0)
+			update_tree_entry(&b);
+	}
+done:
+	free(buf[0]);
+	free(buf[1]);
+}
+
+/*
+ * Do not run the parent's exit handlers, flush inherited output, or
+ * publish recovered bytes after a diagnostic. The foreground remains
+ * responsible for reporting errors.
+ */
+static NORETURN void die_in_tree_worker(const char *msg UNUSED, va_list ap UNUSED)
+{
+	_exit(128);
+}
+
+static NORETURN void read_tree_jobs(struct repository *repo, struct tree_batch *batch,
+				    pid_t parent)
+{
+	int fd;
+
+	set_die_routine(die_in_tree_worker);
+	set_error_routine(die_in_tree_worker);
+	set_warn_routine(die_in_tree_worker);
+	fd = open("/dev/null", O_RDWR);
+	if (fd < 0 || dup2(fd, STDIN_FILENO) < 0 ||
+	    dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0)
+		_exit(1);
+	if (fd > STDERR_FILENO)
+		close(fd);
+
+	while (!__atomic_load_n(&batch->stop, __ATOMIC_RELAXED)) {
+		unsigned pos = __atomic_fetch_add(&batch->claimed, 1, __ATOMIC_RELAXED);
+		struct tree_job *job;
+
+		if (pos >= TREE_MAX_JOBS || (!(pos & 255) && getppid() != parent))
+			break;
+		job = &batch->jobs[pos];
+		while (!__atomic_load_n(&job->ready, __ATOMIC_ACQUIRE)) {
+			/*
+			 * A producer can reserve a position before publishing
+			 * its job. If it dies here, the foreground sets stop
+			 * before waiting, so no worker can hold up the merge.
+			 */
+			if (__atomic_load_n(&batch->stop, __ATOMIC_RELAXED) ||
+			    __atomic_load_n(&batch->finished, __ATOMIC_ACQUIRE) >=
+			    __atomic_load_n(&batch->queued, __ATOMIC_RELAXED) ||
+			    getppid() != parent)
+				_exit(0);
+			usleep(100);
+		}
+		scan_tree_pair(repo, batch, job);
+		__atomic_fetch_add(&batch->finished, 1, __ATOMIC_RELEASE);
+	}
+	_exit(0);
+}
+
+static void start_tree_jobs(struct merge_options *opt, int side)
+{
+	struct strintmap *dirs =
+		&opt->priv->renames.deferred[side].possible_trivial_merges;
+	struct hashmap_iter iter;
+	struct strmap_entry *entry;
+	struct tree_batch *batch;
+	int n = opt->rename_search_workers;
+	pid_t parent;
+
+	if (n <= 0 || n > MERGE_MAX_RENAME_WORKERS || strintmap_empty(dirs) ||
+	    !opt->detect_renames || opt->priv->call_depth ||
+	    !__atomic_always_lock_free(sizeof(unsigned), NULL))
+		return;
+	if (n > TREE_READERS)
+		n = TREE_READERS;
+	parent = getpid();
+	batch = mmap(NULL, sizeof(*batch), PROT_READ | PROT_WRITE,
+		     MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+	if (batch == MAP_FAILED)
+		return;
+
+	strintmap_for_each_entry(dirs, &iter, entry) {
+		struct conflict_info *ci = strmap_get(&opt->priv->paths,
+						      entry->key);
+
+		queue_tree_pair(batch, ci->dirmask & 1 ? &ci->stages[0].oid : NULL,
+				ci->dirmask & (1 << side) ? &ci->stages[side].oid : NULL);
+	}
+	for (int i = 0; i < n; i++) {
+		pid_t pid = fork();
+
+		if (pid < 0)
+			break;
+		if (!pid)
+			read_tree_jobs(opt->repo, batch, parent);
+		batch->pids[batch->nr_workers++] = pid;
+	}
+	if (batch->nr_workers)
+		opt->priv->tree_batch = batch;
+	else
+		munmap(batch, sizeof(*batch));
+}
+
+static void finish_tree_jobs(struct merge_options *opt)
+{
+	struct tree_batch *batch = opt->priv->tree_batch;
+	unsigned failed = 0;
+
+	if (!batch)
+		return;
+	__atomic_store_n(&batch->stop, 1, __ATOMIC_RELEASE);
+	for (unsigned i = 0; i < batch->nr_workers; i++) {
+		pid_t ret;
+		int status;
+
+		do {
+			ret = waitpid(batch->pids[i], &status, 0);
+		} while (ret < 0 && errno == EINTR);
+		if (ret < 0 || !WIFEXITED(status) || WEXITSTATUS(status))
+			failed++;
+	}
+
+	trace2_data_intmax("merge", opt->repo, "lookahead/workers", batch->nr_workers);
+	trace2_data_intmax("merge", opt->repo, "lookahead/failed", failed);
+	trace2_data_intmax("merge", opt->repo, "lookahead/hits", batch->hits);
+	trace2_data_intmax("merge", opt->repo, "lookahead/misses", batch->misses);
+	trace2_data_intmax("merge", opt->repo, "lookahead/cache_bytes", batch->reserved);
+	munmap(batch, sizeof(*batch));
+	opt->priv->tree_batch = NULL;
+}
+#else
+static void *fill_deferred_tree(struct merge_options *opt, struct tree_desc *t,
+				const struct object_id *oid)
+{
+	return fill_tree_descriptor(opt->repo, t, oid);
+}
+
+static void start_tree_jobs(struct merge_options *opt UNUSED, int side UNUSED)
+{
+}
+
+static void finish_tree_jobs(struct merge_options *opt UNUSED)
+{
+}
+#endif
+
 static int collect_merge_info_callback(int n,
 				       unsigned long mask,
 				       unsigned long dirmask,
@@ -1280,6 +1684,7 @@ static int collect_merge_info_callback(int n,
 	unsigned prev_dir_rename_mask = renames->dir_rename_mask;
 	unsigned filemask = mask & ~dirmask;
 	unsigned match_mask = 0; /* will be updated below */
+	int compact = 0;
 	unsigned mbase_null = !(mask & 1);
 	unsigned side1_null = !(mask & 2);
 	unsigned side2_null = !(mask & 4);
@@ -1339,6 +1744,30 @@ static int collect_merge_info_callback(int n,
 	p = names;
 	while (!p->mode)
 		p++;
+	if (renames->compact_names) {
+		int added;
+
+		kh_put_ort_names(renames->compact_names, p->path, &added);
+		if (!added) {
+			struct strbuf path = STRBUF_INIT;
+			int ret;
+
+			strbuf_addf(&path, "%s/%s", dirname, p->path);
+			ret = error(_("tree has duplicate entries for '%s'"), path.buf);
+			strbuf_release(&path);
+			return ret;
+		}
+		compact = strmap_get_size(&opti->paths) >= renames->compact_after;
+		/*
+		 * Once a cached restart is warranted, the path map will
+		 * be rebuilt. Unchanged trees and in-place edits can wait
+		 * because they cannot contribute any rename candidates.
+		 */
+		if (compact && (filemask == 0x07 || match_mask == 0x07)) {
+			renames->compact_omitted++;
+			return mask;
+		}
+	}
 	len = traverse_path_len(info, p->pathlen);
 
 	/* +1 in both of the following lines to include the NUL byte */
@@ -1413,19 +1842,31 @@ static int collect_merge_info_callback(int n,
 	collect_rename_info(opt, names, dirname, fullpath,
 			    filemask, dirmask, match_mask);
 
-	/*
-	 * None of the special cases above matched, so we have a
-	 * provisional conflict.  (Rename detection might allow us to
-	 * unconflict some more cases, but that comes later so all we can
-	 * do now is record the different non-null file hashes.)
-	 */
-	if (setup_path_info(opt, &pi, dirname, info->pathlen, fullpath,
-			    names, NULL, 0, df_conflict, filemask, dirmask, 0))
-		return -1; /* Quit traversing */
+	if (compact) {
+		/*
+		 * All additions and deletions still compete in the same
+		 * order. A forced, one-sided walk cannot defer a child,
+		 * so even directories need only a path until the restart.
+		 */
+		renames->compact_omitted++;
+		if (!dirmask)
+			return mask;
+		pi.string = fullpath;
+		ci = NULL;
+	} else {
+		/*
+		 * None of the special cases above matched, so we have
+		 * a provisional conflict. Rename detection may still
+		 * resolve some of these.
+		 */
+		if (setup_path_info(opt, &pi, dirname, info->pathlen, fullpath,
+				    names, NULL, 0, df_conflict, filemask, dirmask, 0))
+			return -1;
 
-	ci = pi.util;
-	VERIFY_CI(ci);
-	ci->match_mask = match_mask;
+		ci = pi.util;
+		VERIFY_CI(ci);
+		ci->match_mask = match_mask;
+	}
 
 	/* If dirmask, recurse into subdirectories */
 	if (dirmask) {
@@ -1448,7 +1889,8 @@ static int collect_merge_info_callback(int n,
 			 * Also defer recursing into new directories; set up a
 			 * few variables to let us do so.
 			 */
-			ci->match_mask = (7 - dirmask);
+			if (ci)
+				ci->match_mask = (7 - dirmask);
 			side = dirmask / 2;
 		}
 		if (renames->dir_rename_mask != 0x07 &&
@@ -1456,6 +1898,7 @@ static int collect_merge_info_callback(int n,
 		    renames->deferred[side].trivial_merges_okay &&
 		    !strset_contains(&renames->deferred[side].target_dirs,
 				     pi.string)) {
+			assert(ci);
 			strintmap_set(&renames->deferred[side].possible_trivial_merges,
 				      pi.string, renames->dir_rename_mask);
 			renames->dir_rename_mask = prev_dir_rename_mask;
@@ -1463,7 +1906,8 @@ static int collect_merge_info_callback(int n,
 		}
 
 		/* We need to recurse */
-		ci->match_mask &= filemask;
+		if (ci)
+			ci->match_mask &= filemask;
 		newinfo = *info;
 		newinfo.prev = info;
 		newinfo.name = p->path;
@@ -1490,19 +1934,14 @@ static int collect_merge_info_callback(int n,
 				const struct object_id *oid = NULL;
 				if (dirmask & 1)
 					oid = &names[i].oid;
-				buf[i] = fill_tree_descriptor(opt->repo,
-							      t + i, oid);
+				buf[i] = fill_deferred_tree(opt, t + i, oid);
 			}
 			dirmask >>= 1;
 		}
 
 		original_dir_name = opti->current_dir_name;
 		opti->current_dir_name = pi.string;
-		if (renames->dir_rename_mask == 0 ||
-		    renames->dir_rename_mask == 0x07)
-			ret = traverse_trees(NULL, 3, t, &newinfo);
-		else
-			ret = traverse_trees_wrapper(NULL, 3, t, &newinfo);
+		ret = traverse_merge_trees(opt, t, &newinfo);
 		opti->current_dir_name = original_dir_name;
 		renames->dir_rename_mask = prev_dir_rename_mask;
 
@@ -1562,14 +2001,25 @@ static void resolve_trivial_directory_merge(struct conflict_info *ci, int side)
 }
 
 static int handle_deferred_entries(struct merge_options *opt,
-				   struct traverse_info *info)
+				   struct traverse_info *info,
+				   int proved_restart)
 {
 	struct rename_info *renames = &opt->priv->renames;
 	struct hashmap_iter iter;
 	struct strmap_entry *entry;
 	int side, ret = 0;
 	int path_count_before, path_count_after = 0;
+	const int wanted_factor = 3;
+	int compact = opt->rename_search_workers > 0 &&
+		opt->detect_renames && !opt->show_rename_progress &&
+		!opt->priv->call_depth && !renames->redo_after_renames &&
+		!renames->needed_limit &&
+		strmap_empty(&renames->cached_pairs[1]) &&
+		strmap_empty(&renames->cached_pairs[2]) &&
+		strset_empty(&renames->cached_irrelevant[1]) &&
+		strset_empty(&renames->cached_irrelevant[2]);
 
+	renames->compact_omitted = 0;
 	path_count_before = strmap_get_size(&opt->priv->paths);
 	for (side = MERGE_SIDE1; side <= MERGE_SIDE2; side++) {
 		unsigned optimization_okay = 1;
@@ -1622,6 +2072,8 @@ static int handle_deferred_entries(struct merge_options *opt,
 			free(dir);
 		}
 		renames->deferred[side].trivial_merges_okay = optimization_okay;
+		if (compact && !optimization_okay)
+			renames->compact_after = st_mult(wanted_factor, path_count_before);
 		/*
 		 * We need to recurse into any directories in
 		 * possible_trivial_merges[side] found in target_dirs[side].
@@ -1632,6 +2084,8 @@ static int handle_deferred_entries(struct merge_options *opt,
 		 * and then we'll also iterate anything added into
 		 * possible_trivial_merges[side] once this loop is done.
 		 */
+		if (!optimization_okay)
+			start_tree_jobs(opt, side);
 		copy = renames->deferred[side].possible_trivial_merges;
 		strintmap_init_with_options(&renames->deferred[side].possible_trivial_merges,
 					    0,
@@ -1672,27 +2126,26 @@ static int handle_deferred_entries(struct merge_options *opt,
 					const struct object_id *oid = NULL;
 					if (dirmask & 1)
 						oid = &ci->stages[i].oid;
-					buf[i] = fill_tree_descriptor(opt->repo,
-								      t+i, oid);
+					buf[i] = fill_deferred_tree(opt, t + i, oid);
 				}
 			}
 
 			ci->match_mask &= ci->filemask;
 			opt->priv->current_dir_name = path;
 			renames->dir_rename_mask = dir_rename_mask;
-			if (renames->dir_rename_mask == 0 ||
-			    renames->dir_rename_mask == 0x07)
-				ret = traverse_trees(NULL, 3, t, info);
-			else
-				ret = traverse_trees_wrapper(NULL, 3, t, info);
+			ret = traverse_merge_trees(opt, t, info);
 
 			for (i = MERGE_BASE; i <= MERGE_SIDE2; i++)
 				free(buf[i]);
 
 			if (ret < 0)
-				return ret;
+				break;
 		}
+		finish_tree_jobs(opt);
+		renames->compact_after = 0;
 		strintmap_clear(&copy);
+		if (ret < 0)
+			return ret;
 		strintmap_for_each_entry(&renames->deferred[side].possible_trivial_merges,
 					 &iter, entry) {
 			const char *path = entry->key;
@@ -1709,6 +2162,9 @@ static int handle_deferred_entries(struct merge_options *opt,
 		if (!optimization_okay || path_count_after)
 			path_count_after = strmap_get_size(&opt->priv->paths);
 	}
+	if (renames->compact_omitted)
+		trace2_data_intmax("merge", opt->repo, "compact/omitted",
+				   renames->compact_omitted);
 	if (path_count_after) {
 		/*
 		 * The choice of wanted_factor here does not affect
@@ -1721,12 +2177,11 @@ static int handle_deferred_entries(struct merge_options *opt,
 		 * 3; see the commit message when this was introduced for
 		 * back of the envelope calculations for this ratio.
 		 */
-		const int wanted_factor = 3;
-
 		/* We should only redo collect_merge_info one time */
 		assert(renames->redo_after_renames == 0);
 
-		if (path_count_after / path_count_before >= wanted_factor) {
+		if (proved_restart ||
+		    path_count_after / path_count_before >= wanted_factor) {
 			renames->redo_after_renames = 1;
 			renames->cached_pairs_valid_side = -1;
 		}
@@ -1734,6 +2189,674 @@ static int handle_deferred_entries(struct merge_options *opt,
 		renames->redo_after_renames = 0;
 	return ret;
 }
+
+#ifdef HAVE_MERGE_RENAME_WORKERS
+/*
+ * Read-only discovery pass for complete, immutable bare
+ * repositories. Failure to prove a deletion leaves ort's search intact.
+ */
+
+#define PROOF_MAX_JOBS (1U << 20)
+
+/*
+ * A null base ID identifies a new directory. A null target ID is
+ * used only to check for unreadable trees under a removed directory.
+ */
+struct proof_job {
+	struct object_id base, target;
+	/* Relative to this deferred root, as in handle_deferred_entries(). */
+	unsigned depth;
+	/* Set after the immutable job has been written in full. */
+	unsigned ready;
+};
+
+/* Counts are disjoint across workers, even for duplicate tree objects. */
+struct proof_counts {
+	/* A clean process exit alone does not prove its input was exhausted. */
+	int complete;
+	uint64_t directories, tree_reads;
+	/* Removed roots counted on the side that still gets a normal walk. */
+	uint64_t deleted_dirs;
+	/* Directories that produced no destinations but were opened anyway. */
+	uint64_t checked_removed;
+	/* A lower bound on paths the ordinary forced walk would collect. */
+	uint64_t paths;
+	/* An upper bound on the destinations remaining after exact matches. */
+	uint64_t additions;
+	/* Nonempty regular additions ruled out by the blob probe. */
+	uint64_t excluded;
+};
+
+/* Any incomplete or ambiguous evidence forces an ordinary merge. */
+enum proof_refusal {
+	PROOF_OK, PROOF_MATCH, PROOF_LIMIT, PROOF_RESTART, PROOF_TREE,
+	PROOF_BLOB, PROOF_QUEUE, PROOF_WORKER, PROOF_DIAGNOSTIC
+};
+
+/* Workers append child directories before marking the parent finished. */
+struct proof_batch {
+	unsigned published, claimed, finished;
+	unsigned refusal;
+	struct proof_counts counts[MERGE_MAX_RENAME_WORKERS];
+	struct proof_job jobs[PROOF_MAX_JOBS];
+};
+
+/* All inputs are inherited at fork. Each worker owns its own blob index. */
+struct proof_worker {
+	struct proof_batch *batch;
+	struct repository *repo;
+	/* NULL when merely counting additions for the ordinary detector. */
+	const struct object_id *sources;
+	unsigned nr, threshold;
+	/* Maximum destination count compatible with merge.renameLimit. */
+	uint64_t addition_limit;
+	struct ort_proof_index *index;
+	struct proof_counts counts;
+};
+
+static int refuse_proof(struct proof_batch *batch, enum proof_refusal reason)
+{
+	__sync_bool_compare_and_swap(&batch->refusal, PROOF_OK, reason);
+	return -1;
+}
+
+static int proof_queue(struct proof_batch *batch,
+		       const struct object_id *base,
+		       const struct object_id *target, unsigned depth)
+{
+	unsigned pos = __atomic_fetch_add(&batch->published, 1, __ATOMIC_RELAXED);
+	struct proof_job *job;
+
+	if (pos >= PROOF_MAX_JOBS)
+		return refuse_proof(batch, PROOF_QUEUE);
+	job = &batch->jobs[pos];
+	if (base)
+		oidcpy(&job->base, base);
+	if (target)
+		oidcpy(&job->target, target);
+	job->depth = depth;
+	__atomic_store_n(&job->ready, 1, __ATOMIC_RELEASE);
+	return 0;
+}
+
+static int proof_add(struct proof_worker *w, unsigned mode,
+		     const struct object_id *oid)
+{
+	int excluded;
+
+	if (++w->counts.additions > w->addition_limit)
+		return refuse_proof(w->batch, PROOF_LIMIT);
+	/*
+	 * Other modes cannot match a regular source. detect_regular_renames()
+	 * also clears rename_empty, excluding even identical empty blobs.
+	 */
+	if (!w->sources || !S_ISREG(mode) ||
+	    is_empty_blob_oid(oid, w->repo->hash_algo))
+		return 0;
+	if (!w->index)
+		w->index = ort_proof_index_new(w->repo, w->sources,
+					       w->nr, w->threshold);
+	if (!w->index)
+		return refuse_proof(w->batch, PROOF_BLOB);
+	excluded = ort_proof_excludes(w->index, oid);
+	if (excluded != 1)
+		return refuse_proof(w->batch, excluded ? PROOF_BLOB : PROOF_MATCH);
+	w->counts.excluded++;
+	return 0;
+}
+
+static int proof_open_tree(struct proof_worker *w, const struct object_id *oid,
+			   struct tree_desc *t, void **buf)
+{
+	enum object_type type;
+	size_t size;
+	struct object_info oi = OBJECT_INFO_INIT;
+
+	if (is_null_oid(oid)) {
+		t->size = 0;
+		return 0;
+	}
+	oi.typep = &type;
+	oi.sizep = &size;
+	oi.contentp = buf;
+	w->counts.tree_reads++;
+	if (odb_read_object_info_extended(w->repo->objects, oid, &oi,
+					  OBJECT_INFO_FOR_PREFETCH |
+					  OBJECT_INFO_QUICK_ALTERNATES) ||
+	    type != OBJ_TREE ||
+	    init_tree_desc_gently(t, oid, *buf, size, 0))
+		return refuse_proof(w->batch, PROOF_TREE);
+	return 0;
+}
+
+static int proof_advance(struct proof_worker *w, struct tree_desc *t,
+			 struct strset *possible_duplicates)
+{
+	struct name_entry prev = t->entry;
+
+	if (is_null_oid(&prev.oid) || strchr(prev.path, '/') ||
+	    update_tree_entry_gently(t))
+		return refuse_proof(w->batch, PROOF_TREE);
+	if (t->size && (!strcmp(prev.path, t->entry.path) ||
+			base_name_compare(prev.path, prev.pathlen, prev.mode,
+					  t->entry.path, t->entry.pathlen,
+					  t->entry.mode) >= 0))
+		return refuse_proof(w->batch, PROOF_TREE);
+
+	/*
+	 * A directory sorts as if its name ended with '/'. A file of
+	 * the same name can be separated from it by entries such as
+	 * "name.ext". Only remember a file if the next entry could
+	 * lie between it and its directory in tree order.
+	 */
+	if (t->size && !S_ISDIR(prev.mode) && t->entry.pathlen > prev.pathlen &&
+	    (unsigned char)t->entry.path[prev.pathlen] < '/' &&
+	    !memcmp(prev.path, t->entry.path, prev.pathlen))
+		strset_add(possible_duplicates, prev.path);
+	if (t->size && S_ISDIR(t->entry.mode) && !strset_empty(possible_duplicates) &&
+	    strset_contains(possible_duplicates, t->entry.path))
+		return refuse_proof(w->batch, PROOF_TREE);
+	return 0;
+}
+
+static int proof_scan(struct proof_worker *w, const struct proof_job *job)
+{
+	struct strset a_files = STRSET_INIT, b_files = STRSET_INIT;
+	struct tree_desc a, b;
+	void *buf[2] = { NULL, NULL };
+	int ret = -1;
+
+	if (job->depth > w->repo->settings.max_allowed_tree_depth)
+		return refuse_proof(w->batch, PROOF_TREE);
+	w->counts.directories++;
+	if (is_null_oid(&job->target))
+		w->counts.checked_removed++;
+	if (proof_open_tree(w, &job->base, &a, &buf[0]) ||
+	    proof_open_tree(w, &job->target, &b, &buf[1]))
+		goto done;
+
+	/*
+	 * Git sorts a directory as if its name ended in '/'. A file
+	 * replaced by a directory, or vice versa, is therefore a removal
+	 * and an addition here. Count only target entries for the restart
+	 * lower bound, even in the presence of such a replacement.
+	 */
+	while (a.size || b.size) {
+		int cmp = !a.size ? 1 : !b.size ? -1 :
+			base_name_compare(a.entry.path, a.entry.pathlen, a.entry.mode,
+					  b.entry.path, b.entry.pathlen, b.entry.mode);
+
+		if (__atomic_load_n(&w->batch->refusal, __ATOMIC_RELAXED))
+			goto done;
+		/*
+		 * The count-only side will be walked again. On the side
+		 * we may skip, even a removed tree can hide a read error.
+		 */
+		if (cmp < 0 && S_ISDIR(a.entry.mode)) {
+			if (!w->sources)
+				w->counts.deleted_dirs++;
+			else if (proof_queue(w->batch, &a.entry.oid, NULL,
+					     job->depth + 1))
+				goto done;
+		}
+		if (cmp >= 0) {
+			w->counts.paths++;
+			if (S_ISDIR(b.entry.mode)) {
+				if ((cmp || !oideq(&a.entry.oid, &b.entry.oid)) &&
+				    proof_queue(w->batch, cmp ? NULL : &a.entry.oid,
+						&b.entry.oid, job->depth + 1))
+					goto done;
+			} else if (cmp && proof_add(w, b.entry.mode, &b.entry.oid)) {
+				goto done;
+			}
+		}
+		if (cmp <= 0 && proof_advance(w, &a, &a_files))
+			goto done;
+		if (cmp >= 0 && proof_advance(w, &b, &b_files))
+			goto done;
+	}
+	ret = 0;
+done:
+	strset_clear(&a_files);
+	strset_clear(&b_files);
+	free(buf[0]);
+	free(buf[1]);
+	return ret;
+}
+
+static void prove_in_worker(struct proof_worker *w, const struct diff_queue_struct *pairs,
+			    unsigned id, unsigned n, pid_t parent)
+{
+	struct proof_batch *batch = w->batch;
+
+	/*
+	 * The span proof is valid under either binary classification. Still
+	 * parse the non-tree attribute sources so bad files cannot silently
+	 * lose a diagnostic. Explicit attribute trees are excluded up front.
+	 */
+	if (!id && w->sources) {
+		struct attr_check *check = attr_check_initl("diff", NULL);
+		git_check_attr(w->repo->index, "probe", check);
+		attr_check_free(check);
+	}
+
+	/* The ordinary foreground walk has already found some additions. */
+	for (unsigned i = id; i < pairs->nr; i += n) {
+		struct diff_filespec *s = pairs->queue[i]->two;
+		if (__atomic_load_n(&batch->refusal, __ATOMIC_RELAXED) ||
+		    (DIFF_FILE_VALID(s) && proof_add(w, s->mode, &s->oid)))
+			return;
+	}
+	while (!__atomic_load_n(&batch->refusal, __ATOMIC_RELAXED)) {
+		unsigned pos = __atomic_fetch_add(&batch->claimed, 1, __ATOMIC_RELAXED);
+		struct proof_job *job;
+
+		if (pos >= PROOF_MAX_JOBS || (!(pos & 1023) && getppid() != parent))
+			return;
+		job = &batch->jobs[pos];
+		while (!__atomic_load_n(&job->ready, __ATOMIC_ACQUIRE)) {
+			unsigned done = __atomic_load_n(&batch->finished, __ATOMIC_ACQUIRE);
+			if (__atomic_load_n(&batch->refusal, __ATOMIC_RELAXED) ||
+			    done >= __atomic_load_n(&batch->published, __ATOMIC_RELAXED) ||
+			    getppid() != parent)
+				return;
+			usleep(100);
+		}
+		if (proof_scan(w, job))
+			return;
+		__atomic_fetch_add(&batch->finished, 1, __ATOMIC_RELEASE);
+	}
+}
+
+/* Speculative failures must not run the parent's atexit handlers. */
+static NORETURN void cancel_proof_worker(const char *msg UNUSED, va_list ap UNUSED)
+{
+	_exit(128);
+}
+
+static void run_proof_workers(struct proof_worker *w,
+			      const struct diff_queue_struct *pairs, unsigned n)
+{
+	struct proof_batch *batch = w->batch;
+	pid_t parent = getpid(), pids[MERGE_MAX_RENAME_WORKERS] = { 0 };
+	unsigned pending = 0;
+	FILE *diagnostics = tmpfile();
+	struct stat st;
+
+	if (!diagnostics) {
+		refuse_proof(batch, PROOF_WORKER);
+		return;
+	}
+	for (unsigned i = 0; i < n; i++) {
+		pid_t pid = fork();
+		if (pid < 0) {
+			refuse_proof(batch, PROOF_WORKER);
+			break;
+		}
+		if (!pid) {
+			set_die_routine(cancel_proof_worker);
+			set_error_routine(cancel_proof_worker);
+			set_warn_routine(cancel_proof_worker);
+			if (dup2(fileno(diagnostics), STDERR_FILENO) < 0)
+				_exit(1);
+			prove_in_worker(w, pairs, i, n, parent);
+			w->counts.complete = 1;
+			batch->counts[i] = w->counts;
+			ort_proof_index_free(w->index);
+			_exit(fflush(stderr) || ferror(stderr) ? 1 : 0);
+		}
+		pids[i] = pid;
+		pending++;
+	}
+
+	/*
+	 * A dead producer could leave other readers waiting for a job.
+	 * Check every child, and abort the proof on any incomplete work.
+	 */
+	while (pending) {
+		for (unsigned i = 0; i < n; i++) {
+			int status;
+			pid_t ret;
+			if (!pids[i])
+				continue;
+			ret = waitpid(pids[i], &status, WNOHANG);
+			if (!ret || (ret < 0 && errno == EINTR))
+				continue;
+			if (ret < 0 || !WIFEXITED(status) || WEXITSTATUS(status) ||
+			    !batch->counts[i].complete)
+				refuse_proof(batch, PROOF_WORKER);
+			pids[i] = 0;
+			pending--;
+		}
+		if (pending)
+			usleep(1000);
+	}
+	if (batch->finished != batch->published)
+		refuse_proof(batch, PROOF_WORKER);
+	if (fstat(fileno(diagnostics), &st) || st.st_size)
+		refuse_proof(batch, PROOF_DIAGNOSTIC);
+	if (fclose(diagnostics))
+		refuse_proof(batch, PROOF_DIAGNOSTIC);
+}
+
+static int proof_within_dir(const char *path, const char *dir)
+{
+	const char *rest;
+	return skip_prefix(path, dir, &rest) && (!*rest || *rest == '/');
+}
+
+/*
+ * Even an otherwise irrelevant exact match can cast a vote for an old
+ * directory. Only votes for ancestors of the old path can be retained
+ * by cleanup_dir_rename_info(). Require every possible voter for every
+ * relevant directory to be a foreground deletion covered by our proof.
+ */
+static int proof_covers_directory_votes(struct rename_info *renames, int side)
+{
+	struct hashmap_iter iter, subiter;
+	struct strmap_entry *dir, *root;
+	struct diff_queue_struct *pairs = &renames->pairs[side];
+	struct strintmap *roots = &renames->deferred[side].possible_trivial_merges;
+
+	strintmap_for_each_entry(&renames->dirs_removed[3 - side], &iter, dir)
+		if ((intptr_t)dir->value != NOT_RELEVANT)
+			return 0;
+	strintmap_for_each_entry(&renames->dirs_removed[side], &iter, dir) {
+		if ((intptr_t)dir->value == NOT_RELEVANT)
+			continue;
+		strintmap_for_each_entry(roots, &subiter, root) {
+			if (proof_within_dir(root->key, dir->key) ||
+			    proof_within_dir(dir->key, root->key))
+				return 0;
+		}
+		for (int i = 0; i < pairs->nr; i++) {
+			struct diff_filepair *p = pairs->queue[i];
+			if (!DIFF_FILE_VALID(p->two) &&
+			    proof_within_dir(p->one->path, dir->key) &&
+			    !strintmap_contains(&renames->relevant_sources[side],
+						p->one->path))
+				return 0;
+		}
+	}
+	return 1;
+}
+
+/*
+ * With no votes, handle_early_known_dir_renames() keeps a location
+ * source only if its directory chain reaches RELEVANT_FOR_SELF. A
+ * source downgraded to RELEVANT_NO_MORE cannot be cached as a delete.
+ */
+static int proof_keeps_location(struct strintmap *dirs, const char *name)
+{
+	char *path = xstrdup(name);
+	char *slash;
+	int relevance = NOT_RELEVANT;
+
+	while ((slash = strrchr(path, '/'))) {
+		*slash = '\0';
+		relevance = strintmap_get(dirs, path);
+		if (relevance != RELEVANT_FOR_ANCESTOR)
+			break;
+	}
+	free(path);
+	return relevance == RELEVANT_FOR_SELF;
+}
+
+/*
+ * With sources == NULL, bound the other side's rename matrix using
+ * tree entries alone. Its additions are ranked later by diffcore.
+ * For two active sides, joint_paths accumulates a lower bound for the
+ * path count that a full walk would add to the initial map.
+ */
+static enum proof_refusal scan_proof_side(struct merge_options *opt, int side,
+					  unsigned n, const struct object_id *sources,
+					  unsigned locations, uint64_t *joint_paths)
+{
+	struct rename_info *renames = &opt->priv->renames;
+	struct proof_worker w = { .repo = opt->repo, .sources = sources };
+	struct proof_batch *batch;
+	struct proof_counts total = { 0 };
+	struct strintmap *dirs = &renames->deferred[side].possible_trivial_merges;
+	struct diff_queue_struct *pairs = &renames->pairs[side];
+	struct hashmap_iter iter;
+	struct strmap_entry *entry;
+	uint64_t foreground = strmap_get_size(&opt->priv->paths);
+	uint64_t limit = opt->rename_limit > 0 ? opt->rename_limit : 7000;
+	unsigned new_candidate_dirs = 0;
+	enum proof_refusal refusal;
+
+	w.nr = strintmap_get_size(&renames->relevant_sources[side]);
+	w.threshold = opt->rename_score ? opt->rename_score : DEFAULT_RENAME_SCORE;
+	w.addition_limit = limit * limit / w.nr;
+	batch = mmap(NULL, sizeof(*batch), PROT_READ | PROT_WRITE,
+		     MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+	if (batch == MAP_FAILED)
+		return PROOF_WORKER;
+	w.batch = batch;
+	if (joint_paths)
+		trace2_data_intmax("merge", opt->repo, "proof/side", side);
+	strintmap_for_each_entry(dirs, &iter, entry) {
+		struct conflict_info *ci = strmap_get(&opt->priv->paths, entry->key);
+		if (!ci || ci->merged.clean || ci->filemask ||
+		    ci->match_mask != (7 ^ (1 << side))) {
+			refuse_proof(batch, PROOF_TREE);
+			break;
+		}
+		if (!(ci->dirmask & (1 << side))) {
+			if (!sources)
+				total.deleted_dirs++;
+			else if (proof_queue(batch, &ci->stages[0].oid, NULL, 1))
+				break;
+			continue;
+		}
+		/*
+		 * An addition below a new candidate-only root can make its
+		 * immediate directory relevant. No base files under the new
+		 * root can vote for a target rename. An addition directly in
+		 * the removed parent would already have exposed its voters
+		 * in the first walk.
+		 */
+		if ((intptr_t)entry->value) {
+			if (sources || ci->dirmask != (1 << side) ||
+			    (intptr_t)entry->value != (1 << side)) {
+				refuse_proof(batch, PROOF_TREE);
+				break;
+			}
+			new_candidate_dirs++;
+		}
+		if (proof_queue(batch, ci->dirmask & 1 ? &ci->stages[0].oid : NULL,
+				&ci->stages[side].oid, 1))
+			break;
+	}
+	if (!joint_paths && !batch->published)
+		refuse_proof(batch, PROOF_RESTART);
+	if (!batch->refusal)
+		run_proof_workers(&w, pairs, n);
+	for (unsigned i = 0; i < n; i++) {
+		struct proof_counts *c = &batch->counts[i];
+		total.directories += c->directories;
+		total.tree_reads += c->tree_reads;
+		total.deleted_dirs += c->deleted_dirs;
+		total.checked_removed += c->checked_removed;
+		total.paths += c->paths;
+		total.additions += c->additions;
+		total.excluded += c->excluded;
+	}
+	/*
+	 * Stock ort discards unrelated exact pairs only on a cached
+	 * restart. Each root was deferred before descending into it and
+	 * only on one side. Thus the two entry counts are disjoint, and
+	 * neither includes any path already in the foreground map.
+	 */
+	if (joint_paths)
+		*joint_paths += total.paths;
+	if (sources && (joint_paths ? *joint_paths : total.paths) < 2 * foreground)
+		refuse_proof(batch, PROOF_RESTART);
+	if (total.additions > w.addition_limit)
+		refuse_proof(batch, PROOF_LIMIT);
+	trace2_data_intmax("merge", opt->repo, "proof/sources", w.nr);
+	trace2_data_intmax("merge", opt->repo, "proof/location", locations);
+	trace2_data_intmax("merge", opt->repo, "proof/foreground", foreground);
+	trace2_data_intmax("merge", opt->repo, "proof/target_entries", total.paths);
+	trace2_data_intmax("merge", opt->repo, "proof/directories", total.directories);
+	trace2_data_intmax("merge", opt->repo, "proof/tree_reads", total.tree_reads);
+	trace2_data_intmax("merge", opt->repo, "proof/deleted_dirs", total.deleted_dirs);
+	if (new_candidate_dirs)
+		trace2_data_intmax("merge", opt->repo, "proof/new_candidate_dirs", new_candidate_dirs);
+	if (sources)
+		trace2_data_intmax("merge", opt->repo, "proof/checked_removed", total.checked_removed);
+	trace2_data_intmax("merge", opt->repo, "proof/additions", total.additions);
+	trace2_data_intmax("merge", opt->repo, "proof/excluded", total.excluded);
+	refusal = batch->refusal;
+	munmap(batch, sizeof(*batch));
+	return refusal;
+}
+
+/*
+ * Candidate sources must also be target sources. The target can have
+ * additional sources needed for content or directory location. Each
+ * side tallies its own directory moves. proof_covers_directory_votes()
+ * rejects every active candidate directory and requires all possible
+ * target voters, including shared paths, to be in the deletion proof.
+ */
+static int proof_covers_candidate(struct rename_info *renames, int side)
+{
+	struct hashmap_iter iter;
+	struct strmap_entry *entry;
+	int candidate = 3 - side;
+
+	strintmap_for_each_entry(&renames->relevant_sources[candidate], &iter, entry)
+		if ((intptr_t)entry->value != RELEVANT_CONTENT ||
+		    strintmap_get(&renames->relevant_sources[side], entry->key) !=
+		    RELEVANT_CONTENT)
+			return 0;
+	return renames->pairs[candidate].nr > 0;
+}
+
+/*
+ * Bypass discovery on one side only when every relevant deletion on
+ * that side is proven. Return true when ort must still run the other
+ * side's normal detector and restart with both caches.
+ */
+static int try_proving_deletions(struct merge_options *opt)
+{
+	unsigned n = opt->deletion_scan_workers;
+	struct rename_info *renames = &opt->priv->renames;
+	struct object_id *sources;
+	struct diff_queue_struct *pairs;
+	struct hashmap_iter iter;
+	struct strmap_entry *entry;
+	unsigned side, nr, k = 0, locations = 0;
+	uint64_t paths = 0;
+	int i, j, both, proved_restart = 0;
+	enum proof_refusal refusal = PROOF_OK;
+	static const char *const reasons[] = {
+		"proved", "possible match", "rename limit", "no guaranteed restart",
+		"tree", "blob", "queue capacity", "worker", "diagnostic"
+	};
+
+	if (!n || n > MERGE_MAX_RENAME_WORKERS || opt->priv->call_depth ||
+	    !__atomic_always_lock_free(sizeof(unsigned), NULL) ||
+	    renames->redo_after_renames || renames->needed_limit)
+		return 0;
+	for (i = MERGE_SIDE1; i <= MERGE_SIDE2; i++) {
+		if (!strmap_empty(&renames->cached_pairs[i]) ||
+		    !strset_empty(&renames->cached_irrelevant[i]) ||
+		    !strmap_empty(&renames->dir_rename_count[i]))
+			return 0;
+	}
+	both = !strintmap_empty(&renames->relevant_sources[1]) &&
+	       !strintmap_empty(&renames->relevant_sources[2]);
+	if (both) {
+		/*
+		 * Either side can supply the deletion. Prefer the first
+		 * argument when both sides still have deferred directories.
+		 * Never try the reverse direction after an inconclusive scan.
+		 */
+		side = strintmap_empty(&renames->deferred[1].possible_trivial_merges) ?
+			MERGE_SIDE2 : MERGE_SIDE1;
+		if (!proof_covers_candidate(renames, side))
+			return 0;
+	} else {
+		side = strintmap_empty(&renames->relevant_sources[1]) ? 2 : 1;
+	}
+	pairs = &renames->pairs[side];
+	nr = strintmap_get_size(&renames->relevant_sources[side]);
+	if (!nr || nr > 512 ||
+	    strintmap_empty(&renames->deferred[side].possible_trivial_merges) ||
+	    !proof_covers_directory_votes(renames, side))
+		return 0;
+	ALLOC_ARRAY(sources, nr);
+	strintmap_for_each_entry(&renames->relevant_sources[side], &iter, entry) {
+		struct conflict_info *ci = strmap_get(&opt->priv->paths, entry->key);
+		int shared = both && strintmap_contains(&renames->relevant_sources[3 - side],
+							entry->key);
+
+		if ((intptr_t)entry->value == RELEVANT_LOCATION) {
+			if (!proof_keeps_location(&renames->dirs_removed[side],
+						  entry->key))
+				goto out;
+			locations++;
+		} else if ((intptr_t)entry->value != RELEVANT_CONTENT) {
+			goto out;
+		}
+		if (!ci || ci->merged.clean || ci->dirmask ||
+		    ci->filemask != (shared ? 1 : (7 ^ (1 << side))) ||
+		    !S_ISREG(ci->stages[0].mode))
+			goto out;
+		oidcpy(&sources[k++], &ci->stages[0].oid);
+	}
+	trace2_region_enter("merge", "prove deletions", opt->repo);
+	if (both) {
+		refusal = scan_proof_side(opt, 3 - side, n, NULL, 0, &paths);
+		trace2_data_string("merge", opt->repo, "proof/side_result",
+				   refusal == PROOF_OK ? "counted" : reasons[refusal]);
+	}
+	if (refusal == PROOF_OK) {
+		refusal = scan_proof_side(opt, side, n, sources, locations,
+					  both ? &paths : NULL);
+		if (both)
+			trace2_data_string("merge", opt->repo, "proof/side_result",
+					   reasons[refusal]);
+	}
+	if (both && refusal == PROOF_OK)
+		trace2_data_intmax("merge", opt->repo, "proof/target", side);
+	trace2_data_string("merge", opt->repo, "proof/result",
+			   both && refusal == PROOF_OK ? "proved target" : reasons[refusal]);
+	if (refusal == PROOF_OK) {
+		/*
+		 * Reproduce exactly the deletions that would be cached and
+		 * omitted from add_pair() on the second foreground walk.
+		 */
+		strintmap_for_each_entry(&renames->relevant_sources[side], &iter, entry)
+			strmap_put(&renames->cached_pairs[side], entry->key, NULL);
+		for (i = j = 0; i < pairs->nr; i++) {
+			struct diff_filepair *pair = pairs->queue[i];
+			if (!DIFF_FILE_VALID(pair->two) &&
+			    strmap_contains(&renames->cached_pairs[side], pair->one->path))
+				pool_diff_free_filepair(&opt->priv->pool, pair);
+			else
+				pairs->queue[j++] = pair;
+		}
+		pairs->nr = j;
+		/*
+		 * The smaller path map might not trigger a restart on its own.
+		 * Preserve the ordinary restart after ranking the candidate so
+		 * ort still discards unrelated exact pairs on both sides.
+		 */
+		proved_restart = both;
+	}
+	trace2_region_leave("merge", "prove deletions", opt->repo);
+out:
+	free(sources);
+	return proved_restart;
+}
+#else
+static int try_proving_deletions(struct merge_options *opt UNUSED)
+{
+	return 0;
+}
+#endif
 
 static int collect_merge_info(struct merge_options *opt,
 			      struct tree *merge_base,
@@ -1761,8 +2884,10 @@ static int collect_merge_info(struct merge_options *opt,
 
 	trace2_region_enter("merge", "traverse_trees", opt->repo);
 	ret = traverse_trees(NULL, 3, t, &info);
-	if (ret == 0)
-		ret = handle_deferred_entries(opt, &info);
+	if (ret == 0) {
+		int proved_restart = try_proving_deletions(opt);
+		ret = handle_deferred_entries(opt, &info, proved_restart);
+	}
 	trace2_region_leave("merge", "traverse_trees", opt->repo);
 
 	return ret;
@@ -3453,6 +4578,8 @@ static int detect_regular_renames(struct merge_options *opt,
 		diff_opts.rename_limit = 7000;
 	diff_opts.rename_score = opt->rename_score;
 	diff_opts.show_rename_progress = opt->show_rename_progress;
+	if (!opt->priv->call_depth)
+		diff_opts.rename_search_workers = opt->rename_search_workers;
 	diff_opts.output_format = DIFF_FORMAT_NO_OUTPUT;
 	diff_setup_done(&diff_opts);
 
@@ -3572,6 +4699,16 @@ static int detect_and_process_renames(struct merge_options *opt)
 	if (renames->needed_limit) {
 		renames->cached_pairs_valid_side = 0;
 		renames->redo_after_renames = 0;
+		if (renames->compact_omitted) {
+			/*
+			 * A partial search cannot seed the cached restart.
+			 * Retry with a complete path map and no cached pairs.
+			 * needed_limit disables compact collection on retry.
+			 */
+			trace2_data_intmax("merge", opt->repo, "compact/retry", 1);
+			trace2_region_leave("merge", "regular renames", opt->repo);
+			goto cleanup;
+		}
 	}
 	if (renames->redo_after_renames && detection_run) {
 		int i, side;
@@ -5277,7 +6414,10 @@ redo:
 	trace2_region_enter("merge", "renames", opt->repo);
 	result->clean = detect_and_process_renames(opt);
 	trace2_region_leave("merge", "renames", opt->repo);
-	if (opt->priv->renames.redo_after_renames == 2) {
+	if (opt->priv->renames.redo_after_renames == 2 ||
+	    opt->priv->renames.compact_omitted) {
+		assert(opt->priv->renames.redo_after_renames == 2 ||
+		       opt->priv->renames.needed_limit);
 		trace2_region_enter("merge", "reset_maps", opt->repo);
 		clear_or_reinit_internal_opts(opt->priv, 1);
 		trace2_region_leave("merge", "reset_maps", opt->repo);
