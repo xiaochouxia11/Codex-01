@@ -59,6 +59,55 @@ function matches(interfaces: unknown, rpcUrl: string) {
   );
 }
 
+// The generated decoder expands even scalar entries into full messages with
+// default fields. Check repeated messages before that allocation.
+function checkCardEntries(raw: Record<string, unknown>) {
+  function checkList(value: unknown, check: (entry: unknown) => void = object) {
+    if (value == null) return;
+    if (!Array.isArray(value)) throw new A2AError('protocol', false);
+    value.forEach(check);
+  }
+  function checkMap(value: unknown) {
+    if (value == null) return;
+    const entries = object(value);
+    for (const key in entries) object(entries[key]);
+  }
+  function checkRequirements(owner: Record<string, unknown>) {
+    checkList(
+      owner.securityRequirements ?? owner.security_requirements,
+      (entry) => checkMap(object(entry).schemes),
+    );
+  }
+
+  checkList(raw.supportedInterfaces);
+  checkList(raw.signatures);
+  if (raw.capabilities !== undefined) {
+    const { extensions } = object(raw.capabilities);
+    if (extensions === null) throw new A2AError('protocol', false);
+    checkList(extensions);
+  }
+  checkMap(raw.securitySchemes ?? raw.security_schemes);
+  checkRequirements(raw);
+
+  // A2A requires these three strings. Count their minimum ASCII bytes and
+  // a separator, even when the SDK omits default values on the wire.
+  const skillBytes = '{"id":"","name":"","description":""},'.length;
+  if (Array.isArray(raw.skills) && raw.skills.length * skillBytes > limit) {
+    throw new A2AError('protocol', false);
+  }
+  checkList(raw.skills, (entry) => {
+    const skill = object(entry);
+    if (
+      (skill.id != null && typeof skill.id !== 'string') ||
+      (skill.name != null && typeof skill.name !== 'string') ||
+      (skill.description != null && typeof skill.description !== 'string')
+    ) {
+      throw new A2AError('protocol', false);
+    }
+    checkRequirements(skill);
+  });
+}
+
 function checkCard(card: AgentCard, rpcUrl: string) {
   if (
     card.capabilities?.extensions.some((e) => e.required) ||
@@ -172,6 +221,7 @@ export async function operate<T>(
   const controller = new AbortController();
   const { signal } = controller;
   let dispatched = false;
+  let cancelBodylessFetch = false;
   const abort = () => controller.abort();
   const timer = setTimeout(abort, config.timeoutMs);
   caller?.addEventListener('abort', abort, { once: true });
@@ -216,19 +266,17 @@ export async function operate<T>(
         dispatched,
       );
     }
+    // Fetch can hide an unfinished response body, leaving no reader to cancel.
+    cancelBodylessFetch = response.body === null;
     return readResponse(response, signal);
   }
   async function discover() {
     if (config.card) return structuredClone(config.card);
     const raw = await request();
-    if (
-      !matches(raw.supportedInterfaces, config.rpcUrl) ||
-      (raw.capabilities !== undefined &&
-        object(raw.capabilities).extensions !== undefined &&
-        !Array.isArray(object(raw.capabilities).extensions))
-    ) {
+    if (!matches(raw.supportedInterfaces, config.rpcUrl)) {
       throw new A2AError('protocol', false);
     }
+    checkCardEntries(raw);
     return checkCard(AgentCard.fromJSON(raw), config.rpcUrl);
   }
   async function rpc(method: Method, params: unknown) {
@@ -271,5 +319,7 @@ export async function operate<T>(
     clearTimeout(timer);
     signal.removeEventListener('abort', interrupt);
     caller?.removeEventListener('abort', abort);
+    // Abort after classifying the failure so it does not become a timeout.
+    if (cancelBodylessFetch) abort();
   }
 }
