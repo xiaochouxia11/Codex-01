@@ -3,10 +3,13 @@
 import re
 import json
 import math
+import stringprep
+from socket import inet_aton
 from typing import Any, TypeGuard
 from pathlib import Path
-from ipaddress import IPv4Address
+from unicodedata import category, combining, normalize
 from urllib.parse import SplitResult, unquote, urlsplit
+from collections.abc import Iterable
 
 CHAT_CREATE = "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create"
 RESPONSES_CREATE = "https://developers.openai.com/api/reference/resources/responses/methods/create"
@@ -134,6 +137,25 @@ def _check_chat_logprobs(
     return []
 
 
+def _function_tool_paths(settings: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Find the first declared function and the first collection we can't safely inspect."""
+    confirmed = unchecked = None
+    for field in ("functions", "tools"):
+        items = settings.get(field)
+        # Only inspect plain lists and tuples. Other iterables may be single-use.
+        if type(items) in (list, tuple):
+            if not items or confirmed:
+                continue
+            if field == "functions" or any(
+                isinstance(tool, dict) and isinstance(tool.get("type"), str) and tool["type"] == "function"
+                for tool in items
+            ):
+                confirmed = "/" + field
+        elif isinstance(items, Iterable) and not isinstance(items, (str, bytes, dict)):
+            unchecked = unchecked or "/" + field
+    return confirmed, unchecked
+
+
 def check_settings(model: object, settings: object) -> list[dict[str, Any]]:
     rule = METADATA["settings"].get(model) if isinstance(model, str) else None
     chat_effort = settings.get("reasoning_effort") if isinstance(settings, dict) else None
@@ -164,16 +186,29 @@ def check_settings(model: object, settings: object) -> list[dict[str, Any]]:
     if effort is None:
         effort = rule.get("default_effort")
     unverified = rule.get("unverified_chat_efforts", []) if chat else []
+    tool_path = unchecked_path = None
+    if chat and rule.get("chat_function_tools_require_none"):
+        tool_path, unchecked_path = _function_tool_paths(settings)
     allowed = [value for value in rule["efforts"] if value not in unverified]
-    if effort is not None and effort not in rule["efforts"]:
-        return [diagnostic("unsupported_effort", path, allowed, rule["source"])]
+    if tool_path or unchecked_path:
+        allowed = ["none"] if "none" in allowed else []
+    unsupported = effort is not None and effort not in rule["efforts"]
+    result = []
+    if unsupported or (tool_path and allowed and effort != "none"):
+        result.append(diagnostic("unsupported_effort", path, allowed, rule["source"]))
+    elif chat_effort in unverified:
+        result.append(diagnostic("unverified_effort", path, allowed, rule["source"]))
+    if tool_path and not allowed:
+        result.append(diagnostic("unsupported_parameter", tool_path, [], rule["source"]))
+    if unchecked_path:
+        advice = "convert to a list once and use the same list for check_settings and the request"
+        result.append(diagnostic("unverified_tools", unchecked_path, [advice], CHAT_CREATE))
+    if unsupported:
+        return result
     reasoning_enabled = effort is not None and effort != "none"
     restricted = rule.get("none_only", []) if reasoning_enabled else []
     source = CHAT_CREATE if chat else RESPONSES_CREATE
     correction = "reasoning_effort=none" if chat else "reasoning.effort=none"
-    result = []
-    if chat_effort in unverified:
-        result.append(diagnostic("unverified_effort", path, allowed, rule["source"]))
     for field, maximum in (("temperature", 2), ("top_p", 1)):
         value = settings.get(field)
         if value is None:
@@ -220,7 +255,8 @@ def check_settings(model: object, settings: object) -> list[dict[str, Any]]:
 
 
 def _valid_image_data_url(value: str) -> bool:
-    match = re.fullmatch(r"data:image/[^:;,]+;base64,([A-Za-z0-9+/]+)(={0,2})", value)
+    # Match one MIME subtype token. A raw # starts a URL fragment.
+    match = re.fullmatch(r"data:image/[A-Za-z0-9!$%&'*+.^_`{|}~-]+;base64,([A-Za-z0-9+/]+)(={0,2})", value)
     if not match or (len(value) - match.start(1)) % 4:
         return False
     # Each padding character leaves two unused bits in the last Base64 symbol.
@@ -236,13 +272,31 @@ def _valid_image_host(parsed: SplitResult) -> bool:
     if "[" in parsed.netloc:
         # urlsplit validates the address but also accepts IPv6 zone identifiers.
         return re.fullmatch(r"\[[0-9A-Fa-f:.]+\](?::[0-9]*)?", parsed.netloc) is not None
-    host = unquote(host, errors="strict").removesuffix(".")
-    if re.search(r"[\s\x00-\x1f\x7f#%/:<>?@\[\\\]^|]", host):
+    host = unquote(host, errors="strict")
+    forbidden = r"[\s\x00-\x1f\x7f#%/:<>?@\[\\\]^|]"
+    if re.search(forbidden, host):
         return False
-    # Validate only unambiguous dotted decimal addresses.
-    labels = host.split(".", 4)
-    if len(labels) == 4 and all(re.fullmatch(r"0|[1-9][0-9]*", label) for label in labels):
-        IPv4Address(host)
+    if not host.isascii():
+        # Check common Unicode mappings after percent decoding, without doing DNS lookups.
+        host = re.sub(r"[\u00ad\u034f\u200b\u2060\ufe00-\ufe0f\ufeff]", "", host)
+        host = normalize("NFKC", host).replace("\u3002", ".")
+        if not host or re.search(forbidden, host):
+            return False
+        for i, char in enumerate(host):
+            # Private use, surrogates, noncharacters and replacement markers (RFC 3454, C.3-C.6).
+            if category(char) in ("Co", "Cs") or stringprep.in_table_c4(char) or stringprep.in_table_c6(char):
+                return False
+            # A nonzero combining class cannot start a domain label.
+            if (i == 0 or host[i - 1] == ".") and combining(char):
+                return False
+            # Neither join control can start a label or follow ASCII (RFC 5892, Appendix A).
+            if char in "\u200c\u200d" and (i == 0 or host[i - 1].isascii()):
+                return False
+    # URL hosts ending in a number must parse as IPv4. inet_aton performs no lookup.
+    host = host.removesuffix(".")
+    if re.fullmatch(r"[0-9]+|0[xX][0-9A-Fa-f]*", host.rpartition(".")[2]):
+        # The URL standard treats a bare hexadecimal prefix as zero.
+        inet_aton(re.sub(r"(^|\.)0[xX](?=\.|$)", r"\g<1>0", host))
     return True
 
 
@@ -251,7 +305,7 @@ def check_image_url(value: object) -> list[dict[str, Any]]:
     valid = False
     if isinstance(value, str) and not re.search(r"[\s\x00-\x1f\x7f\\]", value):
         # The API checks literal prefixes. A valid URL scheme can still need different casing.
-        if re.match(r"^(?:https?://|data:image/)", value, re.IGNORECASE) and not value.startswith(
+        if re.match(r"^(?:https?://|data:image/)", value, re.ASCII | re.IGNORECASE) and not value.startswith(
             ("http://", "https://", "data:image/")
         ):
             return [
@@ -269,7 +323,7 @@ def check_image_url(value: object) -> list[dict[str, Any]]:
                 try:
                     parsed = urlsplit(authority)
                     valid = parsed.port != 0 and _valid_image_host(parsed)
-                except ValueError:
+                except (ValueError, OSError):
                     # Report malformed hosts and ports without echoing the URL.
                     valid = False
     return (
@@ -369,6 +423,10 @@ def lint_schema(schema: object) -> list[dict[str, Any]]:
         def issue(code: str, field: str, allowed: list[Any], path: str = path) -> None:
             result.append(diagnostic(code, path + "/" + field, allowed, METADATA["schema_source"]))
 
+        # An anyOf branch can be ignored when another branch satisfies a literal.
+        in_any_of = "/anyOf/" in path
+        if (not in_any_of or direct_branch) and "allOf" in node:
+            issue("schema_all_of", "allOf", ["express the same constraints without allOf"])
         root = path == "/schema"
         kind = node.get("type", parent_type)
         types = kind if isinstance(kind, list) else [kind]
@@ -376,10 +434,6 @@ def lint_schema(schema: object) -> list[dict[str, Any]]:
             issue("schema_root_type", "type", ["object"])
         if root and "anyOf" in node:
             issue("schema_root_union", "anyOf", ["omit anyOf at root"])
-        # An anyOf branch can be ignored when another branch satisfies a literal.
-        in_any_of = "/anyOf/" in path
-        if (not in_any_of or direct_branch) and "allOf" in node:
-            issue("schema_all_of", "allOf", ["express the same constraints without allOf"])
         if len(types) > 1000:
             truncated = True
             types = []
@@ -494,7 +548,7 @@ def lint_schema(schema: object) -> list[dict[str, Any]]:
             )
         )
     if not isinstance(schema, dict):
-        result.append(diagnostic("schema_object", "/schema/", ["object schema"], METADATA["schema_source"]))
+        result.append(diagnostic("schema_object", "/schema", ["object schema"], METADATA["schema_source"]))
     return result
 
 

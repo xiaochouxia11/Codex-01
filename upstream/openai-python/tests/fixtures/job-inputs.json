@@ -276,6 +276,65 @@
       "allowed": [["none", "low", "medium", "high"]]
     },
     {
+      "model": "gpt-5.4",
+      "settings": {
+        "reasoning_effort": "minimal",
+        "tools": [{ "type": "function", "function": { "name": "example" } }]
+      },
+      "codes": ["unsupported_effort"],
+      "paths": ["/reasoning_effort"],
+      "allowed": [["none"]]
+    },
+    {
+      "model": "gpt-5.4",
+      "settings": { "reasoning_effort": "medium", "functions": [{ "name": "example" }], "top_p": 0 },
+      "codes": ["unsupported_effort", "requires_none_effort"],
+      "paths": ["/reasoning_effort", "/top_p"],
+      "allowed": [["none"], ["omit field", "set top_p=0.5 with reasoning_effort=none"]]
+    },
+    {
+      "model": "gpt-5.4",
+      "settings": { "messages": [], "tools": [{ "type": "function", "function": { "name": "example" } }] },
+      "codes": []
+    },
+    {
+      "model": "gpt-6.3-astra",
+      "settings": {
+        "reasoning_effort": "none",
+        "tools": [{ "type": "function", "function": { "name": "example" } }]
+      },
+      "codes": ["unsupported_effort", "unsupported_parameter"],
+      "paths": ["/reasoning_effort", "/tools"],
+      "allowed": [[], []]
+    },
+    {
+      "model": "gpt-6.3-astra",
+      "settings": { "reasoning_effort": "max", "functions": [{ "name": "example" }] },
+      "codes": ["unverified_effort", "unsupported_parameter"],
+      "paths": ["/reasoning_effort", "/functions"],
+      "allowed": [[], []]
+    },
+    {
+      "model": "gpt-6.3-astra",
+      "settings": { "messages": [], "tools": [{ "type": "function", "function": { "name": "example" } }] },
+      "codes": ["unsupported_parameter"],
+      "paths": ["/tools"],
+      "allowed": [[]]
+    },
+    {
+      "model": "gpt-6.3-astra",
+      "settings": { "reasoning": { "effort": "max" }, "tools": [{ "type": "function", "name": "example" }] },
+      "codes": []
+    },
+    {
+      "model": "gpt-5.4",
+      "settings": {
+        "reasoning_effort": "medium",
+        "tools": [{ "type": "custom", "custom": { "name": "example" } }]
+      },
+      "codes": []
+    },
+    {
       "model": "gpt-6.3-astra",
       "settings": {
         "reasoning_effort": "none"
@@ -2316,6 +2375,11 @@
       },
       "codes": ["schema_missing_type"],
       "paths": ["/schema/properties/@0/anyOf/1/items/type"]
+    },
+    {
+      "value": null,
+      "codes": ["schema_object"],
+      "paths": ["/schema"]
     }
   ],
   "content": [
@@ -2463,6 +2527,28 @@
         ["omit image_url and use a valid file_id", "omit file_id and supply a valid image_url"],
         ["omit image_url and use a valid file_id", "omit file_id and supply a valid image_url"]
       ]
+    },
+    {
+      "value": [
+        {
+          "type": "input_image",
+          "image_url": "data:image/png/path;base64,YQ=="
+        },
+        {
+          "type": "input_image",
+          "image_url": "data:image/png;base64,YQ=="
+        },
+        {
+          "type": "input_image",
+          "image_url": "https://192%EF%B8%8F.0.2.1/a"
+        },
+        {
+          "type": "input_image",
+          "image_url": "https://%EF%B8%8F/a"
+        }
+      ],
+      "codes": ["image_url_syntax", "image_url_syntax"],
+      "paths": ["/content/0/image_url", "/content/3/image_url"]
     }
   ],
   "sampling": [
