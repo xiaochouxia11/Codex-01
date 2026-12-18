@@ -1120,8 +1120,7 @@ async fn history_lookup_response_is_routed_to_requesting_thread() -> Result<()> 
     codex_message_history::append_entry("local prompt", thread_id, &history_config).await?;
     let (log_id, _) = codex_message_history::history_metadata(&history_config).await;
 
-    app.lookup_message_history_entry(thread_id, /*offset*/ 0, log_id)
-        .await?;
+    app.lookup_message_history_entry(thread_id, /*offset*/ 0, log_id);
 
     let app_event = tokio::time::timeout(Duration::from_secs(1), app_event_rx.recv())
         .await
@@ -1146,8 +1145,7 @@ async fn history_lookup_response_is_routed_to_requesting_thread() -> Result<()> 
     );
 
     let cursor = codex_message_history::HistoryBatchCursor::new(/*end_offset*/ 1);
-    app.lookup_message_history_batch(thread_id, cursor, log_id)
-        .await?;
+    app.lookup_message_history_batch(thread_id, cursor, log_id);
     let app_event = tokio::time::timeout(Duration::from_secs(1), app_event_rx.recv())
         .await
         .expect("history batch lookup should emit an app event")
@@ -5158,6 +5156,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
         .on_terminal_resize(/*width*/ 16);
     let streaming = side_frame(&mut app, &mut tui, size)?;
     let item = ThreadItemPayload::AgentMessage {
+        file_environment: None,
         moderation: None,
         id: "reply".into(),
         text: "Already visible while unfocused.".into(),
@@ -7221,6 +7220,7 @@ async fn active_thread_file_change_approval_recovers_buffered_changes() {
                 thread_id.to_string(),
                 "turn-active-approval".to_string(),
                 ThreadItemPayload::AgentMessage {
+                    file_environment: None,
                     moderation: None,
                     id: "agent-1".to_string(),
                     text: "streaming".to_string(),
@@ -12242,6 +12242,7 @@ async fn replay_thread_snapshot_replays_turn_history_in_order() {
                             }],
                         }),
                         ThreadItem::untimed(ThreadItemPayload::AgentMessage {
+                            file_environment: None,
                             moderation: None,
                             id: "assistant-2".to_string(),
                             text: "done".to_string(),
