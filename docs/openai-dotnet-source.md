@@ -1,8 +1,8 @@
 # openai/openai-dotnet 同步记录
 
 - 上游：https://github.com/openai/openai-dotnet
-- 上游提交：fd490a78b1fe539fe8357ed6bbd5cec34b6ae69b
-- 上游 tree：ff4d2ef9f0cc338dc1332120736170162008fc33
+- 上游提交：f9a7f18d11ae00dcf274f8b0d574f45aef4cbad2
+- 上游 tree：7051499f2ee3c69772a7118c4a99c8269b045e3e
 - 目录：upstream/openai-dotnet/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
