@@ -9,6 +9,14 @@
       "mode": "100644",
       "sha256": "e1de713bb3e5220e6243058a607a53c1b1fc3086a800ad662383f79d86b6c1e2"
     },
+    "generated/commands/adminorganizationapikeyexpirypolicy.go": {
+      "mode": "100644",
+      "sha256": "c4058441367c93e38de0ff01b093d3e701e16c91491b9edea3bbe7b4e201eeb9"
+    },
+    "generated/commands/adminorganizationapikeyexpirypolicy_test.go": {
+      "mode": "100644",
+      "sha256": "c34b32bd5910ef786c30a625ea61e0827c92f23a719054f1ed7afca9541de7cf"
+    },
     "generated/commands/adminorganizationauditlog.go": {
       "mode": "100644",
       "sha256": "7b4079937efc63a1618e31e225f3a269afc741d7cbd3ea707fe80091ae2faa91"
@@ -112,6 +120,14 @@
     "generated/commands/adminorganizationprojectapikey_test.go": {
       "mode": "100644",
       "sha256": "8a652d6d4a6f143a03ae829d6980e12765e9a0811bab08095c4029fabd460fcb"
+    },
+    "generated/commands/adminorganizationprojectapikeyexpirypolicy.go": {
+      "mode": "100644",
+      "sha256": "10f9b1614c2a90e19e996fbf636c5023d8bbb883a7e8e76e669e66afd467ddae"
+    },
+    "generated/commands/adminorganizationprojectapikeyexpirypolicy_test.go": {
+      "mode": "100644",
+      "sha256": "d03e05bb5cda4fcab173a0e5ddbe4061c0bb8e1116b2ba55d438a54b7a49731d"
     },
     "generated/commands/adminorganizationprojectcertificate.go": {
       "mode": "100644",
@@ -387,7 +403,7 @@
     },
     "generated/commands/betaresponse.go": {
       "mode": "100644",
-      "sha256": "73499840e42384a2ef95640f83306660a47389f95f5535be2b9f15965d4eb200"
+      "sha256": "546f3a70e046a1d62109be25a5f04fc90475aca9b447f5ad1deb49d20b645f73"
     },
     "generated/commands/betaresponse_test.go": {
       "mode": "100644",
@@ -443,7 +459,7 @@
     },
     "generated/commands/cmd.go": {
       "mode": "100644",
-      "sha256": "e0f0c207fa31a8e4cc5d3aa65f42ba64410a2b7a1d2bc49640203595fec46798"
+      "sha256": "d765bf36d592fcf107fa264f616e3427d533c3ce3bab2d42031db00841cd22f0"
     },
     "generated/commands/completion.go": {
       "mode": "100644",
@@ -587,7 +603,7 @@
     },
     "generated/commands/item.go": {
       "mode": "100644",
-      "sha256": "14169e16acb315f9eaf43c5c6be54bc26cf02d20d8772fb2d5c4e46da92f6a21"
+      "sha256": "740d226110f463019445dcb9b437efd21cfaefe97b61d2fdbcbd2fd507346176"
     },
     "generated/commands/item_test.go": {
       "mode": "100644",
@@ -615,7 +631,7 @@
     },
     "generated/commands/response.go": {
       "mode": "100644",
-      "sha256": "3bace7244da653589316a0315ea25a2796e81f211594fec659b7d5df08eaeb9e"
+      "sha256": "7bef0cfea6ea40181e0ca1ed079b35ed02ac09b2067fe1f42e41ffc583fd6fb6"
     },
     "generated/commands/response_test.go": {
       "mode": "100644",
