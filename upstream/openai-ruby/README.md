@@ -17,7 +17,7 @@ To use this gem, install via Bundler by adding the following to your application
 <!-- x-release-please-start-version -->
 
 ```ruby
-gem "openai", "~> 1.16.0"
+gem "openai", "~> 1.18.0"
 ```
 
 <!-- x-release-please-end -->
@@ -1480,6 +1480,23 @@ params = OpenAI::Responses::ResponseCreateParams.new(
   model: "gpt-6.2-sol"
 )
 openai.responses.create(**params.to_hash)
+```
+
+`to_hash` omits unset optional fields. Sorbet checks the forwarded keywords
+but treats lookups like `update.to_hash[:remove]` as untyped. The typed reader
+`update.remove` returns `nil` when you omit the list. Each reference keeps
+its original form, so read `:type` from a hash or call `.type` on an SDK model.
+
+```ruby
+update = OpenAI::Responses::IncrementalToolUpdate.new(
+  remove: [
+    {type: :function, name: "lookup"},
+    OpenAI::Responses::CustomToolReference.new(name: "translate")
+  ]
+)
+update.remove&.each do |reference|
+  puts(reference.is_a?(Hash) ? reference.fetch(:type) : reference.type)
+end
 ```
 
 ### Constructing nested request values
