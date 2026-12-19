@@ -1,8 +1,8 @@
 # openai/git 同步记录
 
 - 上游：https://github.com/openai/git
-- 上游提交：ff9dc28aaec8944611aa865c08a1a6b16147823b
-- 上游 tree：1d02a72f0d12f3dbd72137a242be423641c20ffc
+- 上游提交：2b7bc8378a9ff5489ef7163a390fb32175551083
+- 上游 tree：3dc68923ed339cc11c029f4d6de9d1d7b8cc0dbb
 - 目录：upstream/git/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。

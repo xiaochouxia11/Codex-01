@@ -124,25 +124,22 @@
 #endif
 /*ENDIANNESS SELECTION*/
 
-#ifndef SHA1DC_FORCE_ALIGNED_ACCESS
-#if defined(SHA1DC_FORCE_UNALIGNED_ACCESS) || defined(SHA1DC_ON_INTEL_LIKE_PROCESSOR)
-#define SHA1DC_ALLOW_UNALIGNED_ACCESS
-#endif /*UNALIGNED ACCESS DETECTION*/
-#endif /*FORCE ALIGNED ACCESS*/
-
-#define rotate_right(x,n) (((x)>>(n))|((x)<<(32-(n))))
-#define rotate_left(x,n)  (((x)<<(n))|((x)>>(32-(n))))
+#include "sha1_hw.h"
 
 #define sha1_bswap32(x) \
 	{x = ((x << 8) & 0xFF00FF00) | ((x >> 8) & 0xFF00FF); x = (x << 16) | (x >> 16);}
 
 #define sha1_mix(W, t)  (rotate_left(W[t - 3] ^ W[t - 8] ^ W[t - 14] ^ W[t - 16], 1))
 
-#ifdef SHA1DC_BIGENDIAN
-	#define sha1_load(m, t, temp)  { temp = m[t]; }
-#else
-	#define sha1_load(m, t, temp)  { temp = m[t]; sha1_bswap32(temp); }
+static uint32_t sha1_load(const void *m, unsigned t)
+{
+	uint32_t word;
+	memcpy(&word, (const unsigned char *)m + t * sizeof(word), sizeof(word));
+#ifndef SHA1DC_BIGENDIAN
+	sha1_bswap32(word);
 #endif
+	return word;
+}
 
 #define sha1_store(W, t, x)	*(volatile uint32_t *)&W[t] = x
 
@@ -170,7 +167,7 @@
 	{ b = rotate_right(b, 30); e -= rotate_left(a, 5) + sha1_f4(b,c,d) + 0xCA62C1D6 + m[t]; }
 
 #define SHA1COMPRESS_FULL_ROUND1_STEP_LOAD(a, b, c, d, e, m, W, t, temp) \
-	{sha1_load(m, t, temp); sha1_store(W, t, temp); e += temp + rotate_left(a, 5) + sha1_f1(b,c,d) + 0x5A827999; b = rotate_left(b, 30);}
+	{temp = sha1_load(m, t); sha1_store(W, t, temp); e += temp + rotate_left(a, 5) + sha1_f1(b,c,d) + 0x5A827999; b = rotate_left(b, 30);}
 
 #define SHA1COMPRESS_FULL_ROUND1_STEP_EXPAND(a, b, c, d, e, W, t, temp) \
 	{temp = sha1_mix(W, t); sha1_store(W, t, temp); e += temp + rotate_left(a, 5) + sha1_f1(b,c,d) + 0x5A827999; b = rotate_left(b, 30); }
@@ -382,7 +379,7 @@ static void sha1_compression_W(uint32_t ihv[5], const uint32_t W[80])
 
 
 
-void sha1_compression_states(uint32_t ihv[5], const uint32_t m[16], uint32_t W[80], uint32_t states[80][5])
+static void sha1_compression_bytes(uint32_t ihv[5], const void *m, uint32_t W[80], uint32_t states[80][5])
 {
 	uint32_t a = ihv[0], b = ihv[1], c = ihv[2], d = ihv[3], e = ihv[4];
 	uint32_t temp;
@@ -800,6 +797,10 @@ void sha1_compression_states(uint32_t ihv[5], const uint32_t m[16], uint32_t W[8
 }
 
 
+void sha1_compression_states(uint32_t ihv[5], const uint32_t m[16], uint32_t W[80], uint32_t states[80][5])
+{
+	sha1_compression_bytes(ihv, m, W, states);
+}
 
 
 #define SHA1_RECOMPRESS(t) \
@@ -1712,25 +1713,62 @@ static void sha1_recompression_step(uint32_t step, uint32_t ihvin[5], uint32_t i
 
 
 
-static void sha1_process(SHA1_CTX* ctx, const uint32_t block[16])
+static void sha1_collision(SHA1_CTX *ctx)
 {
-	unsigned i, j;
+	ctx->found_collision = 1;
+	if (ctx->safe_hash) {
+		sha1_compression_W(ctx->ihv, ctx->m1);
+		sha1_compression_W(ctx->ihv, ctx->m1);
+	}
+}
+
+#ifdef SHA1DC_HW
+#ifdef SHA1DC_X86
+__attribute__((target("ssse3")))
+#endif
+__attribute__((noinline, flatten))
+static uint32_t sha1_simd_filter(const uint32_t w[80])
+{
+	return ubc_finish(w, ubc_candidates(ubc_gather(w)), UBC_FORWARD);
+}
+
+static void sha1_software_filter(const uint32_t w[80], uint32_t mask[DVMASKSIZE])
+{
+	static int compatible = -1;
+	int use_simd = __atomic_load_n(&compatible, __ATOMIC_RELAXED);
+
+	if (use_simd < 0) {
+		use_simd = sha1_hw_table_matches() && sha1_filter_simd_available();
+		__atomic_store_n(&compatible, use_simd, __ATOMIC_RELAXED);
+	}
+	if (!use_simd) {
+		ubc_check(w, mask);
+		return;
+	}
+	mask[0] = sha1_simd_filter(w);
+}
+#else
+#define sha1_software_filter ubc_check
+#endif
+
+static void sha1_process(SHA1_CTX* ctx, const unsigned char *block)
+{
+#if defined(SHA1DC_HW) && (!defined(__clang__) || defined(SHA1_HW_ARM64))
+	size_t i;
+#else
+	unsigned i;
+#endif
+	unsigned j;
 	uint32_t ubc_dv_mask[DVMASKSIZE] = { 0xFFFFFFFF };
 	uint32_t ihvtmp[5];
-
-	ctx->ihv1[0] = ctx->ihv[0];
-	ctx->ihv1[1] = ctx->ihv[1];
-	ctx->ihv1[2] = ctx->ihv[2];
-	ctx->ihv1[3] = ctx->ihv[3];
-	ctx->ihv1[4] = ctx->ihv[4];
-
-	sha1_compression_states(ctx->ihv, block, ctx->m1, ctx->states);
+	memcpy(ctx->ihv1, ctx->ihv, sizeof(ctx->ihv));
+	sha1_compression_bytes(ctx->ihv, block, ctx->m1, ctx->states);
 
 	if (ctx->detect_coll)
 	{
 		if (ctx->ubc_check)
 		{
-			ubc_check(ctx->m1, ubc_dv_mask);
+			sha1_software_filter(ctx->m1, ubc_dv_mask);
 		}
 
 		if (ubc_dv_mask[0] != 0)
@@ -1739,8 +1777,31 @@ static void sha1_process(SHA1_CTX* ctx, const uint32_t block[16])
 			{
 				if (ubc_dv_mask[0] & ((uint32_t)(1) << sha1_dvs[i].maskb))
 				{
+#if defined(SHA1DC_HW) && defined(__AARCH64EL__) && !defined(__clang__)
+#pragma GCC unroll 10
+					for (j = 0; j < 80; j += 8) {
+						const uint32_t *w = ctx->m1 + j, *dm = sha1_dvs[i].dm + j;
+						uint32x4_t lo = vld1q_u32(w) ^ vld1q_u32(dm);
+						uint32x4_t hi = vld1q_u32(w + 4) ^ vld1q_u32(dm + 4);
+						vst1q_u32(ctx->m2 + j, lo);
+						vst1q_u32(ctx->m2 + j + 4, hi);
+					}
+#elif defined(SHA1DC_X86_64) && !defined(__clang__)
+					typedef uint32_t u32x4 __attribute__((vector_size(16)));
+#pragma GCC unroll 10
+					for (j = 0; j < 80; j += 8) {
+						u32x4 w[2], dm[2];
+
+						memcpy(w, ctx->m1 + j, sizeof(w));
+						memcpy(dm, sha1_dvs[i].dm + j, sizeof(dm));
+						w[0] ^= dm[0];
+						w[1] ^= dm[1];
+						memcpy(ctx->m2 + j, w, sizeof(w));
+					}
+#else
 					for (j = 0; j < 80; ++j)
 						ctx->m2[j] = ctx->m1[j] ^ sha1_dvs[i].dm[j];
+#endif
 
 					sha1_recompression_step(sha1_dvs[i].testt, ctx->ihv2, ihvtmp, ctx->m2, ctx->states[sha1_dvs[i].testt]);
 
@@ -1748,20 +1809,103 @@ static void sha1_process(SHA1_CTX* ctx, const uint32_t block[16])
 					if ((0 == ((ihvtmp[0] ^ ctx->ihv[0]) | (ihvtmp[1] ^ ctx->ihv[1]) | (ihvtmp[2] ^ ctx->ihv[2]) | (ihvtmp[3] ^ ctx->ihv[3]) | (ihvtmp[4] ^ ctx->ihv[4])))
 						|| (ctx->reduced_round_coll && 0==((ctx->ihv1[0] ^ ctx->ihv2[0]) | (ctx->ihv1[1] ^ ctx->ihv2[1]) | (ctx->ihv1[2] ^ ctx->ihv2[2]) | (ctx->ihv1[3] ^ ctx->ihv2[3]) | (ctx->ihv1[4] ^ ctx->ihv2[4]))))
 					{
-						ctx->found_collision = 1;
-
-						if (ctx->safe_hash)
-						{
-							sha1_compression_W(ctx->ihv, ctx->m1);
-							sha1_compression_W(ctx->ihv, ctx->m1);
-						}
-
+						sha1_collision(ctx);
 						break;
 					}
 				}
 			}
 		}
 	}
+}
+
+#ifdef SHA1DC_HW
+/* A read-only x86-64 verifier lets callers keep the state in registers. */
+#ifdef SHA1DC_X86_64
+#define SHA1_MATCH SHA1_SIMD_TARGET __attribute__((noinline)) static
+#define SHA1_CHECK SHA1_SIMD_TARGET __attribute__((always_inline)) static inline
+#else
+#define SHA1_MATCH __attribute__((always_inline)) static inline
+#define SHA1_CHECK __attribute__((noinline)) static
+#endif
+
+SHA1_MATCH int sha1_matches(const SHA1_CTX *ctx, const struct sha1_block_state *s,
+			    uint32_t mask)
+{
+	do {
+		const dv_info_t *dv = &sha1_dvs[__builtin_ctz(mask)];
+		if (sha1_hw_recompress(ctx, dv, s))
+			return 1;
+		mask &= mask - 1;
+	} while (mask);
+	return 0;
+}
+
+SHA1_CHECK void sha1_check_candidates(SHA1_CTX *ctx, struct sha1_block_state *s,
+				      uint32_t mask)
+{
+	if (sha1_matches(ctx, s, mask)) {
+		sha1_store_ihv(ctx, s);
+		sha1_order_schedule(ctx->m1);
+		sha1_collision(ctx);
+		sha1_load_ihv(ctx, s);
+	}
+}
+
+#undef SHA1_MATCH
+#undef SHA1_CHECK
+
+SHA1_SIMD_TARGET __attribute__((always_inline))
+static inline void sha1_accel_blocks(SHA1_CTX *ctx, const unsigned char *block, size_t count)
+{
+	struct sha1_block_state s;
+
+	sha1_load_ihv(ctx, &s);
+	do {
+		uint32_t mask = sha1_hw_compress(ctx, block, &s);
+
+		if (__builtin_expect(!!mask, 0))
+			sha1_check_candidates(ctx, &s, mask);
+		block += 64;
+	} while (--count);
+	sha1_store_ihv(ctx, &s);
+}
+
+SHA1_SIMD_TARGET
+static void sha1_hw_blocks(SHA1_CTX *ctx, const unsigned char *block, size_t count)
+{
+	sha1_accel_blocks(ctx, block, count);
+}
+
+#ifdef SHA1DC_X86
+SHA1_SIMD_WIDE
+static void sha1_avx512_blocks(SHA1_CTX *ctx, const unsigned char *block, size_t count)
+{
+	sha1_accel_blocks(ctx, block, count);
+}
+#endif
+#endif
+
+static void sha1_blocks(SHA1_CTX *ctx, const unsigned char *block, size_t count)
+{
+#ifdef SHA1DC_HW
+	if (ctx->ubc_check && ctx->detect_coll && !ctx->reduced_round_coll) {
+		int hw = sha1_hw_supported();
+#ifdef SHA1DC_X86
+		if (hw == SHA1_SIMD_SHA_AVX512) {
+			sha1_avx512_blocks(ctx, block, count);
+			return;
+		}
+#endif
+		if (hw) {
+			sha1_hw_blocks(ctx, block, count);
+			return;
+		}
+	}
+#endif
+	do {
+		sha1_process(ctx, block);
+		block += 64;
+	} while (--count);
 }
 
 void SHA1DCInit(SHA1_CTX* ctx)
@@ -1832,23 +1976,24 @@ void SHA1DCUpdate(SHA1_CTX* ctx, const char* buf, size_t len)
 	{
 		ctx->total += fill;
 		memcpy(ctx->buffer + left, buf, fill);
-		sha1_process(ctx, (uint32_t*)(ctx->buffer));
+		sha1_blocks(ctx, ctx->buffer, 1);
 		buf += fill;
 		len -= fill;
 		left = 0;
 	}
 	while (len >= 64)
 	{
-		ctx->total += 64;
-
-#if defined(SHA1DC_ALLOW_UNALIGNED_ACCESS)
-		sha1_process(ctx, (uint32_t*)(buf));
+#ifndef SHA1DC_FORCE_ALIGNED_ACCESS
+		size_t bytes = len - (len & 63);
+		sha1_blocks(ctx, (const unsigned char *)buf, bytes / 64);
 #else
-		memcpy(ctx->buffer, buf, 64);
-		sha1_process(ctx, (uint32_t*)(ctx->buffer));
-#endif /* defined(SHA1DC_ALLOW_UNALIGNED_ACCESS) */
-		buf += 64;
-		len -= 64;
+		size_t bytes = 64;
+		memcpy(ctx->buffer, buf, bytes);
+		sha1_blocks(ctx, ctx->buffer, 1);
+#endif
+		ctx->total += bytes;
+		buf += bytes;
+		len -= bytes;
 	}
 	if (len > 0)
 	{
@@ -1882,7 +2027,7 @@ int SHA1DCFinal(unsigned char output[20], SHA1_CTX *ctx)
 	ctx->buffer[61] = (unsigned char)(total >> 16);
 	ctx->buffer[62] = (unsigned char)(total >> 8);
 	ctx->buffer[63] = (unsigned char)(total);
-	sha1_process(ctx, (uint32_t*)(ctx->buffer));
+	sha1_blocks(ctx, ctx->buffer, 1);
 	output[0] = (unsigned char)(ctx->ihv[0] >> 24);
 	output[1] = (unsigned char)(ctx->ihv[0] >> 16);
 	output[2] = (unsigned char)(ctx->ihv[0] >> 8);
