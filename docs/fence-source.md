@@ -1,8 +1,8 @@
 # openai/fence 同步记录
 
 - 上游：https://github.com/openai/fence
-- 上游提交：4a5e9ab0aab74ca310d29e0c227fb45842cefee6
-- 上游 tree：f016bebdf7a209d72ca57dd21368b54695723194
+- 上游提交：6fde1acf1b4574ad15a480b6a11508035e6b2830
+- 上游 tree：75711aef250c94466e0a768d3f4462a2946ef7a2
 - 目录：upstream/fence/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
