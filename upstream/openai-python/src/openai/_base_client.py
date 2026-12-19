@@ -112,6 +112,7 @@ from ._exceptions import (
 from ._utils._json import openapi_dumps
 from ._utils._logs import get_http_method_for_logging
 from ._legacy_response import LegacyAPIResponse
+from ._vendor.httpx_aiohttp import Httpx2AiohttpClient
 
 log: logging.Logger = logging.getLogger(__name__)
 log.addFilter(SensitiveHeadersFilter())
@@ -927,6 +928,30 @@ class BaseClient(Generic[_HttpxClientT, _DefaultStreamT]):
                         object.__setattr__(validated, "object", data["object"])
                         return cast(ResponseT, validated)
                 return validate_type(type_=cast_to, value=data)
+
+            if (
+                not PYDANTIC_V1
+                and type(data) is dict
+                and data.get("object") == "chat.completion.chunk"
+                and {"id", "model", "created"} <= data.keys()
+                and type(choices := data.get("choices")) is list
+                and all(type(c) is dict and type(c.get("delta")) is dict for c in choices)
+            ):
+                from .types.chat import ChatCompletionChunk
+
+                if cast_to is ChatCompletionChunk:
+                    # Parse the whole chunk in one pass, without coercing malformed fields.
+                    with suppress(pydantic.ValidationError):
+                        chunk = ChatCompletionChunk.model_validate(data, strict=True)
+                        # Unchecked construction keeps extras on these models but only
+                        # marks declared fields as set. Leave control keys to it.
+                        for part in (chunk, *chunk.choices, *(c.delta for c in chunk.choices)):
+                            if extra := part.model_extra:
+                                if any(key.startswith("_") for key in extra):
+                                    break
+                                part.model_fields_set.difference_update(extra)
+                        else:
+                            return cast(ResponseT, chunk)
 
             return cast(ResponseT, construct_type(type_=cast_to, value=data))
         except pydantic.ValidationError as err:
@@ -1944,27 +1969,20 @@ class _DefaultAsyncHttpxClient(httpx2.AsyncClient):
         super().__init__(**kwargs)
 
 
-_DefaultAioHttpClient: type[httpx2.AsyncClient]
+class _InstalledAioHttpClient(Httpx2AiohttpClient):
+    def __init__(self, **kwargs: Any) -> None:
+        # Load the optional transport only when constructing this client.
+        try:
+            from ._vendor.httpx_aiohttp import AiohttpTransport  # noqa: F401
+        except ImportError:
+            raise RuntimeError(
+                "To use the aiohttp client you must have installed the package with the `aiohttp` extra"
+            ) from None
 
-try:
-    from ._vendor.httpx_aiohttp import Httpx2AiohttpClient
-except ImportError:
-
-    class _MissingAioHttpClient(httpx2.AsyncClient):
-        def __init__(self, **_kwargs: Any) -> None:
-            raise RuntimeError("To use the aiohttp client you must have installed the package with the `aiohttp` extra")
-
-    _DefaultAioHttpClient = _MissingAioHttpClient
-else:
-
-    class _InstalledAioHttpClient(Httpx2AiohttpClient):
-        def __init__(self, **kwargs: Any) -> None:
-            kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
-            kwargs.setdefault("limits", DEFAULT_CONNECTION_LIMITS)
-            kwargs.setdefault("follow_redirects", True)
-            super().__init__(**kwargs)
-
-    _DefaultAioHttpClient = _InstalledAioHttpClient
+        kwargs.setdefault("timeout", DEFAULT_TIMEOUT)
+        kwargs.setdefault("limits", DEFAULT_CONNECTION_LIMITS)
+        kwargs.setdefault("follow_redirects", True)
+        super().__init__(**kwargs)
 
 
 if TYPE_CHECKING:
@@ -1980,7 +1998,7 @@ if TYPE_CHECKING:
     """An alias to `httpx2.AsyncClient` that changes the default HTTP transport to `aiohttp`."""
 else:
     DefaultAsyncHttpxClient = _DefaultAsyncHttpxClient
-    DefaultAioHttpClient = _DefaultAioHttpClient
+    DefaultAioHttpClient = _InstalledAioHttpClient
 
 
 class AsyncHttpxClientWrapper(DefaultAsyncHttpxClient):
