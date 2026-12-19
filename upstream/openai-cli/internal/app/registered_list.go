@@ -15,6 +15,7 @@ import (
 
 	"github.com/openai/openai-cli/internal/clihelp"
 	localcommands "github.com/openai/openai-cli/internal/commands"
+	"github.com/openai/openai-cli/internal/jsonview"
 	clioutput "github.com/openai/openai-cli/internal/output"
 	"github.com/openai/openai-cli/internal/output/listview"
 	transformers "github.com/openai/openai-cli/internal/output/transform"
@@ -297,23 +298,19 @@ func registeredListRequest(request *http.Request, next option.MiddlewareNext) (*
 		return nil, err
 	}
 	response, err := next(request)
-	if err == nil && response != nil && response.Body != nil && response.StatusCode >= 200 && response.StatusCode < 300 {
-		response.Body = &listPageContinuation{
-			ReadCloser:     response.Body,
-			checkInventory: request.Context().Value(keyInventoryScopeKey{}) != nil,
-			accepted: func(page *listPageContinuation) {
-				metadata := &listPageMetadata{requestKey: key, hasMoreField: page.hasMoreField, more: page.more}
-				source.mu.Lock()
-				defer source.mu.Unlock()
-				if bound {
-					history.page = metadata
-				} else if history != nil && source.history == history && readNumber == history.readNumber {
-					source.pending.acceptDuringRead(history, metadata)
-				} else if source.readers == 0 || history != nil && (!history.reading || readNumber != history.readNumber) {
-					// A synchronous SDK continuation cannot finish after its Next returned.
-					source.pending.add(metadata)
-				}
-			},
+	if page := observeListPage(request, response, err); page != nil {
+		page.accepted = func(page *listPageContinuation) {
+			metadata := &listPageMetadata{requestKey: key, hasMoreField: page.hasMoreField, more: page.more}
+			source.mu.Lock()
+			defer source.mu.Unlock()
+			if bound {
+				history.page = metadata
+			} else if history != nil && source.history == history && readNumber == history.readNumber {
+				source.pending.acceptDuringRead(history, metadata)
+			} else if source.readers == 0 || history != nil && (!history.reading || readNumber != history.readNumber) {
+				// A synchronous SDK continuation cannot finish after its Next returned.
+				source.pending.add(metadata)
+			}
 		}
 	}
 	return response, err
@@ -322,6 +319,12 @@ func registeredListRequest(request *http.Request, next option.MiddlewareNext) (*
 // Apply an automatic size only to requests using the owning list's flags,
 // after the client's page boundary observer has yielded and fingerprinted the URL.
 func boundListRequest(command *cli.Command) option.Middleware {
+	// Installed GET lists with an SDK item limit decode a data array of
+	// objects. Single-response lists such as webhook event catalogs accept
+	// other shapes. Raw mode returns the original response envelope.
+	// Batch watch validates records itself so a bad item can still yield
+	// a partial snapshot containing the valid records before it.
+	checkObjects := pageFlags(command).hasCap && command.Root().String("format") != "raw" && !command.Bool("watch")
 	return func(request *http.Request, next option.MiddlewareNext) (*http.Response, error) {
 		source := registeredListState(request.Context())
 		if source != nil && source.command == command && source.pageSizeQuery != "" && request.Method == http.MethodGet {
@@ -335,7 +338,50 @@ func boundListRequest(command *cli.Command) option.Middleware {
 				request.URL.RawQuery = query.Encode()
 			}
 		}
-		return next(request)
+		response, err := next(request)
+		if checkObjects && request.Method == http.MethodGet {
+			if page := observeListPage(request, response, err); page != nil {
+				if page.invalidPage == nil {
+					page.invalidPage = errMalformedListPage
+				}
+				// Even lists with a custom error must validate the page before
+				// the SDK can use a record ID or last_id as the next cursor.
+				page.checkUTF8 = true
+			}
+		}
+		return response, err
+	}
+}
+
+// These operations return typed SDK pages without a list action or an
+// interactive pager. Check the envelope before decoding can drop the entire
+// array on a bad item. Raw mode keeps the original response.
+func typedPageResponse(cmd *cli.Command) option.Middleware {
+	if cmd.Root().String("format") == "raw" {
+		return nil
+	}
+	resource := localcommands.ResourceName(cmd)
+	var invalid error
+	switch {
+	case resource == "vector-stores:files" && cmd.Name == "content":
+		invalid = errMalformedListPage
+	case resource == "vector-stores" && cmd.Name == "search":
+		invalid = errInvalidVectorStoreSearch
+	case (resource == "admin:organization:certificates" || resource == "admin:organization:projects:certificates") &&
+		(cmd.Name == "activate" || cmd.Name == "deactivate"):
+		invalid = &localcommands.LocalError{Message: "The API returned an invalid certificate response. Expected a data array of objects. Check certificate status before retrying."}
+	default:
+		return nil
+	}
+	return func(request *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+		response, err := next(request)
+		if page := observeListPage(request, response, err); page != nil && page.invalidPage == nil {
+			page.invalidPage = invalid
+			// A readable activation receipt explicitly warns when the API
+			// omits the returned certificates. Still reject malformed arrays.
+			page.allowMissingData = certificateRequestFrom(request.Context()) != nil
+		}
+		return response, err
 	}
 }
 
@@ -350,10 +396,14 @@ func collectListIterator[T any](list *registeredList, source PreparedListIterato
 	if maximum == 0 {
 		return source.Err()
 	}
+	history, loadedPage := source.listPageSource()
+	return collectRows(list, jsonview.Erase(source), maximum, opts, history, loadedPage)
+}
+
+func collectRows(list *registeredList, source jsonview.Iterator[any], maximum int64, opts ShowJSONOpts, history *listCursorHistory, loadedPage bool) error {
 	rows := clioutput.NewIterator(source, clioutput.IteratorOptions{
 		Context: opts.Context, Transform: transformers.Identity, Limit: maximum,
 	})
-	history, loadedPage := source.listPageSource()
 	list.mu.Lock()
 	previous := list.display
 	list.display = history
@@ -436,4 +486,33 @@ func (list *registeredList) collectResponse(value gjson.Result, opts ShowJSONOpt
 	list.unknownTotal = true
 	list.rows = append(list.rows, value)
 	return nil
+}
+
+const singleResponsePageMetadata = "single-response-page"
+
+// These single-response pagers bypass registerListPager. Install this before
+// model selection and browsing so interactive model pages retain their own
+// continuation handling. Vector operations have no interactive list browser.
+func observeSingleResponsePages(root *cli.Command) {
+	for _, route := range [][2]string{{"models", "list"}, {"vector-stores:files", "content"}, {"vector-stores", "search"}} {
+		group := root.Command(route[0])
+		if group == nil {
+			continue
+		}
+		command := group.Command(route[1])
+		if command == nil || command.Action == nil {
+			continue
+		}
+		if command.Metadata == nil {
+			command.Metadata = make(map[string]any)
+		}
+		command.Metadata[singleResponsePageMetadata] = true
+		next := command.Action
+		command.Action = func(ctx context.Context, cmd *cli.Command) error {
+			if cmd.Root().String("format") != "raw" {
+				ctx = context.WithValue(ctx, registeredListKey{}, &registeredList{command: cmd})
+			}
+			return next(ctx, cmd)
+		}
+	}
 }

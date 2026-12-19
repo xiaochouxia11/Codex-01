@@ -2,6 +2,7 @@ package debugmiddleware
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -622,4 +623,74 @@ func TestDebugMiddleware(t *testing.T) {
 		require.Contains(t, logBuf.String(), "Response Content:")
 		require.NotContains(t, logBuf.String(), bodyContent)
 	})
+}
+
+func TestRequestHeaderValuesUseCredentialPolicy(t *testing.T) {
+	t.Parallel()
+	logger := NewRequestLogger("X-Private")
+	logger.ContainsCredential = func(value string) bool {
+		return ReflectsValue(value, []string{"synthetic-configured", "key"})
+	}
+	req := httptest.NewRequest(http.MethodGet, "/models", nil)
+	req.Header = http.Header{
+		"Authorization": {"Bearer synthetic-token"},
+		"X-Private":     {"synthetic-private"},
+		"Openai-Beta":   {"safe-value", "prefix-synthetic-token", "synthetic-configured", "synthetic-private"},
+		"openai-beta":   {"\tkey ", "monkey", "synthetic\nconfigured"},
+		"Content-Type":  {"application/json"},
+	}
+	original := req.Header.Clone()
+
+	got, err := logger.redactRequest(req)
+	require.NoError(t, err)
+	require.Equal(t, original, req.Header)
+	require.Equal(t, []string{"safe-value", redactedPlaceholder, redactedPlaceholder, redactedPlaceholder}, got.Header["Openai-Beta"])
+	require.Equal(t, []string{redactedPlaceholder, "monkey", redactedPlaceholder}, got.Header["openai-beta"])
+	require.Equal(t, "application/json", got.Header.Get("Content-Type"))
+	require.Equal(t, "Bearer "+redactedPlaceholder, got.Header.Get("Authorization"))
+}
+
+func TestRequestHostUsesCredentialPolicy(t *testing.T) {
+	t.Parallel()
+	for _, host := range []string{"", "synthetic-host.invalid"} {
+		req := httptest.NewRequest(http.MethodGet, "https://synthetic-host.invalid/resource", nil)
+		req.Host = host
+		req.Header.Set("X-Private", "synthetic-host")
+		got, err := NewRequestLogger("X-Private").redactRequest(req)
+		require.NoError(t, err)
+		require.Equal(t, redactedPlaceholder, got.Host)
+		require.Equal(t, host, req.Host)
+		require.Equal(t, "synthetic-host.invalid", req.URL.Host)
+	}
+}
+
+func TestRequestDebugHeadersMaskTerminalControls(t *testing.T) {
+	t.Parallel()
+	for _, control := range []string{"\x00", "\t", "\n", "\r", "\x1b[31m", "\x7f", "\u009b", "\u2028", "\u2029", "\u202e", "\u2066", "\xff"} {
+		t.Run(fmt.Sprintf("%q", control), func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "https://example.invalid/models", nil)
+			value := "private-marker" + control
+			req.Header["Openai-Beta"] = []string{value, "ordinary-日本語"}
+			req.Header.Set("Authorization", value+" synthetic-auth")
+			req.Header.Set("Proxy-Authorization", "Basic synthetic-proxy")
+			req.Host = value
+			original := req.Header.Clone()
+			var output bytes.Buffer
+			logger := NewRequestLogger()
+			logger.logger = log.New(&output, "", 0)
+			_, err := logger.Middleware()(req, func(req *http.Request) (*http.Response, error) {
+				require.Equal(t, original, req.Header)
+				require.Equal(t, value, req.Host)
+				return nil, io.EOF
+			})
+			require.ErrorIs(t, err, io.EOF)
+			got := output.String()
+			require.NotContains(t, got, "private-marker")
+			require.Contains(t, got, "Host: "+redactedPlaceholder)
+			require.Contains(t, got, "Openai-Beta: "+redactedPlaceholder)
+			require.Contains(t, got, "Openai-Beta: ordinary-日本語")
+			require.Contains(t, got, "Authorization: "+redactedPlaceholder)
+			require.Contains(t, got, "Proxy-Authorization: Basic "+redactedPlaceholder)
+		})
+	}
 }

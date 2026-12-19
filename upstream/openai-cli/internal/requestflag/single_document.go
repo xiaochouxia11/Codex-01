@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"unicode/utf8"
 
 	"github.com/goccy/go-yaml"
 	"github.com/goccy/go-yaml/ast"
@@ -13,10 +14,20 @@ import (
 	"github.com/goccy/go-yaml/token"
 )
 
-// UnmarshalSingleDocument decodes implicit request input without discarding extra
-// YAML documents. Unlike explicit request files, implicit input permits scalars,
-// arrays, and empty input. Parser diagnostics must not expose input contents.
+// UnmarshalSingleDocument decodes piped input and structured operands without
+// discarding extra YAML documents. Both permit scalars, arrays and empty input.
+// Parser diagnostics must not expose input contents.
 func UnmarshalSingleDocument(ctx context.Context, data []byte, v any) error {
+	err := unmarshalRequiredDocument(ctx, data, v)
+	if err == errEmptyDocument {
+		return nil
+	}
+	return err
+}
+
+var errEmptyDocument = errors.New("expected a nonempty YAML document")
+
+func unmarshalRequiredDocument(ctx context.Context, data []byte, v any) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -26,11 +37,18 @@ func UnmarshalSingleDocument(ctx context.Context, data []byte, v any) error {
 	if json.Valid(data) {
 		return unmarshalJSONNumbers(ctx, data, v)
 	}
+	return unmarshalSingleYAML(ctx, data, v)
+}
+
+func unmarshalSingleYAML(ctx context.Context, data []byte, v any) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// The YAML stream decoder skips empty documents, so count syntax nodes as
-	// UnmarshalRequestObject does, including leading and trailing empty documents.
+	// The YAML lexer replaces malformed bytes with U+FFFD.
+	if !utf8.Valid(data) {
+		return errors.New("invalid UTF-8 in YAML input")
+	}
+	// Count syntax nodes because the YAML stream decoder skips empty documents.
 	tokens := lexer.Tokenize(string(data))
 	headers := 0
 	for _, tk := range tokens {
@@ -66,9 +84,39 @@ func UnmarshalSingleDocument(ctx context.Context, data []byte, v any) error {
 		return errors.New("expected a single YAML/JSON document")
 	}
 	if body == nil {
-		return nil
+		return errEmptyDocument
 	}
 	// Decode the node we already validated. A second stream decoder would
 	// buffer the same input and build another full syntax tree.
+	return decodeYAMLNode(ctx, data, body, v)
+}
+
+func decodeYAMLNode(ctx context.Context, data []byte, body ast.Node, v any) error {
+	if bytes.Contains(data, []byte("!!str")) {
+		ast.Walk(yamlStringTags{}, body)
+	}
 	return yaml.NewDecoder(bytes.NewReader(nil)).DecodeFromNodeContext(ctx, body, v)
+}
+
+// go-yaml interprets a plain scalar before formatting it as !!str, so e.g.
+// 00123 becomes 83. Restore its token text before the decoder resolves aliases.
+type yamlStringTags struct{}
+
+func (w yamlStringTags) Visit(node ast.Node) ast.Visitor {
+	tag, ok := node.(*ast.TagNode)
+	if !ok || tag.Directive != nil || token.ReservedTagKeyword(tag.Start.Value) != token.StringTag {
+		return w
+	}
+	value := &tag.Value
+	if anchor, ok := tag.Value.(*ast.AnchorNode); ok {
+		value = &anchor.Value
+	}
+	switch (*value).(type) {
+	case *ast.IntegerNode, *ast.FloatNode, *ast.BoolNode, *ast.InfinityNode, *ast.NanNode, *ast.NullNode:
+		// A bare !!str has an implicit null token with no source text.
+		if tk := (*value).GetToken(); tk.Type != token.ImplicitNullType {
+			*value = ast.String(tk)
+		}
+	}
+	return w
 }

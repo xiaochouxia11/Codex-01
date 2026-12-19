@@ -188,11 +188,24 @@ Commands returning a single response object keep that object, including list
 envelopes such as `webhooks:event-types list`.
 `explore` keeps its interactive viewer and falls back to JSON off a terminal.
 
+The CLI checks single JSON responses before extracting fields, printing results,
+or saving images. If the response contains invalid UTF-8, incomplete JSON, or
+more than one value, the command exits with an error. Check whether a write
+completed before repeating it.
+
 `--transform` and `--raw-output` keep their extraction behavior:
 
 ```sh
 openai files retrieve --file-id file-example --transform filename --raw-output
 ```
+
+### Reading multiple YAML records
+
+With `--format yaml`, each list item or streamed event is a YAML document.
+The CLI now writes `---` between documents, including across API pages.
+Use a multi-document YAML reader to recover every record. An empty iterator
+writes nothing. Single responses keep their existing format. With
+`--raw-output`, extracted strings still print directly as text.
 
 ### Saving finite lists as JSON
 

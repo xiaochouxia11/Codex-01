@@ -176,6 +176,9 @@ openai responses create --model MODEL --input-structured null
 Do not combine a flag with its `-structured` alternative in one command.
 The CLI rejects that combination before reading sources, regardless of argument order.
 Whole-request JSON/YAML preserves its types and existing trust policy in both input modes.
+In a nullable string field, `"null"` sends text and `null` sends a JSON null.
+Use unquoted `true` and `false` for nested Boolean fields.
+The CLI rejects quoted Booleans in those fields before sending the request.
 
 ### Script compatibility
 
@@ -219,18 +222,24 @@ It counts undeclared fields in `additional_redacted_fields` and omits their name
 Use `--format json` for compact output. Omit response extraction and saving options.
 
 Remove `--dry-run` to send a request. The CLI reads its inputs again.
-To pass the text `--dry-run` as a value, use an assignment such as `--input=--dry-run`.
+To send a help or preview switch as literal text, attach it to the option with
+`=`, as in `--input=--dry-run` or `--prompt=--help`. Quoting alone still leaves
+a separate token that the CLI rejects to prevent accidental requests.
 
 ## Whole-request input and retries
 
-`responses create --request-file PATH` reads a JSON or YAML request object;
-use `--request-file -` for stdin. It buffers the full input before validation and
-waits for **EOF**, even after a complete JSON object. Pipe producers must close
-their output. There is no input-read timeout flag; use your process supervisor
-if you need to bound the invocation. HTTP timeouts do not cover input reading.
+Use `--request-file PATH` for a JSON or YAML request object with `responses create`,
+`responses input-tokens count`, `chat completions create` and `decisions create`.
+[`chat completions export`](stored-completion-export.md) also accepts filter objects this way.
 
-[`decisions create`](decisions-playground.md) also accepts `--request-file PATH` or `--request-file -`.
-This command treats `@` strings in the request document literally. Explicit flags retain their usual file syntax.
+**Use `--request-file -` in pipelines.** Automatic detection can skip an idle pipe
+before the producer writes, omitting request settings or export filters.
+With `--request-file -`, the CLI waits for **EOF**, even after a complete JSON
+object. The producer must close its output. The CLI buffers the full input before
+validation. There is no input-read timeout flag. Use your process supervisor to
+bound the invocation if needed. HTTP timeouts do not cover input reading.
+
+[`decisions create`](decisions-playground.md) treats `@` strings in the request document literally. Explicit flags retain their usual file syntax.
 Use `--image PATH` once per missing image in the saved request. List input images first, then question images.
 
 - **`responses create`** uses the SDK default of up to two retries for eligible

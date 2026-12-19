@@ -64,6 +64,11 @@ func configureStoredCompletions(root *cli.Command) {
 		if query, ok := flag.(requestflag.InRequest); ok && query.GetQueryPath() != "" {
 			if metadata, ok := flag.(*requestflag.Flag[map[string]any]); ok && metadata.Name == "metadata" {
 				metadata.Usage = `Filter with one object, for example --metadata '{"run":"demo"}'. Do not repeat this flag. Use up to 16 string pairs. Keys allow 64 characters and values allow 512.`
+				// A blank operand or a discarded second document could clear the
+				// metadata filter, even when overriding a restrictive request file.
+				exportMetadata := *metadata
+				exportMetadata.RequireDocument = true
+				flag = &exportMetadata
 			}
 			// List help rewrites its page size to describe interactive browsing.
 			if limit, ok := flag.(*requestflag.Flag[int64]); ok && limit.Name == "limit" {
@@ -76,7 +81,8 @@ func configureStoredCompletions(root *cli.Command) {
 	}
 	filters := storedCompletionFilterFlags()
 	export.Flags = append(export.Flags, filters...)
-	request.SetPipedInputValidator(export, validateStoredCompletionFilters)
+	request.EnableRequestFile(export)
+	request.SetRequestDocumentValidator(export, validateStoredCompletionFilters)
 	const formatHelp = "Export accepts --format auto or jsonl. Use chat completions list for other formats or field extraction."
 	setCompleteHelpContent(export, clihelp.Content{
 		Summary: "Export all matching stored Chat Completions as JSONL.",
@@ -93,6 +99,7 @@ func configureStoredCompletions(root *cli.Command) {
 	})
 	setBriefFlagDescriptions(export, map[string]string{
 		"output":             "New JSONL file or - for stdout. Never overwrites.",
+		"request-file":       "Read JSON or YAML filters from a file or - for stdin.",
 		"model":              "Filter by model ID.",
 		"limit":              "Items per page. Export reads every page.",
 		"after":              "Start after this completion ID.",
@@ -111,15 +118,20 @@ func configureStoredCompletions(root *cli.Command) {
 }
 
 // Silently ignoring an unknown filter could export the entire project.
-func validateStoredCompletionFilters(input any) error {
-	invalid := &commands.LocalError{Message: "Pipe a JSON or YAML object with only model, metadata, after, limit and order. Choose the destination with --output."}
+func validateStoredCompletionFilters(cmd *cli.Command, input any) error {
+	invalid := &commands.LocalError{Message: "Supply a JSON or YAML object with only model, metadata, after, limit and order. Choose the destination with --output."}
 	fields, ok := input.(map[string]any)
 	if !ok {
 		return invalid
 	}
-	for name := range fields {
+	for name, value := range fields {
 		switch name {
-		case "model", "metadata", "after", "limit", "order":
+		case "model", "after", "limit", "order":
+		case "metadata":
+			// Re-parsing a string such as "null" as flag text could remove the filter.
+			if _, object := value.(map[string]any); !object && value != nil && !cmd.IsSet("metadata") {
+				return &commands.LocalError{Message: "Supply metadata as an object of string pairs or null in the export filters."}
+			}
 		default:
 			return invalid
 		}

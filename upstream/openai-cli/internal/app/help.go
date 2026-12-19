@@ -345,7 +345,7 @@ func configureLocalHelpContent(root *cli.Command) {
 			content.Examples = []clihelp.Example{{Description: "Explore a UTF-8 file in Bash or zsh", Command: "tokenizer view < draft.txt"}}
 		case "tokenizer count", "tokenizer inspect":
 			content.CompactNote = "Supply UTF-8 with --text, --file, or stdin. Input is limited to 1 MiB. Ctrl+C stops long inputs."
-			content.Examples = []clihelp.Example{{Description: "Tokenize literal text:", Command: strings.Join(path, " ") + ` --text "Hello, world!"`}}
+			content.Examples = []clihelp.Example{{Description: "Tokenize literal text:", Command: strings.Join(path, " ") + ` --text 'Hello, world!'`}}
 			if command.Name == "count" {
 				const countFormat = "Count supports --format auto, text, or json."
 				const transform = "Use --transform to select token_count, input_bytes, or encoding."
@@ -355,7 +355,7 @@ func configureLocalHelpContent(root *cli.Command) {
 					"format": countFormat, "transform": transform, "raw-output": raw,
 					"format-error": "", "transform-error": "",
 				}
-				content.Examples = append(content.Examples, clihelp.Example{Description: "Print only the token count:", Command: `tokenizer count -n --text "Hello, world!"`})
+				content.Examples = append(content.Examples, clihelp.Example{Description: "Print only the token count:", Command: `tokenizer count -n --text 'Hello, world!'`})
 			}
 			labels, _ := command.Metadata["help-flag-labels"].([]clihelp.FlagLabel)
 			command.Metadata["help-flag-labels"] = append(labels, clihelp.FlagLabel{Owner: command, Names: []string{"encoding"}, Label: "ENCODING"})
@@ -443,8 +443,26 @@ func configureHelpGroups(root *cli.Command) {
 		{Owner: root, Names: []string{debugMaxEventsFlag}, Label: "COUNT"},
 	}
 	if group := root.Command("chat:completions"); group != nil {
-		// List and export share the same metadata query flag on both routes.
+		// List uses the same metadata label as the export query object.
 		labels = append(labels, clihelp.FlagLabel{Owner: group.Command("list"), Names: []string{"metadata"}, Label: "JSON"})
+	}
+	// These definitions are shared within this command tree. Clip spare
+	// capacity so later appends by tokenizer and manpages stay command-local.
+	labels = slices.Clip(labels)
+	images := root.Command("images")
+	imageGroups := slices.Clip(append([]clihelp.FlagGroup{
+		{Title: "Image settings", Names: []string{"model", "n", "size", "quality", "background", "moderation", "input-fidelity", "mask"}},
+		{Title: "Image file format", Names: []string{"output-format", "output-compression"}},
+		{Title: "Saving", Names: []string{"output-dir", "name"}},
+		{Title: "Terminal previews", Names: []string{"inline"}},
+		{Title: "Progress", Names: []string{"stream", "partial-images", "max-items"}},
+		{Title: "API response", Names: []string{"response-format"}},
+	}, groups...))
+	imageLabels := []struct{ name, value string }{
+		{"size", "SIZE"}, {"quality", "QUALITY"}, {"background", "BACKGROUND"},
+		{"moderation", "LEVEL"}, {"input-fidelity", "FIDELITY"},
+		{"output-format", "FORMAT"}, {"response-format", "FORMAT"},
+		{"name", "NAME"}, {"inline", "MODE"},
 	}
 	var visit func(*cli.Command, bool)
 	visit = func(command *cli.Command, image bool) {
@@ -529,19 +547,6 @@ func configureHelpGroups(root *cli.Command) {
 				})
 			}
 		}
-		sections := append([]clihelp.FlagGroup(nil), groups...)
-		if image {
-			sections = append([]clihelp.FlagGroup{
-				{Title: "Image settings", Names: []string{"model", "n", "size", "quality", "background", "moderation", "input-fidelity", "mask"}},
-				{Title: "Image file format", Names: []string{"output-format", "output-compression"}},
-				{Title: "Saving", Names: []string{"output-dir", "name"}},
-				{Title: "Terminal previews", Names: []string{"inline"}},
-				{Title: "Progress", Names: []string{"stream", "partial-images", "max-items"}},
-				{Title: "API response", Names: []string{"response-format"}},
-			}, sections...)
-		}
-		command.Metadata["help-flag-groups"] = sections
-		commandLabels := append([]clihelp.FlagLabel(nil), labels...)
 		if responses != nil && (command == responses.Command("create") || command == responses.Command("compact")) {
 			for _, flag := range command.Flags {
 				if options, ok := flag.(*requestflag.Flag[map[string]any]); ok && options.Name == "image" {
@@ -561,27 +566,33 @@ func configureHelpGroups(root *cli.Command) {
 				}
 			}
 		}
-		if positional, ok := command.Metadata["help-positional-flags"].([]string); ok {
-			for _, name := range positional {
-				commandLabels = append(commandLabels, clihelp.FlagLabel{
-					Owner: command, Names: []string{name}, Label: strings.ToUpper(strings.ReplaceAll(name, "-", "_")),
-				})
-			}
+		positional, _ := command.Metadata["help-positional-flags"].([]string)
+		extra := len(positional)
+		sections := groups
+		if image {
+			sections = imageGroups
+			extra += len(imageLabels)
+		}
+		command.Metadata["help-flag-groups"] = sections
+		commandLabels := labels
+		if extra > 0 {
+			commandLabels = make([]clihelp.FlagLabel, len(labels), len(labels)+extra)
+			copy(commandLabels, labels)
+		}
+		for _, name := range positional {
+			commandLabels = append(commandLabels, clihelp.FlagLabel{
+				Owner: command, Names: []string{name}, Label: strings.ToUpper(strings.ReplaceAll(name, "-", "_")),
+			})
 		}
 		if image {
-			for _, label := range []struct{ name, value string }{
-				{"size", "SIZE"}, {"quality", "QUALITY"}, {"background", "BACKGROUND"},
-				{"moderation", "LEVEL"}, {"input-fidelity", "FIDELITY"},
-				{"output-format", "FORMAT"}, {"response-format", "FORMAT"},
-				{"name", "NAME"}, {"inline", "MODE"},
-			} {
+			for _, label := range imageLabels {
 				commandLabels = append(commandLabels, clihelp.FlagLabel{Owner: command, Names: []string{label.name}, Label: label.value})
 			}
 		}
 		command.Metadata["help-flag-labels"] = commandLabels
 		describePaginationFlags(command)
 		for _, child := range command.Commands {
-			visit(child, image || child == root.Command("images"))
+			visit(child, image || child == images)
 		}
 	}
 	visit(root, false)

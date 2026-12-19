@@ -282,3 +282,55 @@ func TestMainDebugResponseHeaderPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestMainDebugModeledRequestHeader(t *testing.T) {
+	const marker = "synthetic-duplicate-marker"
+	for _, tc := range []struct {
+		name, input string
+		flags       []string
+	}{
+		{"flag", "", []string{"--beta", marker}},
+		{"document", `{"openai-beta":"` + marker + `"}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, requests := globalFlagsServer(t, `{"id":"resp_synthetic","object":"response","output":[]}`)
+			env := globalFlagsEnv(server, "OPENAI_ADMIN_KEY="+marker)
+			args := append([]string{"openai", "--debug", "beta", "responses", "create", "--input", "hello"}, tc.flags...)
+			got := runMainDispatchWithStdin(t, "bash", env, shellFileInput(t, []byte(tc.input)), args...)
+			if got.code != 0 || !strings.Contains(got.stdout, "resp_synthetic") {
+				t.Fatal("expected a successful synthetic response")
+			}
+			if globalFlagsOneRequest(t, requests).header.Get("OpenAI-Beta") != marker {
+				t.Fatal("debugging changed the modeled header")
+			}
+			if strings.Contains(got.stderr, marker) || !strings.Contains(got.stderr, "Openai-Beta: <REDACTED>") {
+				t.Error("expected the repeated marker to be masked on the diagnostic copy")
+			}
+		})
+	}
+}
+
+func TestMainDebugModeledRequestHeaderControls(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, wire string
+	}{
+		{"bidi", `{"openai-beta":"\u202eprobe"}`, "\u202eprobe"},
+		{"escape", `{"openai-beta":"\u001b[31mprobe"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, requests := globalFlagsServer(t, `{"id":"resp_synthetic","object":"response","output":[]}`)
+			env := globalFlagsEnv(server, "OPENAI_UNTRUSTED_STDIN=1")
+			got := runMainDispatchWithStdin(t, "bash", env, shellFileInput(t, []byte(tc.input)), "openai", "--debug", "beta", "responses", "create", "--input", "hello")
+			if tc.wire == "" {
+				if got.code == 0 || len(requests) != 0 {
+					t.Fatal("expected the transport to reject the invalid header")
+				}
+			} else if got.code != 0 || globalFlagsOneRequest(t, requests).header.Get("OpenAI-Beta") != tc.wire {
+				t.Fatal("debugging changed the modeled header")
+			}
+			if strings.ContainsAny(got.stderr, "\x1b\u202e") || strings.Contains(got.stderr, "probe") || !strings.Contains(got.stderr, "Openai-Beta: <REDACTED>") {
+				t.Error("expected the unsafe header to be masked on the diagnostic copy")
+			}
+		})
+	}
+}

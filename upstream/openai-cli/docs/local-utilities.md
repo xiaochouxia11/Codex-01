@@ -21,7 +21,13 @@ If the terminal cannot confirm which screen is active, the editor opens below th
 Type or paste text to see its exact token count.
 The editor supports up to 1 MiB of UTF-8 input.
 
-Use `tokenizer view` to open a command’s output or a file in the same editor.
+Some terminals send each pasted newline as a carriage return (CR).
+If the paste contains no line feeds (LF), the editor converts each CR to LF.
+Otherwise, the editor preserves all line endings, including CRLF.
+It preserves other whitespace and Unicode normalization.
+
+Copying text can omit the final newline and change the token count.
+Use `tokenizer view` to open a command’s exact output or a file in the same editor.
 
 ```sh
 git diff | openai tokenizer view
@@ -88,7 +94,6 @@ In Help and Details, the same page keys scroll the visible rows.
 On a Mac laptop, Fn+Up sends Page Up and Fn+Down sends Page Down. [Mac keyboard shortcuts](https://support.apple.com/en-us/102650)
 Text and Token IDs are the primary reading views. Bytes supports exact-byte inspection and debugging.
 Ctrl+U removes text before the cursor, matching the image prompt editor.
-Paste preserves whitespace, line endings, and Unicode normalization.
 The editor escapes control characters for display.
 After Escape returns to editing, literal `[200~` remains ordinary text.
 Unfinished terminal control sequences above 1 MiB stop the editor with an input error.
@@ -115,8 +120,8 @@ Use `count` or `inspect` for JSON output and scripts.
 ## Count and inspect tokens
 
 ```sh
-openai tokenizer count --text "Hello, world!"
-openai tokenizer inspect --text "Hi!" --encoding cl100k_base
+openai tokenizer count --text 'Hello, world!'
+openai tokenizer inspect --text 'Hi!' --encoding cl100k_base
 openai tokenizer count --text "    return value" --encoding p50k_base
 openai tokenizer count --file prompt.txt
 printf 'Hello, world!' | openai tokenizer count
@@ -125,6 +130,9 @@ openai --format json tokenizer inspect --file prompt.txt
 openai tokenizer encodings
 openai tokenizer licenses
 ```
+
+In interactive Bash and zsh, use single quotes around text containing `!`.
+Double quotes can trigger shell history expansion before the CLI starts.
 
 Choose `--text` or `--file`.
 Either option overrides piped stdin without reading it.
@@ -155,7 +163,7 @@ Compiler upgrades do not change those rules.
 Legacy encodings preserve their case-sensitive contractions and distinct whitespace tokens.
 
 The input limit is 1 MiB.
-Long unbroken text can take minutes; Ctrl+C stops the process.
+Press Ctrl+C to stop the process.
 The tokenizer processes the complete input because arbitrary chunking can change token boundaries.
 This local limit does not change API request or response limits.
 
@@ -297,8 +305,9 @@ The temporary-file example preserves an existing result when tokenization fails.
 
 ## Tokenizer dependencies
 
-The tokenizer reads embedded OpenAI vocabularies through `github.com/tiktoken-go/tokenizer`.
-It uses `github.com/pkoukk/tiktoken-go v0.1.8` for ordinary BPE encoding with fixed Unicode 16 rules.
+The CLI embeds OpenAI vocabularies generated from `github.com/tiktoken-go/tokenizer` and unpacks each one on first use.
+Fixed Unicode 16 rules split the input into pieces before byte-pair encoding.
+Short pieces use `github.com/pkoukk/tiktoken-go v0.1.8`. Long pieces use an indexed tree to select the same merges efficiently.
 Each encoding initializes once, and both counting and inspection validate every returned byte against the input.
 The CLI never downloads vocabulary data during execution.
 Dependency and Unicode updates must retain reference checks across supported Go versions.

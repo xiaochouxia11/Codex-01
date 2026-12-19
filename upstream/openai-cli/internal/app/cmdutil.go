@@ -2,6 +2,7 @@ package app
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -83,6 +84,11 @@ func WriteBinaryResponse(response *http.Response, stdout io.Writer, outfile stri
 	}()
 	if handled, message, err := audio.WriteSpeech(response, stdout, outfile); handled {
 		return message, err
+	}
+	// The SDK can return a final 3xx response without an error. Check before
+	// selecting a destination, including automatic filenames and stdout.
+	if !clioutput.IsDownloadStatus(response.StatusCode) {
+		return "", clioutput.NewDownloadSaveError(fmt.Sprintf("Download failed. The server returned HTTP %d.", response.StatusCode), body.Close())
 	}
 
 	switch outfile {
@@ -296,6 +302,16 @@ func (o *ShowJSONOpts) setDefaults() {
 }
 
 func ShowJSON(res gjson.Result, opts ShowJSONOpts) error {
+	if err := validateResponseJSON(res, opts); err != nil {
+		return err
+	}
+	return showPreparedJSON(res, opts)
+}
+
+// Workflows can render a selected item, a saved receipt or a summary after
+// other requests. They decode their own documents, so the last HTTP body's
+// byte offsets do not describe the value being displayed.
+func showPreparedJSON(res gjson.Result, opts ShowJSONOpts) error {
 	if list := currentRegisteredList(opts.Context); list != nil && opts.OutputKind != OutputStreamEvent {
 		return list.collectResponse(res, opts)
 	}
@@ -327,25 +343,8 @@ func showJSON(res gjson.Result, opts ShowJSONOpts, selectTransformer transformer
 	if err := opts.Context.Err(); err != nil {
 		return err
 	}
-	if handled, err := showDestructiveResult(res, opts); handled {
+	if handled, err := showResourceResult(res, opts); handled {
 		return err
-	}
-	if handled, err := webhooks.ShowResult(res, webhooks.ResultOptions{ReadableOptions: readableOutputOptions(opts), WriteHint: writeWebhookHint}); handled {
-		return err
-	}
-	if handled, err := filecommands.ShowResult(res, filecommands.ResultOptions{ReadableOptions: fileResultOptions(opts), Quiet: quietOutput(opts.Context)}); handled {
-		return err
-	}
-	if handled, err := showCertificateUpload(res, opts); handled {
-		return err
-	}
-	if handled, err := showProjectLifecycleResult(res, opts); handled {
-		return err
-	}
-	if isSavedImageRoute(opts, OutputResponse) {
-		if handled, err := images.ShowSavedResponse(opts.Context, []byte(res.Raw)); handled {
-			return err
-		}
 	}
 	if text, ok := audio.TextResult(opts.Context, opts.Operation, opts.OutputKind); ok {
 		if opts.Transform == "" && (strings.EqualFold(opts.Format, "raw") || opts.RawOutput) {
@@ -376,6 +375,34 @@ func showJSON(res gjson.Result, opts ShowJSONOpts, selectTransformer transformer
 		}
 	}
 	opts.Format = format
+	return renderJSON(res, opts)
+}
+
+// These handlers consume the validated response before generic transformation
+// or path extraction. The first handler to claim it owns the result.
+func showResourceResult(res gjson.Result, opts ShowJSONOpts) (bool, error) {
+	if handled, err := showDestructiveResult(res, opts); handled {
+		return true, err
+	}
+	if handled, err := webhooks.ShowResult(res, webhooks.ResultOptions{ReadableOptions: readableOutputOptions(opts), WriteHint: writeWebhookHint}); handled {
+		return true, err
+	}
+	if handled, err := filecommands.ShowResult(res, filecommands.ResultOptions{ReadableOptions: fileResultOptions(opts), Quiet: quietOutput(opts.Context)}); handled {
+		return true, err
+	}
+	if handled, err := showCertificateUpload(res, opts); handled {
+		return true, err
+	}
+	if handled, err := showProjectLifecycleResult(res, opts); handled {
+		return true, err
+	}
+	if isSavedImageRoute(opts, OutputResponse) {
+		return images.ShowSavedResponse(opts.Context, []byte(res.Raw))
+	}
+	return false, nil
+}
+
+func renderJSON(res gjson.Result, opts ShowJSONOpts) error {
 	projectAudio := opts.Transform == "" && !opts.RawOutput
 	res = clioutput.ApplyJSONPath(res, opts.Transform)
 
@@ -445,20 +472,30 @@ func ShowJSONIterator[T any](iter jsonview.Iterator[T], itemsToDisplay int64, op
 	}
 	// Specialized writers recognize concrete single-response and local iterators.
 	// Their presentation-only wrapper has no cursor checks to run outside the browser.
-	if pager, ok := iter.(*listPageIterator[T]); ok && pager.history == nil && pager.err == nil {
+	if pager, ok := iter.(*listPageIterator[T]); ok && pager.history == nil && pager.err == nil && pager.errAtEOF == nil {
 		iter = pager.Iterator
 	}
 	route := transformers.Route{Operation: opts.Operation, OutputKind: opts.OutputKind}
 	if transformers.IsAgentsStream(route) {
 		state := transformers.AgentsStreamState{AllowNoInputSessionCreation: agentsSessionCreationWithoutInput(opts.Context)}
-		return showJSONIterator(&agentsStream[T]{source: iter, route: route, state: state}, itemsToDisplay, opts, transformers.Select)
+		return showJSONIterator(&agentsStream[any]{source: jsonview.Erase(iter), route: route, state: state}, itemsToDisplay, opts, transformers.Select)
 	}
 	return showJSONIterator(iter, itemsToDisplay, opts, transformers.Select)
 }
 
-func showJSONIterator[T any](source jsonview.Iterator[T], itemsToDisplay int64, opts ShowJSONOpts, selectTransformer transformerSelector) (resultErr error) {
+func showJSONIterator[T any](source jsonview.Iterator[T], itemsToDisplay int64, opts ShowJSONOpts, selectTransformer transformerSelector) error {
 	opts.setDefaults()
 	stopModelsListLoading(opts)
+	// Keep SDK pagination checks typed. Everything after this boundary only
+	// needs each item's dynamic type to read RawJSON or marshal it.
+	records := jsonview.Erase(source)
+	if needsItemValidation(source, opts) {
+		records = clioutput.ValidateListItems(records)
+	}
+	return showRecords(records, itemsToDisplay, opts, selectTransformer, modelsListActions(source, itemsToDisplay, opts))
+}
+
+func showRecords(source jsonview.Iterator[any], itemsToDisplay int64, opts ShowJSONOpts, selectTransformer transformerSelector, modelsList modelActions) (resultErr error) {
 	if handled, err := showCertificateDeactivation(source, itemsToDisplay, opts); handled {
 		return err
 	}
@@ -475,13 +512,13 @@ func showJSONIterator[T any](source jsonview.Iterator[T], itemsToDisplay int64, 
 			defer func() { resultErr = errors.Join(resultErr, closer.Close()) }()
 		}
 	}
-	if handled, err := showFiniteJSONList(source, itemsToDisplay, opts, selectTransformer); handled {
+	if handled, err := showFiniteJSONList(source, itemsToDisplay, opts, selectTransformer, modelsList); handled {
 		return err
 	}
 	if itemsToDisplay == 0 {
 		return errors.Join(opts.Context.Err(), source.Err())
 	}
-	if handled, err := showModelsListSelection(source, itemsToDisplay, opts); handled {
+	if handled, err := modelsList.selectItems(); handled {
 		return err
 	}
 	render := selectOutputTransformer(opts, selectTransformer)
@@ -508,8 +545,10 @@ func showJSONIterator[T any](source jsonview.Iterator[T], itemsToDisplay int64, 
 		}
 		return write()
 	}
-	if handled, err := showModelsListViewer(source, iter, opts); handled {
-		return err
+	if modelsList.view != nil {
+		if handled, err := modelsList.view(iter); handled {
+			return err
+		}
 	}
 	opts.Format = resolvedOutputFormat(opts)
 	if opts.Format == "text" {
@@ -540,29 +579,51 @@ func showJSONIterator[T any](source jsonview.Iterator[T], itemsToDisplay int64, 
 		opts.Format = "json"
 	}
 
-	// The existing pager writes to process stdout. Other injected destinations
-	// must stay on their own writer, including error output on stderr.
-	stdout, processStdout := opts.Stdout.(*os.File)
-	writeUnpaged := func(destination io.Writer) error {
-		for iter.Next() {
-			formatted, err := formatJSON(iter.Current().Result, opts)
-			if err != nil {
+	// Share framing across the terminal preview and the pager. Extract once
+	// so both framing and formatting see the same value for --raw-output.
+	path := opts.Transform
+	opts.Transform = ""
+	previousYAML := false
+	writeRecord := func(destination io.Writer) error {
+		value := clioutput.ApplyJSONPath(iter.Current().Result, path)
+		formatted, err := formatJSON(value, opts)
+		if err != nil {
+			return errors.Join(err, iter.Err())
+		}
+		out := clioutput.Writer{Context: opts.Context, Sink: destination}
+		// --raw-output bypasses YAML formatting for extracted strings.
+		yaml := opts.Format == "yaml" && !(opts.RawOutput && value.Type == gjson.String)
+		if previousYAML && yaml {
+			if _, err := out.WriteString("---\n"); err != nil {
 				return errors.Join(err, iter.Err())
 			}
-			if _, err := (clioutput.Writer{Context: opts.Context, Sink: destination}).Write(formatted); err != nil {
-				return errors.Join(err, iter.Err())
+		}
+		previousYAML = yaml
+		if _, err := out.Write(formatted); err != nil {
+			return errors.Join(err, iter.Err())
+		}
+		return nil
+	}
+	writeRemaining := func(destination io.Writer) error {
+		for iter.Next() {
+			if err := writeRecord(destination); err != nil {
+				return err
 			}
 		}
 		return iter.Err()
 	}
+
+	// The existing pager writes to process stdout. Other injected destinations
+	// must stay on their own writer, including error output on stderr.
+	stdout, processStdout := opts.Stdout.(*os.File)
 	if !processStdout || stdout != os.Stdout {
-		return writeUnpaged(opts.Stdout)
+		return writeRemaining(opts.Stdout)
 	}
 	// Only terminals need a pager preview. Redirected output and event streams
 	// must deliver each record without waiting for later pages or events, while
 	// preserving stdout's signal/error handling.
 	if !isTerminal(stdout) || opts.OutputKind == OutputStreamEvent {
-		return clioutput.StreamToStdout(func(out *os.File) error { return writeUnpaged(out) })
+		return clioutput.StreamToStdout(func(out *os.File) error { return writeRemaining(out) })
 	}
 
 	terminalWidth, terminalHeight, err := term.GetSize(os.Stdout.Fd())
@@ -572,15 +633,14 @@ func showJSONIterator[T any](source jsonview.Iterator[T], itemsToDisplay int64, 
 	}
 
 	usePager := false
-	output := []byte{}
+	var output bytes.Buffer
 	numberOfNewlines := 0
 	for iter.Next() {
-		formatted, err := formatJSON(iter.Current().Result, opts)
-		if err != nil {
-			return errors.Join(err, iter.Err())
+		start := output.Len()
+		if err := writeRecord(&output); err != nil {
+			return err
 		}
-		output = append(output, formatted...)
-		numberOfNewlines += clioutput.CountTerminalLines(formatted, terminalWidth)
+		numberOfNewlines += clioutput.CountTerminalLines(output.Bytes()[start:], terminalWidth)
 		if numberOfNewlines >= terminalHeight-3 {
 			usePager = true
 			break
@@ -589,7 +649,7 @@ func showJSONIterator[T any](source jsonview.Iterator[T], itemsToDisplay int64, 
 
 	if !usePager {
 		return clioutput.StreamToStdout(func(stdout *os.File) error {
-			if _, err := (clioutput.Writer{Context: opts.Context, Sink: stdout}).Write(output); err != nil {
+			if _, err := (clioutput.Writer{Context: opts.Context, Sink: stdout}).Write(output.Bytes()); err != nil {
 				return errors.Join(err, iter.Err())
 			}
 			return iter.Err()
@@ -597,21 +657,10 @@ func showJSONIterator[T any](source jsonview.Iterator[T], itemsToDisplay int64, 
 	}
 
 	return clioutput.Stream(opts.Title, func(pager *os.File) error {
-		if _, err := (clioutput.Writer{Context: opts.Context, Sink: pager}).Write(output); err != nil {
+		if _, err := (clioutput.Writer{Context: opts.Context, Sink: pager}).Write(output.Bytes()); err != nil {
 			return errors.Join(err, iter.Err())
 		}
-		pagerOpts := opts
-		pagerOpts.Stdout = pager
-		for iter.Next() {
-			formatted, err := formatJSONForOutput(iter.Current().Result, pagerOpts, opts.Stdout)
-			if err != nil {
-				return errors.Join(err, iter.Err())
-			}
-			if _, err := (clioutput.Writer{Context: opts.Context, Sink: pager}).Write(formatted); err != nil {
-				return errors.Join(err, iter.Err())
-			}
-		}
-		return iter.Err()
+		return writeRemaining(pager)
 	})
 }
 

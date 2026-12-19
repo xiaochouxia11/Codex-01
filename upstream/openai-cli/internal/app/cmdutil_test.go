@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,14 +20,43 @@ import (
 	"github.com/openai/openai-cli/internal/jsonview"
 )
 
+func TestWriteBinaryResponseRejectsUnsuccessfulStatus(t *testing.T) {
+	for _, status := range []int{
+		0, http.StatusSwitchingProtocols, http.StatusNoContent, http.StatusResetContent,
+		http.StatusMultipleChoices, http.StatusNotModified, http.StatusBadGateway,
+	} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			src := strings.NewReader("private download")
+			closeErr := errors.New("private close error")
+			body := &failedDownloadBody{Reader: src, closeErr: closeErr}
+			response := &http.Response{StatusCode: status, Status: "private status", Body: body}
+			var out bytes.Buffer
+			dir := t.TempDir()
+			message, err := WriteBinaryResponse(response, &out, filepath.Join(dir, "new.bin"))
+			require.ErrorIs(t, err, closeErr)
+			require.Contains(t, err.Error(), fmt.Sprintf("HTTP %d", status))
+			require.NotContains(t, err.Error(), "private")
+			require.Empty(t, message)
+			require.Empty(t, out.Bytes())
+			require.Equal(t, src.Size(), int64(src.Len()))
+			require.Equal(t, 1, body.closed)
+			entries, readErr := os.ReadDir(dir)
+			require.NoError(t, readErr)
+			require.Empty(t, entries)
+		})
+	}
+}
+
+func successfulDownloadResponse(body io.ReadCloser) *http.Response {
+	return &http.Response{StatusCode: http.StatusOK, Body: body}
+}
+
 func TestWriteBinaryResponse(t *testing.T) {
 	t.Run("write to explicit file", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		outfile := tmpDir + "/output.txt"
 		body := []byte("test content")
-		resp := &http.Response{
-			Body: io.NopCloser(bytes.NewReader(body)),
-		}
+		resp := successfulDownloadResponse(io.NopCloser(bytes.NewReader(body)))
 
 		msg, err := WriteBinaryResponse(resp, os.Stdout, outfile)
 
@@ -47,7 +77,7 @@ func TestWriteBinaryResponse(t *testing.T) {
 				require.NoError(t, os.Chmod(outfile, permissions))
 
 				body := []byte("new")
-				resp := &http.Response{Body: io.NopCloser(bytes.NewReader(body))}
+				resp := successfulDownloadResponse(io.NopCloser(bytes.NewReader(body)))
 				msg, err := WriteBinaryResponse(resp, os.Stdout, outfile)
 
 				require.NoError(t, err)
@@ -65,9 +95,7 @@ func TestWriteBinaryResponse(t *testing.T) {
 
 		var buf bytes.Buffer
 		body := []byte("stdout content")
-		resp := &http.Response{
-			Body: io.NopCloser(bytes.NewReader(body)),
-		}
+		resp := successfulDownloadResponse(io.NopCloser(bytes.NewReader(body)))
 		msg, err := WriteBinaryResponse(resp, &buf, "-")
 
 		require.NoError(t, err)
@@ -729,4 +757,47 @@ func rawOutputResult(t *testing.T, value string, transformed bool) (gjson.Result
 	encoded, err := json.Marshal(input)
 	require.NoError(t, err)
 	return gjson.ParseBytes(encoded), transform
+}
+
+func TestShowJSONIteratorYAMLAcrossPagerBoundary(t *testing.T) {
+	outputPath := configureCapturePager(t)
+	items := make([]map[string]string, 64)
+	for i := range items {
+		items[i] = map[string]string{"id": fmt.Sprintf("record_%d", i)}
+	}
+	err := ShowJSONIterator(&sliceIterator[map[string]string]{items: items}, -1, ShowJSONOpts{
+		Format: "yaml", Stdout: os.Stdout,
+	})
+	require.NoError(t, err)
+	output, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+	var want []string
+	for _, item := range items {
+		want = append(want, "id: "+item["id"]+"\n")
+	}
+	require.Equal(t, strings.Join(want, "---\n"), string(output))
+}
+
+func TestShowJSONIteratorYAMLSeparatorFailureStopsReading(t *testing.T) {
+	for _, remaining := range []int{len("first\n"), len("first\n--"), len("first\n---\n")} {
+		source := &sliceIterator[string]{items: []string{"first", "second", "unread"}}
+		out := &finiteListFailWriter{remaining: remaining}
+		err := ShowJSONIterator(source, -1, ShowJSONOpts{Format: "yaml", Stdout: out})
+		require.ErrorIs(t, err, io.ErrShortWrite)
+		require.Equal(t, "first\n---\n"[:remaining], out.String())
+		require.Equal(t, 2, source.index)
+	}
+}
+
+func TestShowJSONIteratorYAMLRawStringsSkipFraming(t *testing.T) {
+	source := &sliceIterator[map[string]any]{items: []map[string]any{
+		{"value": "first"}, {"value": "second"}, {"value": 1}, {"value": 2},
+		{"value": "last"}, {"value": true}, {"other": "missing"},
+	}}
+	var out bytes.Buffer
+	err := ShowJSONIterator(source, -1, ShowJSONOpts{
+		Format: "YaMl", Stdout: &out, Transform: "value", RawOutput: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "first\nsecond\n1\n---\n2\nlast\ntrue\n---\nother: missing\n", out.String())
 }

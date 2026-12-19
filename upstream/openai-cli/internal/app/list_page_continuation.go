@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"unicode/utf8"
 
 	localcommands "github.com/openai/openai-cli/internal/commands"
 	"github.com/openai/openai-cli/internal/jsonview"
+	clioutput "github.com/openai/openai-cli/internal/output"
 	"github.com/openai/openai-cli/internal/output/listview"
 	"github.com/openai/openai-go/v4/packages/pagination"
 )
@@ -17,7 +20,7 @@ import (
 // The SDK owns decoding the page and selecting its cursor. Its iterator can
 // nevertheless return EOF when the server explicitly promised another page.
 // Observe the top-level has_more boolean as the SDK reads the original body.
-// For key inventory, also check that each data item starts with an object.
+// For typed list requests, also check that data is an array of objects.
 // The bounded name holds even the fully Unicode-escaped spelling of has_more.
 type listPageContinuation struct {
 	io.ReadCloser
@@ -27,9 +30,35 @@ type listPageContinuation struct {
 	key                     [2 + 6*len("has_more") + 1]byte
 	keyLen                  int
 	hasMoreField, more      bool
-	checkInventory, inData  bool
+	hasData, inData         bool
+	allowMissingData        bool
+	invalidPage             error
+	checkUTF8               bool
+	tail                    [utf8.UTFMax]byte
+	pending                 int
 	read                    bool
 	accepted                func(*listPageContinuation)
+}
+
+var errMalformedListPage = &localcommands.LocalError{
+	Message: "The API returned an invalid list page. Expected a data array of objects. Output may be incomplete.",
+}
+
+// Observe only successful bodies. The request-specific and client middleware
+// share a single pass when the body hasn't been wrapped in between.
+func observeListPage(request *http.Request, response *http.Response, err error) *listPageContinuation {
+	if err != nil || response == nil || response.Body == nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil
+	}
+	page, ok := response.Body.(*listPageContinuation)
+	if !ok {
+		page = &listPageContinuation{ReadCloser: response.Body}
+		response.Body = page
+	}
+	if request.Context().Value(keyInventoryScopeKey{}) != nil {
+		page.invalidPage = errMalformedKeyInventoryRecord
+	}
+	return page
 }
 
 func (page *listPageContinuation) Read(p []byte) (int, error) {
@@ -39,6 +68,16 @@ func (page *listPageContinuation) Read(p []byte) (int, error) {
 		if recordErr := page.observe(p[:n]); recordErr != nil && (err == nil || err == io.EOF) {
 			return n, recordErr
 		}
+	}
+	if err == io.EOF && page.pending != 0 {
+		return n, &clioutput.FiniteJSONListError{}
+	}
+	if err == io.EOF && page.allowMissingData && !page.read {
+		// Preserve the SDK's empty-response error for the activation receipt.
+		return n, err
+	}
+	if err == io.EOF && page.invalidPage != nil && (!page.hasData || page.depth != 0) {
+		return n, page.invalidPage
 	}
 	return n, err
 }
@@ -53,7 +92,35 @@ func (page *listPageContinuation) Close() error {
 	return page.ReadCloser.Close()
 }
 
+// Keep at most one incomplete rune across reads. Validate the rest in place,
+// including large quoted fields that the envelope scanner skips.
+func (page *listPageContinuation) validUTF8(data []byte) bool {
+	for page.pending > 0 && len(data) > 0 {
+		page.tail[page.pending] = data[0]
+		page.pending++
+		data = data[1:]
+		prefix := page.tail[:page.pending]
+		if utf8.FullRune(prefix) {
+			page.pending = 0
+			if !utf8.Valid(prefix) {
+				return false
+			}
+		}
+	}
+	for i := max(0, len(data)-utf8.UTFMax+1); i < len(data); i++ {
+		if !utf8.FullRune(data[i:]) {
+			page.pending = copy(page.tail[:], data[i:])
+			data = data[:i]
+			break
+		}
+	}
+	return utf8.Valid(data)
+}
+
 func (page *listPageContinuation) observe(data []byte) error {
+	if page.checkUTF8 && !page.validUTF8(data) {
+		return &clioutput.FiniteJSONListError{}
+	}
 	for i := 0; i < len(data); i++ {
 		if page.quoted {
 			// Record strings can be large. Skip their contents without keeping
@@ -84,8 +151,19 @@ func (page *listPageContinuation) observe(data []byte) error {
 			continue
 		}
 		c := data[i]
-		if c <= ' ' {
+		if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
 			continue
+		}
+		if page.invalidPage != nil && page.depth == 0 && (c != '{' || page.hasData) {
+			return page.invalidPage
+		}
+		if page.invalidPage != nil && page.depth == 1 && c == '}' && !page.hasData {
+			if !page.allowMissingData {
+				return page.invalidPage
+			}
+			// Treat an unconfirmed activation receipt as an empty result.
+			// Further top-level values are still invalid.
+			page.hasData = true
 		}
 		if page.matchedField != "" && c == ':' {
 			page.matchedField, page.readField = "", page.matchedField
@@ -94,10 +172,21 @@ func (page *listPageContinuation) observe(data []byte) error {
 		page.matchedField = ""
 		switch page.readField {
 		case "has_more":
+			if page.invalidPage != nil && (page.hasMoreField || c != 't' && c != 'f') {
+				return page.invalidPage
+			}
 			page.hasMoreField = true
 			page.more = c == 't'
 		case "data":
-			page.inData = c == '['
+			if page.hasData || c != '[' {
+				return page.invalidPage
+			}
+			page.hasData, page.inData = true, true
+		case "error":
+			// Only JSON null is allowed beside the results.
+			if c != 'n' {
+				return page.invalidPage
+			}
 		}
 		page.readField = ""
 		if page.inData && page.depth == 2 {
@@ -108,7 +197,7 @@ func (page *listPageContinuation) observe(data []byte) error {
 				page.inData = false
 			case '{', ',':
 			default:
-				return errMalformedKeyInventoryRecord
+				return page.invalidPage
 			}
 		}
 		switch c {
@@ -141,8 +230,8 @@ func (page *listPageContinuation) observedField() string {
 	switch {
 	case field == "has_more":
 		return "has_more"
-	case page.checkInventory && field == "data":
-		return "data"
+	case page.invalidPage != nil && (field == "data" || field == "error"):
+		return field
 	}
 	return ""
 }
@@ -249,6 +338,10 @@ func withListHistory(ctx context.Context, list *registeredList) (context.Context
 	return ctx, history
 }
 
+var errIncompleteSinglePage = &localcommands.LocalError{
+	Message: "The API reported more results than this command can retrieve. Output may be incomplete.",
+}
+
 // SDK pagers can report EOF despite a promised continuation. Check EOF in
 // Next so every output writer sees the failure before finalizing its output.
 // Writers that stop at an item limit never ask for that next item.
@@ -261,6 +354,7 @@ type listPageIterator[T any] struct {
 	bound      bool
 	hadItems   bool
 	err        error
+	errAtEOF   error
 }
 
 // This unnamed struct can only forward the embedded methods. Named decorators
@@ -300,10 +394,9 @@ func checkListPagination[T any](source jsonview.Iterator[T], list *registeredLis
 	checked := &listPageIterator[T]{Iterator: underlying, list: list, history: history, bound: history != nil}
 	switch underlying.(type) {
 	case *pagination.PageAutoPager[T]:
-		// This SDK pager already holds its only page and has no cursor to check.
-		checked.history = nil
+		// This SDK pager already holds its only page. It cannot follow
+		// has_more, so retain any promised continuation for the EOF check.
 		checked.loadedPage = true
-		return checked
 	case *pagination.ConversationCursorPageAutoPager[T]:
 		checked.usesLastID = true
 	case *pagination.CursorPageAutoPager[T], *pagination.NextCursorPageAutoPager[T], *pagination.TokenPageAutoPager[T]:
@@ -323,6 +416,17 @@ func checkListPagination[T any](source jsonview.Iterator[T], list *registeredLis
 			list.pending.claim(checked.history)
 		}
 	}
+	if checked.loadedPage {
+		// A single-response pager never issues requests inside Next.
+		// Save only the EOF error so capped writers can stop successfully.
+		if page := checked.history.page; page != nil && page.more {
+			checked.errAtEOF = errIncompleteSinglePage
+		} else if page == nil && checked.history.unboundMore {
+			checked.errAtEOF = listSourceOwnershipError()
+		}
+		checked.history = nil
+		return checked
+	}
 	// Without an observed SDK page the middleware cannot signal its end.
 	checked.loadedPage = checked.history.page != nil
 	_, checked.history.rowIDCursor = underlying.(*pagination.CursorPageAutoPager[T])
@@ -338,7 +442,11 @@ func (it *listPageIterator[T]) Next() bool {
 		return false
 	}
 	if it.history == nil {
-		return it.Iterator.Next()
+		advanced := it.Iterator.Next()
+		if !advanced && it.errAtEOF != nil && it.Iterator.Err() == nil {
+			it.err = it.errAtEOF
+		}
+		return advanced
 	}
 	// The SDK issues follow-up requests synchronously inside Next. A separate
 	// iterator in the same command, including one with the same URL, starts fresh.

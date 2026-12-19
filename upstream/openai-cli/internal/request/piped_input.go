@@ -10,15 +10,23 @@ import (
 	"github.com/urfave/cli/v3"
 )
 
-const pipedInputValidator = "openai-piped-input-validator"
+const requestDocumentValidator = "openai-request-document-validator"
 
-// SetPipedInputValidator lets a command reject unsupported fields before
-// bodyless request preparation discards them. Explicit @- values bypass it.
-func SetPipedInputValidator(cmd *cli.Command, validate func(any) error) {
+// SetRequestDocumentValidator checks implicit stdin and explicit request files
+// before merging, while the parsed command reflects only explicit overrides.
+// It excludes @- values.
+func SetRequestDocumentValidator(cmd *cli.Command, validate func(*cli.Command, any) error) {
 	if cmd.Metadata == nil {
 		cmd.Metadata = map[string]any{}
 	}
-	cmd.Metadata[pipedInputValidator] = validate
+	cmd.Metadata[requestDocumentValidator] = validate
+}
+
+func validateRequestDocument(cmd *cli.Command, input any) error {
+	if validate, ok := cmd.Metadata[requestDocumentValidator].(func(*cli.Command, any) error); ok {
+		return validate(cmd, input)
+	}
+	return nil
 }
 
 // ReadPipedInput reads borrowed request input and merges it with explicit flags.
@@ -40,10 +48,8 @@ func ReadPipedInput(ctx context.Context, cmd *cli.Command, stdin io.Reader, cont
 		if err != nil {
 			return true, errors.New("invalid piped data: expected one YAML or JSON document")
 		}
-		if validate, ok := cmd.Metadata[pipedInputValidator].(func(any) error); ok {
-			if err := validate(bodyData); err != nil {
-				return true, err
-			}
+		if err := validateRequestDocument(cmd, bodyData); err != nil {
+			return true, err
 		}
 		if bodyMap, ok := bodyData.(map[string]any); ok {
 			return true, mergeRequestObject(cmd, bodyMap, contents, stdinSecurity, acceptBody)
