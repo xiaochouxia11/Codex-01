@@ -1,3 +1,4 @@
+use crate::state::ActiveTurn;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
@@ -22,6 +23,7 @@ use crate::context_manager::rejected_audio;
 use crate::cyber_access_program;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::feedback_tags;
+use crate::guardian::GuardianInput;
 use crate::hook_environment_executor::with_environment_hooks;
 use crate::hook_runtime::drain_async_hook_results;
 use crate::hook_runtime::legacy_notify_input_messages;
@@ -101,6 +103,7 @@ use codex_history::ResponseItemEnvelope;
 use codex_hooks::SamplingKind;
 use codex_login::CodexAuth;
 use codex_model_provider::RemoteCompactionSupport;
+use codex_models_manager::EtagHint;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::ServiceTier;
@@ -202,7 +205,7 @@ async fn preserve_initial_input_during<T>(
         let active = sess.active_turn.lock().await;
         active
             .as_ref()
-            .and_then(|turn| turn.task.as_ref())
+            .and_then(ActiveTurn::task)
             .filter(|task| Arc::ptr_eq(&task.turn_context, turn_context))
             .ok_or_else(|| CodexErr::new(CodexErrorDetails::TurnAborted))?;
         Ok::<_, CodexErr>(active)
@@ -216,6 +219,48 @@ async fn preserve_initial_input_during<T>(
         .take_initial_input()
         .ok_or_else(|| CodexErr::Fatal("initial input missing after turn preparation".into()))?;
     Ok(result)
+}
+
+/// Keep incoming requests out of the summary while retrying admission once.
+async fn admit_guardian_input(
+    sess: &Arc<Session>,
+    step: &Arc<StepContext>,
+    client_session: &mut ModelClientSession,
+    mut input: GuardianInput<'_>,
+    auto_summarization_enabled: bool,
+    phase: CompactionPhase,
+) -> CodexResult<Option<Arc<crate::context::world_state::WorldState>>> {
+    use codex_guardian_context::HistoryTruncation;
+    let truncation = if !auto_summarization_enabled && matches!(input, GuardianInput::Mail { .. }) {
+        HistoryTruncation::Allow
+    } else {
+        HistoryTruncation::Preserve
+    };
+    let Err(error) = Box::pin(input.finalize(sess, step, truncation)).await else {
+        return Ok(None);
+    };
+    if !auto_summarization_enabled
+        || !matches!(error.details(), CodexErrorDetails::ContextWindowExceeded)
+    {
+        return Err(error);
+    }
+    sess.services
+        .thread_extension_data
+        .insert(crate::guardian::ExhaustedReviewBudget::Compacting);
+    run_auto_compact(
+        sess,
+        Arc::clone(step),
+        Arc::clone(step),
+        client_session,
+        CompactionReason::ContextLimit,
+        phase,
+        /*candidate*/ None,
+        CompactionFallback::Foreground,
+    )
+    .await?;
+    let world_state = sess.record_step_context(step, /*with_input*/ false).await?;
+    Box::pin(input.finalize(sess, step, HistoryTruncation::Allow)).await?;
+    Ok(Some(world_state))
 }
 
 /// Takes initial turn input and runs a loop where, at each sampling request,
@@ -417,47 +462,17 @@ pub(crate) async fn run_turn(
         return Ok(None);
     }
     if crate::guardian::is_basic_session_source(&turn_context.session_source)
-        && let Err(error) = crate::guardian::finalize_guardian_input(
+        && let Some(updated) = admit_guardian_input(
             &sess,
             &first_step_context,
-            &mut input,
-            codex_guardian_context::HistoryTruncation::Preserve,
-        )
-        .await
-    {
-        // Token-budget compaction resets history, which can discard the evidence
-        // referenced by a pending delta review. Leave budget failures unreusable.
-        if !auto_summarization_enabled
-            || !matches!(error.details(), CodexErrorDetails::ContextWindowExceeded)
-        {
-            return Err(error);
-        }
-        // Incoming evidence can overflow even below the normal history
-        // threshold. Keep it pending while compacting, then select once more.
-        sess.services
-            .thread_extension_data
-            .insert(crate::guardian::ExhaustedReviewBudget::Compacting);
-        run_auto_compact(
-            &sess,
-            Arc::clone(&first_step_context),
-            Arc::clone(&first_step_context),
             &mut client_session,
-            CompactionReason::ContextLimit,
+            GuardianInput::Dedicated(&mut input),
+            auto_summarization_enabled,
             CompactionPhase::PreTurn,
-            /*candidate*/ None,
-            CompactionFallback::Foreground,
         )
-        .await?;
-        world_state = sess
-            .record_step_context(first_step_context.as_ref(), /*with_input*/ false)
-            .await?;
-        crate::guardian::finalize_guardian_input(
-            &sess,
-            &first_step_context,
-            &mut input,
-            codex_guardian_context::HistoryTruncation::Allow,
-        )
-        .await?;
+        .await?
+    {
+        world_state = updated;
     }
     let mut can_drain_pending_input = input.is_empty();
     if run_hooks_and_record_input_entries(
@@ -598,14 +613,44 @@ pub(crate) async fn run_turn(
                 .work_budget()
                 .can_receive_turn_input(sess.thread_id(), &turn_context.sub_id)
         {
-            sess.input_queue
-                .get_pending_input(&sess.active_turn)
-                .await
-                .0
+            sess.take_for_sampling(&turn_context).await?
         } else {
             Vec::new()
         };
 
+        // New and overlapping review requests both arrive as pending mail.
+        let mail_step = if !pending_input.is_empty()
+            && crate::guardian::is_basic_session_source(&turn_context.session_source)
+            && let Some(review) = GuardianInput::mail(&sess, &pending_input)
+        {
+            let result: CodexResult<_> = async {
+                let step = sess
+                    .capture_step_context_with_required_mcp_servers(
+                        Arc::clone(&turn_context),
+                        &cancellation_token,
+                        required_servers,
+                        required_plugins,
+                    )
+                    .await?;
+                if let Some(updated) = admit_guardian_input(
+                    &sess,
+                    &step,
+                    &mut client_session,
+                    review,
+                    auto_summarization_enabled,
+                    CompactionPhase::MidTurn,
+                )
+                .await?
+                {
+                    world_state = updated;
+                }
+                Ok(step)
+            }
+            .await;
+            Some(result)
+        } else {
+            None
+        };
         if run_hooks_and_record_input_entries(
             &sess,
             &turn_context,
@@ -619,6 +664,9 @@ pub(crate) async fn run_turn(
         {
             break;
         }
+
+        // Record drained mail before returning an error so its waiters receive the turn failure.
+        let mail_step = mail_step.transpose()?;
 
         // A continuation can sample without any input to carry instructions.
         sess.record_submission_context(
@@ -642,9 +690,10 @@ pub(crate) async fn run_turn(
         .await;
 
         // Capture once so context, advertised tools, and tool calls share one request view.
-        let step_context = match next_step_context.take() {
-            Some(step_context) if pending_input.is_empty() => step_context,
-            None if pending_input.is_empty() => {
+        let step_context = match (mail_step, next_step_context.take()) {
+            (Some(step), _) => step,
+            (None, Some(step)) if pending_input.is_empty() => step,
+            (None, None) if pending_input.is_empty() => {
                 sess.capture_step_context_with_required_mcp_servers(
                     Arc::clone(&turn_context),
                     &cancellation_token,
@@ -653,7 +702,7 @@ pub(crate) async fn run_turn(
                 )
                 .await?
             }
-            Some(_) | None => {
+            (None, _) => {
                 let pending_user_input =
                     input_for_extensions(pending_input.iter().map(|entry| &entry.input));
                 if allow_plugin_mentions {
@@ -769,11 +818,7 @@ pub(crate) async fn run_turn(
                     stop_ran: false,
                 };
                 if model_needs_follow_up {
-                    sess.input_queue
-                        .accept_mailbox_delivery_for_current_turn(
-                            &sess.active_turn,
-                            &turn_context.sub_id,
-                        )
+                    sess.accept_mailbox_delivery_for_current_turn(&turn_context)
                         .await;
                 }
                 can_drain_pending_input = true;
@@ -800,17 +845,16 @@ pub(crate) async fn run_turn(
                     // Tool output can add audio without a queued user input. Resolve its
                     // duration before checking the continuation's compaction threshold.
                     super::file_audio::resolve_pending(&sess).await;
-                    let has_pending_input =
-                        sess.input_queue.has_pending_input(&sess.active_turn).await;
+                    let has_pending_input = sess.has_input_for_sampling(&turn_context).await?;
                     let token_status = super::context_window::context_window_token_status(
                         sess.as_ref(),
                         turn_context.as_ref(),
                     )
                     .await;
-                    (has_pending_input, token_status)
+                    Ok::<_, CodexErr>((has_pending_input, token_status))
                 }
                 .instrument(trace_span!("run_turn.collect_post_sampling_state"))
-                .await;
+                .await?;
                 // Self-stop suppresses the tool follow-up. Fresh input still runs after compaction.
                 let model_needs_follow_up = model_needs_follow_up && !worker_self_stop;
                 let needs_follow_up = model_needs_follow_up || has_pending_input || resume_prompt;
@@ -871,7 +915,7 @@ pub(crate) async fn run_turn(
                 // A sibling new_context must reset the window even if the worker goes idle.
                 let reset_requested = auto_compaction_enabled
                     && (needs_follow_up || worker_self_stop)
-                    && sess.take_new_context_window_request().await;
+                    && sess.take_new_context_window_request(&turn_context).await;
                 let should_roll_over = reset_requested
                     || (auto_compaction_enabled
                         && needs_follow_up
@@ -922,13 +966,7 @@ pub(crate) async fn run_turn(
                                 || match &step_context.preempt {
                                     Some(preempt) => {
                                         preempt.is_cancelled()
-                                            || sess
-                                                .input_queue
-                                                .has_pending_user_input(
-                                                    &sess.active_turn,
-                                                    &turn_context.sub_id,
-                                                )
-                                                .await
+                                            || sess.has_pending_user_input(&turn_context).await
                                     }
                                     None => false,
                                 };
@@ -986,11 +1024,7 @@ pub(crate) async fn run_turn(
                                 /*file_environment*/ None,
                             )
                             .await;
-                            sess.input_queue
-                                .accept_mailbox_delivery_for_current_turn(
-                                    &sess.active_turn,
-                                    &turn_context.sub_id,
-                                )
+                            sess.accept_mailbox_delivery_for_current_turn(&turn_context)
                                 .await;
                             stop_hook_active = true;
                             continue;
@@ -1015,7 +1049,7 @@ pub(crate) async fn run_turn(
                     let config = &turn_context.config;
                     if auto_summarization_enabled
                         && config.model_post_turn_compact_threshold_percent > 0
-                        && !sess.input_queue.has_pending_input(&sess.active_turn).await
+                        && !sess.has_input_for_sampling(&turn_context).await?
                         && !cancellation_token.is_cancelled()
                     {
                         let token_status = super::context_window::context_window_token_status(
@@ -1192,15 +1226,12 @@ async fn wait_for_retained_prompt(
         return Ok(false);
     };
     let mut pending = hold.subscribe();
-    let (mut activity, _) = sess
-        .input_queue
-        .subscribe_activity(/*turn_state*/ None)
-        .await;
+    let mut activity = sess.input_queue.subscribe_activity();
     // A prompt resolved during sampling still gets one follow-up. The next step
     // starts with a clear hold, so a second text-only reply won't repeat it.
     let resume = pending_before_sampling || *pending.borrow();
     while *pending.borrow_and_update() {
-        if sess.input_queue.has_pending_input(&sess.active_turn).await {
+        if sess.has_input_for_sampling(turn_context).await? {
             break;
         }
         tokio::select! {
@@ -2059,6 +2090,7 @@ pub(crate) fn build_prompt(
         prompt_cache_ttl: turn_context.prompt_cache_ttl,
         cyber_access_program: turn_context.cyber_access_program,
         saved_program: turn_context.extension_data.get(),
+        retry_route: turn_context.extension_data.get(),
     }
 }
 
@@ -2103,9 +2135,7 @@ async fn run_sampling_request(
     let turn_context = Arc::clone(&step_context.turn);
     let preempt = step_context.preempt.clone().unwrap_or_default();
     let _input_watch = if let Some(preempt) = &step_context.preempt {
-        sess.input_queue
-            .watch_user_input(&sess.active_turn, &turn_context.sub_id, preempt.clone())
-            .await
+        sess.watch_user_input(&turn_context, preempt.clone()).await
     } else {
         None
     };
@@ -3386,11 +3416,8 @@ async fn try_run_sampling_request(
             }
             // A completed final retained during the drain can defer queue-only mail.
             // Recheck that boundary instead of reopening it solely because we interrupted.
-            let mailbox_preempted = *draining_for_mailbox
-                && sess
-                    .input_queue
-                    .should_preempt_sampling_for_mail(&sess.active_turn, &turn_context.sub_id)
-                    .await;
+            let mailbox_preempted =
+                *draining_for_mailbox && sess.should_preempt_sampling_for_mail(&turn_context).await;
             let needs_follow_up = needs_follow_up || mailbox_preempted;
             let lineage = match terminal_response {
                 Some((id, false)) => Some(SampleResult::Completed(id, reports)),
@@ -3537,8 +3564,14 @@ async fn try_run_sampling_request(
             .session_telemetry
             .record_responses(&handle_responses, &event);
 
+        let refresh_models = |hint| {
+            sess.services
+                .models_manager
+                .refresh_if_new_etag(hint, turn_context.config.http_client_factory())
+        };
+
         match event {
-            ResponseEvent::Created { response_id } => {
+            ResponseEvent::Created { response_id, .. } => {
                 answer_moderation = None;
                 pending_assessment = None;
                 response_id_for_assessment.clone_from(&response_id);
@@ -3708,10 +3741,7 @@ async fn try_run_sampling_request(
                         .config
                         .features
                         .enabled(Feature::DeferMailboxPreemption)
-                    && sess
-                        .input_queue
-                        .should_preempt_sampling_for_mail(&sess.active_turn, &turn_context.sub_id)
-                        .await
+                    && sess.should_preempt_sampling_for_mail(&turn_context).await
                 {
                     tracing::event!(
                         name: "codex.mailbox_preemption",
@@ -3886,16 +3916,18 @@ async fn try_run_sampling_request(
                 sess.record_rate_limits_info(snapshot).await;
                 should_emit_token_count = true;
             }
-            ResponseEvent::ModelsEtag(etag) => {
-                // Update internal state with latest models etag
-                sess.services
-                    .models_manager
-                    .refresh_if_new_etag(etag, turn_context.config.http_client_factory())
-                    .await;
+            ResponseEvent::ModelEtag(etag) => {
+                refresh_models(EtagHint::Model {
+                    slug: step_context.settings.model_info.slug.clone(),
+                    etag,
+                })
+                .await
             }
+            ResponseEvent::ModelsEtag(etag) => refresh_models(EtagHint::Catalog(etag)).await,
             ResponseEvent::Completed {
                 interrupted,
                 response_id,
+                cyber_access_program: _,
                 token_usage,
                 usage_metadata,
                 reasoning_removals,

@@ -147,7 +147,8 @@
 //!
 //! # Question Draft Recovery
 //!
-//! Live terminal turns recover typed, unsubmitted question answers into the main composer.
+//! Unsubmitted answers stay in the question panel on success and expire on failure or interruption.
+//! Recovery here is only for previously submitted answers with uncertain delivery.
 //! Each recovered answer follows its original question as a Markdown blockquote, with blank lines
 //! separating questions, answers, and existing text. The append flushes buffered input and dismisses
 //! unused sparkle eligibility. The separator and recovered answer form one Vim edit; large answers
@@ -1763,6 +1764,10 @@ impl ChatComposer {
     /// Update the placeholder text without changing input enablement.
     pub(crate) fn set_placeholder_text(&mut self, placeholder: String) {
         self.placeholder_text = placeholder;
+    }
+
+    pub(super) fn blocks_direct_input(&self) -> bool {
+        self.blocks_direct_input
     }
 
     pub(crate) fn set_parent_owned_thread(&mut self) {
@@ -4891,7 +4896,11 @@ impl ChatComposer {
             let gray = crate::terminal_palette::best_color((128, 128, 128));
             if gray != Color::Reset {
                 block = block
-                    .borders(Borders::TOP | Borders::BOTTOM)
+                    .borders(if options.question_preview {
+                        Borders::BOTTOM
+                    } else {
+                        Borders::TOP | Borders::BOTTOM
+                    })
                     .border_style(gray);
             }
         }

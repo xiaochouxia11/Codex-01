@@ -724,31 +724,31 @@ impl ChatWidget {
                 }
             }
             SlashCommand::TestApproval => {
-                use std::collections::HashMap;
-
                 use crate::approval_events::ApplyPatchApprovalRequestEvent;
-                use crate::diff_model::FileChange;
+                use codex_app_server_protocol::PatchChangeKind;
 
                 self.on_apply_patch_approval_request(
                     "1".to_string(),
                     ApplyPatchApprovalRequestEvent {
                         call_id: "1".to_string(),
                         turn_id: "turn-1".to_string(),
-                        changes: HashMap::from([
-                            (
-                                PathBuf::from("/tmp/test.txt"),
-                                FileChange::Add {
-                                    content: "test".to_string(),
-                                },
-                            ),
-                            (
-                                PathBuf::from("/tmp/test2.txt"),
-                                FileChange::Update {
-                                    unified_diff: "+test\n-test2".to_string(),
+                        changes: vec![
+                            FileUpdateChange {
+                                path: "/tmp/test.txt".into(),
+                                path_uri: None,
+                                kind: PatchChangeKind::Add,
+                                diff: "test".into(),
+                            },
+                            FileUpdateChange {
+                                path: "/tmp/test2.txt".into(),
+                                path_uri: None,
+                                kind: PatchChangeKind::Update {
                                     move_path: None,
+                                    move_path_uri: None,
                                 },
-                            ),
-                        ]),
+                                diff: "+test\n-test2".into(),
+                            },
+                        ],
                         reason: None,
                         grant_root: Some(PathBuf::from("/tmp")),
                     },
@@ -945,6 +945,9 @@ impl ChatWidget {
                         Some(view) => self
                             .app_event_tx
                             .send(AppEvent::OpenAnalytics { view: Some(view) }),
+                        None if crate::analytics::member_usage_hidden() => {
+                            self.add_error_message("Usage: /usage".to_string());
+                        }
                         None => self.add_error_message(
                             "Usage: /usage [daily|weekly|cumulative]".to_string(),
                         ),
@@ -1428,12 +1431,14 @@ impl ChatWidget {
         if self.usage_command_available() {
             return true;
         }
-        let message =
-            if self.requires_openai_auth && self.quota_source() == Some(RateLimitSource::Account) {
-                USAGE_CHATGPT_LOGIN_REQUIRED
-            } else {
-                "/usage is unavailable for this provider. Use /status to check usage."
-            };
+        let message = if crate::analytics::member_usage_hidden() {
+            "Usage analytics are unavailable."
+        } else if self.requires_openai_auth && self.quota_source() == Some(RateLimitSource::Account)
+        {
+            USAGE_CHATGPT_LOGIN_REQUIRED
+        } else {
+            "/usage is unavailable for this provider. Use /status to check usage."
+        };
         self.add_error_message(message.to_string());
         false
     }

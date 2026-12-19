@@ -423,7 +423,10 @@ impl ChatWidget {
         &'a self,
         mut options: crate::bottom_pane::ComposerRenderOptions<'a>,
     ) -> RenderableItem<'a> {
-        if self.fork_in_progress {
+        if self.fork_in_progress
+            && (self.thread_params_mode != crate::ThreadParamsMode::Cloud
+                || self.is_read_only_view())
+        {
             RenderableItem::Owned(Box::new(
                 Paragraph::new("Forking conversation…".dim()).inset(Insets::tlbr(
                     /*top*/ 1, /*left*/ 2, /*bottom*/ 1, /*right*/ 2,
@@ -443,6 +446,7 @@ impl ChatWidget {
             } else {
                 self.ambient_pet_wrap_reserved_cols()
             };
+            options.hide_questions = !self.can_show_question_editor();
             options.rendered_selection = Some(&self.rendered_selection);
             options.image_previews = self.composer_images.as_ref();
             if self.turn_lifecycle.agent_turn_running
@@ -469,6 +473,11 @@ impl ChatWidget {
                 != crate::bottom_pane::CommandPopupPlacement::AboveComposer;
             if options.dot_reply_panel && self.dot_reply.is_some() {
                 options.max_height = options.max_height.map(|rows| rows.saturating_sub(2).max(3));
+            }
+            if let Some(questions) = self.bottom_pane.questions.as_ref().filter(|q| q.expanded) {
+                questions
+                    .queue_on_submit
+                    .set(self.should_queue_question_answer());
             }
             let bottom_pane = self.bottom_pane.backdrop_with_options(options);
             let above_composer = if self.quick_dial_menu && !options.floating_shortcuts {
