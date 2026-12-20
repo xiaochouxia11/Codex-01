@@ -4,7 +4,10 @@ import { getDefaultOpenAIClient, getDefaultOpenAIKey } from '../defaults';
 import { convertToOutputItem, getInputItems } from '../openaiResponsesModel';
 import { protocol, UserError } from '@openai/agents-core';
 import type { ConversationItem as APIConversationItem } from 'openai/resources/conversations/items';
-import type { Message as APIConversationMessage } from 'openai/resources/conversations/conversations';
+import type {
+  ConversationInputItem,
+  Message as APIConversationMessage,
+} from 'openai/resources/conversations/conversations';
 import {
   OPENAI_SESSION_API,
   type OpenAISessionApiTagged,
@@ -141,6 +144,40 @@ export class OpenAIConversationsSession
         ];
       }
 
+      if (item.type === 'computer_call_output' && item.output.image_url) {
+        return [
+          {
+            type: 'computer_call_result',
+            id: item.id,
+            callId: item.call_id,
+            output: {
+              type: 'computer_screenshot',
+              data: item.output.image_url,
+            },
+            providerData: {
+              status: item.status,
+              acknowledgedSafetyChecks: item.acknowledged_safety_checks,
+            },
+          },
+        ];
+      }
+
+      if (item.type === 'computer_call') {
+        // Replay only call fields, excluding conversation metadata such as current_url.
+        const {
+          type,
+          id,
+          call_id,
+          status,
+          action,
+          actions,
+          pending_safety_checks,
+        } = item;
+        return convertToOutputItem([
+          { type, id, call_id, status, action, actions, pending_safety_checks },
+        ]);
+      }
+
       const outputItems = (item as APIConversationItem & { output?: unknown })
         .output;
 
@@ -154,6 +191,7 @@ export class OpenAIConversationsSession
     if (limit === undefined) {
       const items: AgentInputItem[] = [];
       const iterator = this.#client.conversations.items.list(conversationId, {
+        include: ['computer_call_output.output.image_url'],
         order: 'asc' as const,
       });
       for await (const item of iterator) {
@@ -170,6 +208,7 @@ export class OpenAIConversationsSession
     let total = 0;
     const iterator = this.#client.conversations.items.list(conversationId, {
       limit: Math.min(limit, 100),
+      include: ['computer_call_output.output.image_url'],
       order: 'desc' as const,
     });
 
@@ -329,7 +368,7 @@ export class OpenAIConversationsSession
 
 function normalizeItemsForConversationPersistence(
   items: AgentInputItem[],
-): OpenAI.Responses.ResponseInputItem[] {
+): ConversationInputItem[] {
   const normalizedItems = stripProviderModelForConversationPersistence(items);
   return stripConversationPersistenceMetadata(getInputItems(normalizedItems));
 }
@@ -386,10 +425,10 @@ const CONVERSATION_ITEM_TYPES_WITH_PRESERVED_IDS = new Set([
 
 function stripConversationPersistenceMetadata(
   items: OpenAI.Responses.ResponseInputItem[],
-): OpenAI.Responses.ResponseInputItem[] {
+): ConversationInputItem[] {
   return items.flatMap((item) => {
     if (Array.isArray(item) || item === null || typeof item !== 'object') {
-      return [item];
+      return [item as ConversationInputItem];
     }
     const record = item as unknown as Record<string, unknown>;
     if (isUnpersistableReasoningItem(record)) {
@@ -406,7 +445,20 @@ function stripConversationPersistenceMetadata(
     ) {
       delete rest.id;
     }
-    return [rest as unknown as OpenAI.Responses.ResponseInputItem];
+    // Listing adds completed status to SDK screenshots saved without a status.
+    if (rest.type === 'computer_call_output' && rest.status === 'completed') {
+      delete rest.status;
+    }
+    // Conversations accepts exactly one action representation per call.
+    if (rest.type === 'computer_call' && Array.isArray(rest.actions)) {
+      if (rest.actions.length > 1) {
+        delete rest.action;
+      } else {
+        rest.action = rest.actions[0] ?? rest.action;
+        delete rest.actions;
+      }
+    }
+    return [rest as unknown as ConversationInputItem];
   });
 }
 

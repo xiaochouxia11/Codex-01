@@ -23,6 +23,8 @@ import {
   type FunctionToolPreparedInput,
   getSafeErrorType,
   bindMcpApprovalRequests,
+  bindRealtimeApproval,
+  isCurrentRealtimeApproval,
   clearMcpApprovalCalls,
   getBoundToolInvocationRejectionMessage,
   getHostedMcpApprovalToolName,
@@ -60,6 +62,7 @@ import {
 import { RealtimeItem } from './items';
 import {
   DEFAULT_OPENAI_REALTIME_SESSION_CONFIG,
+  OpenAIRealtimeBase,
   OpenAIRealtimeModels,
 } from './openaiRealtimeBase';
 import { OpenAIRealtimeWebRTC } from './openaiRealtimeWebRtc';
@@ -203,7 +206,7 @@ export type RealtimeSessionConnectOptions = {
   apiKey: string | (() => string | Promise<string>);
 
   /**
-   * The model to use for the connection.
+   * The model to use for this connection, overriding the session constructor model.
    */
   model?: OpenAIRealtimeModels | (string & {});
 
@@ -435,6 +438,9 @@ export class RealtimeSession<
   #activeResponseId: string | undefined;
   #responseGeneration = 0;
   #connectionGeneration = 0;
+  // Explicit updates and tool handoffs compete for the same session configuration.
+  #agentUpdateId = 0;
+  #committedAgentUpdateId = 0;
   #connectedGeneration: number | undefined;
   // Other transports retain their turn-based audio start behavior.
   #playingAudio: { part?: PlaybackPart } | undefined;
@@ -449,6 +455,7 @@ export class RealtimeSession<
   // the agent would drop audio format overrides (e.g. g711_ulaw) and revert to
   // transport defaults causing issues for integrations like Twilio.
   #lastSessionConfig: Partial<RealtimeSessionConfig> | null = null;
+  #transportDefaultModel?: string;
   #defaultAudioFormat: RealtimeAudioFormat | undefined;
   #automaticallyTriggerResponseForMcpToolCalls: boolean = true;
   #toolExecution: RealtimeToolExecutionConfig | undefined;
@@ -596,11 +603,6 @@ export class RealtimeSession<
     this.#updateAvailableMcpTools();
   }
 
-  async #setCurrentAgent(agent: SessionRealtimeAgent<TBaseContext>) {
-    const prepared = await this.#prepareAgent(agent);
-    this.#applyPreparedAgent(prepared);
-  }
-
   #captureResponseDispatchSnapshot(
     responseId: string,
   ): RealtimeDispatchSnapshot<TBaseContext> | undefined {
@@ -619,10 +621,11 @@ export class RealtimeSession<
   }
 
   async #getSessionConfig(
-    phase: 'initial' | 'update',
+    phase: 'initial' | 'update' | 'preview',
     additionalConfig: Partial<RealtimeSessionConfig> = {},
     preparedAgent?: PreparedRealtimeAgentState<TBaseContext>,
     connectionGeneration?: number,
+    model = this.options.model,
   ): Promise<Partial<RealtimeSessionConfig>> {
     const configAgent = preparedAgent?.agent ?? this.#currentAgent;
     const configTools = preparedAgent?.toolDefinitions ?? this.#currentTools;
@@ -711,11 +714,18 @@ export class RealtimeSession<
     }
 
     // Note: Certain fields cannot be updated after the session begins, such as voice and model
+    // WebRTC can reuse a connection even when a later connect requests another model.
+    if (phase === 'update') {
+      model =
+        this.#transport instanceof OpenAIRealtimeBase
+          ? this.#transport.currentModel
+          : this.#lastSessionConfig?.model;
+    }
     const fullConfig: Partial<RealtimeSessionConfig> = {
       ...base,
       instructions,
       voice: resolvedVoice,
-      model: this.options.model,
+      model,
       tools: configTools,
       tracing: tracingConfig,
       prompt:
@@ -724,26 +734,50 @@ export class RealtimeSession<
           : configAgent.prompt,
     };
 
-    // Update our cache so subsequent updates inherit the full set including any
-    // dynamic fields we just overwrote.
+    // Pre-connect overrides seed the next connection. A preview must never
+    // replace the configuration of a live or newer session.
     if (
-      connectionGeneration === undefined ||
-      connectionGeneration === this.#connectionGeneration
+      phase !== 'update' &&
+      (phase !== 'preview' ||
+        (this.#connectedGeneration === undefined &&
+          this.#transport.status === 'disconnected')) &&
+      (connectionGeneration === undefined ||
+        connectionGeneration === this.#connectionGeneration)
     ) {
       this.#lastSessionConfig = fullConfig;
     }
+    return fullConfig;
+  }
 
+  #submitAgentUpdate(
+    id: number,
+    generation: number,
+    fullConfig: Partial<RealtimeSessionConfig>,
+  ): boolean {
+    if (
+      generation !== this.#connectionGeneration ||
+      id < this.#committedAgentUpdateId
+    ) {
+      return false;
+    }
+
+    let wireConfig = fullConfig;
     // Empty tool arrays retain their released transport semantics elsewhere.
     // Only agent transitions without a target prompt explicitly revoke old tools.
     // Keep this wire override out of the cache so later prompts can inherit tools.
-    if (phase === 'update' && configTools?.length === 0 && !fullConfig.prompt) {
-      return {
+    if (fullConfig.tools?.length === 0 && !fullConfig.prompt) {
+      wireConfig = {
         ...fullConfig,
         providerData: { ...fullConfig.providerData, tools: [] },
       };
     }
 
-    return fullConfig;
+    // The transport contract is synchronous. Publish before queued events run.
+    this.#transport.updateSessionConfig(wireConfig);
+    if (generation !== this.#connectionGeneration) return false;
+    this.#committedAgentUpdateId = id;
+    this.#lastSessionConfig = fullConfig;
+    return true;
   }
 
   /**
@@ -759,11 +793,9 @@ export class RealtimeSession<
   async getInitialSessionConfig(
     overrides: Partial<RealtimeSessionConfig> = {},
   ): Promise<Partial<RealtimeSessionConfig>> {
-    await this.#setCurrentAgent(this.initialAgent);
-    return this.#getSessionConfig('initial', {
-      ...(this.options.config ?? {}),
-      ...(overrides ?? {}),
-    });
+    const generation = this.#connectionGeneration;
+    const prepared = await this.#prepareAgent(this.initialAgent);
+    return this.#getSessionConfig('preview', overrides, prepared, generation);
   }
 
   /**
@@ -795,23 +827,22 @@ export class RealtimeSession<
 
   async updateAgent(newAgent: RealtimeAgent<TBaseContext>) {
     const generation = this.#connectionGeneration;
-    const isCurrent = () => generation === this.#connectionGeneration;
+    const id = ++this.#agentUpdateId;
     const prepared = await this.#prepareAgent(newAgent);
-    if (!isCurrent()) return newAgent;
-    this.#currentAgent.emit('agent_handoff', this.#context, newAgent);
-    if (!isCurrent()) return newAgent;
-    this.emit('agent_handoff', this.#context, this.#currentAgent, newAgent);
-    if (!isCurrent()) return newAgent;
-
+    if (
+      generation !== this.#connectionGeneration ||
+      id < this.#committedAgentUpdateId
+    ) {
+      return newAgent;
+    }
+    const config = await this.#getSessionConfig('update', {}, prepared);
+    if (!this.#submitAgentUpdate(id, generation, config)) return newAgent;
+    const sourceAgent = this.#currentAgent;
     this.#applyPreparedAgent(prepared);
-    const config = await this.#getSessionConfig(
-      'update',
-      {},
-      prepared,
-      generation,
-    );
-    if (isCurrent()) await this.#transport.updateSessionConfig(config);
-
+    sourceAgent.emit('agent_handoff', this.#context, newAgent);
+    if (generation === this.#connectionGeneration) {
+      this.emit('agent_handoff', this.#context, sourceAgent, newAgent);
+    }
     return newAgent;
   }
 
@@ -820,6 +851,7 @@ export class RealtimeSession<
     handoff: Handoff,
     sourceAgent: SessionRealtimeAgent<TBaseContext>,
     invocation: CanonicalRealtimeToolInvocation,
+    id: number,
   ) {
     if (!this.#isCurrentRealtimeInvocation(invocation)) {
       return undefined;
@@ -835,17 +867,23 @@ export class RealtimeSession<
     if (!this.#isCurrentRealtimeInvocation(invocation)) {
       return undefined;
     }
-    const sessionConfig = await this.#getSessionConfig(
-      'update',
-      {},
-      prepared,
-      invocation.connectionGeneration,
-    );
-    if (!this.#isCurrentRealtimeInvocation(invocation)) {
-      return undefined;
-    }
-    await this.#transport.updateSessionConfig(sessionConfig);
-    if (!this.#isCurrentRealtimeInvocation(invocation)) {
+    const sessionConfig = await this.#getSessionConfig('update', {}, prepared);
+    if (
+      !this.#submitAgentUpdate(
+        id,
+        invocation.connectionGeneration,
+        sessionConfig,
+      )
+    ) {
+      if (this.#isCurrentRealtimeInvocation(invocation)) {
+        this.#sendCommittedFunctionCallOutput(
+          sourceAgent,
+          invocation,
+          toolCall,
+          'Handoff superseded by a newer agent update.',
+          false,
+        );
+      }
       return undefined;
     }
 
@@ -1322,6 +1360,7 @@ export class RealtimeSession<
           trustedApprovalItem,
           approvalItem,
         );
+        bindRealtimeApproval(this.#context, approvalItem, invocation);
         this.#getPendingFunctionCalls(agent).set(toolCall.callId, {
           toolCall: trustedToolCall,
           tool,
@@ -1503,6 +1542,8 @@ export class RealtimeSession<
       invocation,
       toolCall,
       async () => {
+        // Reserve order before enablement can suspend. Only a successful send supersedes other updates.
+        const handoffId = candidateHandoff ? ++this.#agentUpdateId : undefined;
         const [toolEnabled, handoffEnabled] = await Promise.all([
           Promise.all(
             dispatchSnapshot.functionTools.map((tool) =>
@@ -1563,12 +1604,13 @@ export class RealtimeSession<
         }
 
         const possibleHandoff = handoffMap.get(toolCall.name);
-        if (possibleHandoff) {
+        if (possibleHandoff && handoffId !== undefined) {
           await this.#handleHandoff(
             toolCall,
             possibleHandoff,
             filteredSnapshot.agent,
             invocation,
+            handoffId,
           );
           return;
         }
@@ -1726,6 +1768,14 @@ export class RealtimeSession<
   }
 
   #setEventListeners() {
+    this.#transport.on('connection_change', (status) => {
+      if (
+        status === 'disconnected' &&
+        this.#connectedGeneration !== undefined
+      ) {
+        this.#resetConnection();
+      }
+    });
     this.#transport.on('*', (event) => {
       this.emit('transport_event', event);
       // Handle completed user transcription events
@@ -2035,6 +2085,7 @@ export class RealtimeSession<
           trustedApprovalItem,
           decisionState: 'pending',
         };
+        bindRealtimeApproval(this.#context, approvalItem, invocation);
         this.#issuedApprovals.set(approvalItem, issued);
         agentInvocations.set(invocation.callId, issued);
         this.emit('tool_approval_requested', this.#context, agent, {
@@ -2108,19 +2159,9 @@ export class RealtimeSession<
    * @param options - The options for the connection.
    */
   async connect(options: RealtimeSessionConnectOptions) {
-    this.#connectionGeneration += 1;
+    this.#resetConnection();
     const connectionGeneration = this.#connectionGeneration;
-    this.#connectedGeneration = undefined;
-    this.#resetToolInvocationState();
-    this.#responseGeneration = 0;
-    this.#activeResponseId = undefined;
-    this.#playingAudio = undefined;
-    this.#outputGuardrailDeltaState.clear();
-    this.#interruptedByGuardrail = {};
-    this.#pendingResponseDispatchSnapshot = undefined;
-    this.#responseDispatchSnapshots.clear();
-    // makes sure the current agent is correctly set and loads the tools
-    await this.#setCurrentAgent(this.initialAgent);
+    const prepared = await this.#prepareAgent(this.initialAgent);
     if (connectionGeneration !== this.#connectionGeneration) {
       return;
     }
@@ -2129,34 +2170,55 @@ export class RealtimeSession<
       this.#setEventListeners();
       this.#eventListenersAttached = true;
     }
+    // Built-in transports replace currentModel when connecting with an override.
+    if (
+      options.model !== undefined &&
+      this.#transport instanceof OpenAIRealtimeBase
+    ) {
+      this.#transportDefaultModel ??= this.#transport.currentModel;
+    }
     const initialSessionConfig = await this.#getSessionConfig(
       'initial',
       this.options.config,
+      prepared,
+      connectionGeneration,
+      options.model ?? this.options.model ?? this.#transportDefaultModel,
     );
     if (connectionGeneration !== this.#connectionGeneration) {
       return;
     }
+    this.#applyPreparedAgent(prepared);
+    if (connectionGeneration !== this.#connectionGeneration) return;
     await this.#transport.connect({
       apiKey: options.apiKey ?? this.options.apiKey,
-      model: this.options.model,
+      model: initialSessionConfig.model,
       url: options.url,
       callId: options.callId,
       initialSessionConfig,
     });
-    if (connectionGeneration !== this.#connectionGeneration) {
+    // The peer can disconnect between the connected event and this continuation.
+    if (
+      connectionGeneration !== this.#connectionGeneration ||
+      this.#transport.status !== 'connected'
+    ) {
       return;
     }
     this.#connectedGeneration = connectionGeneration;
+    this.#history = [];
+    this.#context.context.history = this.#history;
     // Ensure the cached lastSessionConfig includes everything passed as the initial session config
     // (the call above already set it via #getSessionConfig but in case additional overrides were
     // passed directly here in the future we could merge them). For now it's a no-op.
 
-    this.#history = [];
     this.emit('history_updated', this.#history);
   }
 
   /**
    * Update the history of the session.
+   * OpenAI Realtime requires existing items to keep their relative order.
+   * Return a new array or modify the callback's shallow copy. Do not mutate
+   * session.history or the shared item objects directly.
+   * @throws UserError if existing items are reordered with OpenAI Realtime.
    * @param newHistory - The new history to set.
    */
   updateHistory(
@@ -2164,7 +2226,7 @@ export class RealtimeSession<
   ) {
     let updatedHistory;
     if (typeof newHistory === 'function') {
-      updatedHistory = newHistory(this.#history);
+      updatedHistory = newHistory([...this.#history]);
     } else {
       updatedHistory = newHistory;
     }
@@ -2206,8 +2268,13 @@ export class RealtimeSession<
    * Disconnect from the session.
    */
   close() {
-    this.#connectedGeneration = undefined;
+    this.#resetConnection();
+    this.#transport.close();
+  }
+
+  #resetConnection() {
     this.#connectionGeneration += 1;
+    this.#connectedGeneration = undefined;
     this.#responseGeneration = 0;
     this.#activeResponseId = undefined;
     this.#playingAudio = undefined;
@@ -2216,7 +2283,6 @@ export class RealtimeSession<
     this.#pendingResponseDispatchSnapshot = undefined;
     this.#resetToolInvocationState();
     this.#responseDispatchSnapshots.clear();
-    this.#transport.close();
   }
 
   /**
@@ -2240,6 +2306,11 @@ export class RealtimeSession<
   #validateIssuedApproval(
     approvalItem: RunToolApprovalItem,
   ): IssuedRealtimeApproval<TBaseContext> | undefined {
+    if (!isCurrentRealtimeApproval(this.#context, approvalItem)) {
+      throw new ModelBehaviorError(
+        'Tool approval belongs to a closed realtime connection.',
+      );
+    }
     let issued = this.#issuedApprovals.get(approvalItem);
     if (
       !issued &&
