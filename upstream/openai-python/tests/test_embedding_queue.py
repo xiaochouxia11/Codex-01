@@ -443,6 +443,80 @@ async def test_exact_billing_cause_and_trusted_stop(code: str, stop: str, attemp
         assert isinstance(result.error, APIStatusError) and result.error.status_code == 429
 
 
+@pytest.mark.usefixtures("advance_time")
+@pytest.mark.parametrize("veto,wait", [("false", True), (" FALSE ", False), ("true, false", True)])
+async def test_vetoed_throttle_shares_only_a_server_wait(
+    monkeypatch: pytest.MonkeyPatch, veto: str, wait: bool
+) -> None:
+    monkeypatch.setattr("examples.embedding_queue.random.uniform", lambda _a, _b: 0.009)
+    sends: list[tuple[int, float]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        number = json.loads(request.content)["input"][0][0]
+        sends.append((number, asyncio.get_running_loop().time()))
+        if number == 1:
+            headers = {"x-should-retry": veto}
+            if wait:
+                headers["x-ratelimit-reset-project-tokens"] = "300ms"
+            return response(429, **headers)
+        return response()
+
+    async with client(handler) as sdk:
+        runner = QueueRunner("synthetic")
+        results = await runner.run([job(sdk, "1"), job(sdk, "2")], workers=1)
+
+    first, peer = results["1"], results["2"]
+    assert [number for number, _ in sends] == [1, 2]
+    if wait:
+        assert sends[1][1] >= sends[0][1] + 0.309
+    else:
+        assert sends[1][1] == sends[0][1]
+    assert first.state == "failed" and first.attempts == 1 and isinstance(first.error, APIStatusError)
+    assert peer.state == "completed" and peer.output and peer.output.data[0].embedding == [0.5]
+    assert not runner.paused
+
+
+@pytest.mark.parametrize("conflict", ["data", "usage", "quota", "late"])
+async def test_conflicting_throttle_stays_unknown_and_a_peer_recovers(conflict: str) -> None:
+    kind = "insufficient_quota" if conflict == "quota" else "tokens"
+    body: dict[str, object] = {"error": {"code": "rate_limit_exceeded", "type": kind}}
+    if conflict in ("data", "late"):
+        body["data"] = [embedding(0)]
+    if conflict == "usage":
+        body["usage"] = {}
+    sends: Counter[int] = Counter()
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        number = json.loads(request.content)["input"][0][0]
+        sends[number] += 1
+        if number == 1 and sends[number] == 1:
+            if conflict == "late":
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.Event().wait()
+            hints = {"x-request-id": "req_demo", "x-should-retry": "true", "retry-after-ms": "1"}
+            if conflict == "usage":
+                hints["retry-after-ms"] = "90000"
+            return httpx2.Response(429, headers=hints, json=body)
+        if number == 2 and sends[number] == 1:
+            return httpx2.Response(
+                429,
+                headers={"retry-after-ms": "1"},
+                json={"error": {"code": "rate_limit_exceeded", "type": "requests"}, "data": None, "usage": None},
+            )
+        return response()
+
+    async with client(handler) as sdk:
+        runner = QueueRunner("synthetic", deadline=0.2 if conflict == "late" else 2)
+        results = await runner.run([job(sdk, "1"), job(sdk, "2")], workers=1)
+
+    first, peer = results["1"], results["2"]
+    assert sends == {1: 1, 2: 2}
+    assert first.state == "unknown" and first.attempts == 1 and isinstance(first.error, APIStatusError)
+    assert first.error.request_id == "req_demo" and first.error.response.json() == body
+    assert peer.state == "completed" and peer.output and peer.output.data[0].embedding == [0.5]
+    assert not runner.paused
+
+
 @pytest.mark.parametrize("status,code", [(429, "flex_unavailable"), (503, "server_is_overloaded")])
 async def test_capacity_recovers_without_duplicate_completed_jobs(status: int, code: str) -> None:
     sends: Counter[int] = Counter()
@@ -985,7 +1059,7 @@ async def test_resume_waits_for_matching_sends_and_fresh_denials_still_pause(
         assert (await runner.run([job(sdk, "5")]))["5"].scope == ORG
         assert (await runner.run([job(sdk, "6")]))["6"].attempts == 0
         assert sorted(sends) == [1, 2, 3, 4, 5]
-        assert capsys.readouterr().out.rstrip().endswith("/organization/limits")
+        assert capsys.readouterr().out.rstrip().endswith("/guides/spend-limits")
 
 
 @pytest.mark.parametrize("cancel", [True, False], ids=["cancel", "disconnect"])

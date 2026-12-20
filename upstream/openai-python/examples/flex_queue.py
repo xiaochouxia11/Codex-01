@@ -32,9 +32,44 @@ BILLING = {
 @dataclass
 class Result:
     state: str = "deferred"
+    # Count SDK calls. A credential refresh or transport retry can send an extra HTTP request.
     attempts: int = 0
     response: Response | None = field(default=None, repr=False)
-    error: APIError | asyncio.TimeoutError | None = field(default=None, repr=False)
+    error: APIError | asyncio.TimeoutError | json.JSONDecodeError | UnicodeDecodeError | None = field(
+        default=None, repr=False
+    )
+
+
+def _fixed_profile(client: AsyncOpenAI, reply: httpx2.Response, organization_name: str | None) -> bool:
+    # A supplier can rotate keys or return a denial from its own credential service.
+    if (
+        not client.api_key
+        or client._api_key_provider is not None
+        or client._provider is not None
+        or client.workload_identity is not None
+        or client._client.auth is not None
+        or any(client._client.event_hooks.values())
+        or any(h.lower() in ("authorization", "host") for h in (*client._custom_headers, *client._client.headers))
+        or str(client.base_url) != "https://api.openai.com/v1/"
+        or reply.request.method != "POST"
+        or str(reply.request.url.copy_with(query=None)) != "https://api.openai.com/v1/responses"
+        or reply.history
+    ):
+        return False
+    org, project = client.organization, client.project
+    if reply.headers.get("openai-organization", org) != org:
+        # A name alone is ambiguous. Require both sent IDs and the exact project echo.
+        return (
+            all(v and v.isprintable() and v == v.strip() for v in (org, project, organization_name))
+            and reply.request.headers.get_list("openai-organization") == [org]
+            and reply.request.headers.get_list("openai-project") == [project]
+            and reply.headers.get_list("openai-organization") == [organization_name]
+            and reply.headers.get_list("openai-project") == [project]
+        )
+    for name, expected in (("openai-organization", org), ("openai-project", project)):
+        if reply.request.headers.get(name) != expected or reply.headers.get(name, expected) != expected:
+            return False
+    return True
 
 
 def delay(error: APIStatusError, attempt: int) -> float:
@@ -76,8 +111,20 @@ async def run_flex(
     max_attempts: int = 3,
     budget_seconds: float = 60,
     progress: list[Result] | None = None,
+    verified_funding: bool = False,
+    verified_organization_name: str | None = None,
 ) -> list[Result]:
-    """Use one client, one model and one total time budget. No price-tier fallback."""
+    """Use one client, one model and one total time budget. No price-tier fallback.
+
+    A funding or spend-limit stop can pause this run only with a fixed key and matching route.
+    If the API returns a name instead of an ID, pass verified_organization_name
+    only after verifying the name for the client's organization and project IDs.
+    For credit or inactive billing, set verified_funding=True only if you've
+    verified every job uses the same payer and funding source throughout the run.
+    Otherwise the next job may send and get its own denial. Check the error code
+    privately. See https://developers.openai.com/api/docs/guides/rate-limits#handle-a-429-after-sdk-retries
+    If you reschedule a deferred job, keep its original deadline, earliest retry time, and remaining attempts.
+    """
     if type(max_attempts) is not int or max_attempts < 1:
         raise ValueError("max_attempts must be a positive integer")
     if not math.isfinite(budget_seconds) or budget_seconds <= 0:
@@ -105,10 +152,10 @@ async def run_flex(
         sdk = client.with_options(max_retries=0, on_call_finished=events.append)
     stopping = False
 
-    async def send(text: str, result: Result) -> Response | None:
+    async def send(text: str, result: Result) -> None:
         # The event loop may start this task after the queue deadline.
         if clock() >= deadline:
-            return None
+            return
         result.attempts += 1
         # Until we receive a response, cancellation leaves the outcome unknown.
         result.state = "unknown"
@@ -120,27 +167,64 @@ async def run_flex(
         except APIStatusError as error:
             result.error = error
             directives = error.response.headers.get_list("x-should-retry")
+            if error.status_code == 429 and error.code in BILLING and error.code != "organization_usage_limit_exceeded":
+                # The nested error alone omits evidence that a response may exist.
+                try:
+                    body = error.response.json()
+                except ValueError:
+                    body = None
+                expected = "billing_not_active" if error.code == "billing_not_active" else "insufficient_quota"
+                if (
+                    not isinstance(body, dict)
+                    or any(body.get(key) is not None for key in ("id", "output", "usage"))
+                    or error.type not in (None, expected)
+                ):
+                    raise  # Keep the original error and unknown outcome. Don't pause or replay.
+                funding = error.code in ("billing_not_active", "credit_balance_exhausted")
+                if directives == ["false"] and (
+                    (funding and verified_funding is not True)
+                    or not _fixed_profile(sdk, error.response, verified_organization_name)
+                ):
+                    result.state = "failed"
+                    raise
             if directives == ["false"] and error.status_code == 429 and error.code in BILLING:
                 result.state = "paused"
                 # Jobs that spent their last attempt are no longer in the heap.
                 for other in results:
                     if other.state == "deferred":
                         other.state = "paused"
-            elif directives in ([], ["true"]) and (error.status_code, error.code) in CAPACITY:
-                result.state = "deferred"
+            elif (error.status_code, error.code) in CAPACITY:
+                # error.body can omit result fields outside the nested error.
+                reply = json.loads(error.response.text.strip())
+                if error.type == "insufficient_quota" or any(
+                    reply.get(key) is not None for key in ("id", "output", "usage")
+                ):
+                    result.state = "unknown"
+                elif len(directives) > 1 or any(
+                    "," in value or value.strip().lower() == "false" for value in directives
+                ):
+                    result.state = "failed"
+                else:
+                    # A missing or unrecognized directive doesn't veto a known capacity retry.
+                    result.state = "deferred"
             else:
                 result.state = "failed"
             raise
         except (APIError, asyncio.TimeoutError) as error:
             result.error = error
             raise
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            result.error = error
         else:
             # A custom transport can return a reply during deadline cleanup.
             result.error = None
+            if not isinstance(response, Response):
+                return
             result.response = response
+            if response.status is None:
+                return
             complete = response.status == "completed" and response.error is None and response.incomplete_details is None
             result.state = "completed" if complete else "failed"
-            return response
         finally:
             if observer is not None and events:
                 # During cleanup the queue can no longer interrupt a slow callback.
@@ -164,8 +248,7 @@ async def run_flex(
                 if result.state == "unknown" and result.error is None:
                     result.error = asyncio.TimeoutError("Queue deadline expired during a send")
                 break
-            if task.result() is None:
-                break
+            task.result()
         except (APIError, asyncio.TimeoutError) as error:
             if result.state == "paused":
                 break
