@@ -1,8 +1,8 @@
 # openai/codex 同步记录
 
 - 上游：https://github.com/openai/codex
-- 上游提交：8aedba0c4f5e0f52abb8e49388d9cc8b1f84ec1e
-- 上游 tree：7945423ab75c73004864cb23af36312e1d156552
+- 上游提交：0519eb6b04800c9cecbb94c262f9bb3e9b0c9b51
+- 上游 tree：622e12ef81afc3cd0ab69df6655cf0ffca594e7d
 - 目录：upstream/codex/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
