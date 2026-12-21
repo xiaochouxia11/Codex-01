@@ -57,7 +57,12 @@ from pydantic import BaseModel
 from typing_extensions import assert_never
 
 from . import _debug
-from ._tool_identity import FunctionToolLookupKey, get_function_tool_lookup_key, tool_trace_name
+from ._tool_identity import (
+    FunctionToolLookupKey,
+    MCPOmissions,
+    get_function_tool_lookup_key,
+    tool_trace_name,
+)
 from .exceptions import AgentsException, ModelBehaviorError, UserError, _mark_error_data_redacted
 from .logger import logger
 from .tool import (
@@ -736,6 +741,16 @@ class ModelResponse:
     usage payload reaches the model adapter, or upstream normalization has already discarded
     field-presence information.
     """
+
+    # Record only results accepted with this response, after input filtering and retries.
+    _accepted_tool_result_digests: tuple[str, ...] = field(
+        default=(), init=False, repr=False, compare=False, metadata={"exclude": True}
+    )
+
+    # Duplicate calls can share one execution while omitting different arguments.
+    _omitted_mcp_arguments: dict[int, MCPOmissions] = field(
+        default_factory=dict, init=False, repr=False, compare=False, metadata={"exclude": True}
+    )
 
     def to_input_items(self) -> list[TResponseInputItem]:
         """Convert the output into a list of input items suitable for passing to the model."""
