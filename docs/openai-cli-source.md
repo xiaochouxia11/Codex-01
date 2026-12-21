@@ -1,8 +1,8 @@
 # openai/openai-cli 同步记录
 
 - 上游：https://github.com/openai/openai-cli
-- 上游提交：7c63f8f357283035380dd7b7526505fdf21e4778
-- 上游 tree：0dfaef644b9ca015ef5690a7179c3cb9da3c282b
+- 上游提交：2da68f91fdf2c82696ddd12b66fe58b7dab4210e
+- 上游 tree：1ad0b8fe74d3bd7b5fd66972d3f1e00702f2c3be
 - 目录：upstream/openai-cli/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
