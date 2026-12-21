@@ -479,7 +479,7 @@ impl App {
         let super::backend_sessions::InitialBackendSessions {
             initial: mut app_server,
             others: mut other_backends,
-            mut cloud_discovery,
+            mut discover_cloud,
         } = initial_backends;
         // Preserve singleton error propagation while releasing all sessions on multi-backend exits.
         macro_rules! startup_try {
@@ -506,7 +506,8 @@ impl App {
         }
         let (app_event_tx, mut app_event_rx) = unbounded_channel();
         let saved_openings = super::sidebar_loading::Openings::default();
-        let app_event_tx = AppEventSender::for_app(app_event_tx);
+        let app_event_tx = AppEventSender::for_app(app_event_tx)
+            .with_ambiguous_width(tui.terminal.ambiguous_width);
         #[cfg(target_os = "linux")]
         {
             tui.suspend_context.sleep = app_event_tx.system_sleep.linux.clone();
@@ -774,9 +775,6 @@ impl App {
             shutdown_startup_sessions(std::iter::once(app_server).chain(other_backends)).await;
             return Ok(exit_info);
         }
-        if !cloud && config.model.is_some() {
-            model = config.model.clone();
-        }
         let launch_provider = app_server.explicit_model_provider(&config).or_else(|| {
             startup_config.as_ref().map(|defaults| {
                 defaults
@@ -787,6 +785,18 @@ impl App {
             })
         });
         let launch_provider = launch_provider.unwrap_or_else(|| config.model_provider_id.clone());
+        if fresh_start && let Some(defaults) = defaults {
+            super::new_session::resolve_new_chat_model(
+                &app_server,
+                &launch_provider,
+                &mut config,
+                &mut launch_choices,
+                defaults,
+            );
+        }
+        if !cloud && config.model.is_some() {
+            model = config.model.clone();
+        }
         launch_choices.persistent_available = !cloud
             && bootstrap.catalog_provider.as_deref() == Some(launch_provider.as_str())
             && crate::model_catalog::migrate_goals_for_new_chat(
@@ -824,7 +834,7 @@ impl App {
         }
         let mut provider_writes = HashMap::new();
         let model_catalog = Arc::new(
-            ModelCatalog::new(available_models.clone(), bootstrap.catalog_provider)
+            ModelCatalog::from_catalogs(app_server.catalogs.clone())
                 .for_backend(app_server.backend_id(), &mut provider_writes)
                 .with_collaboration_modes(bootstrap.collaboration_modes),
         );
@@ -899,6 +909,7 @@ impl App {
         let resuming_thread = matches!(&session_selection, SessionSelection::Resume(_));
         let forking_thread =
             matches!(&session_selection, SessionSelection::Fork(_)) && managed_worktree.is_none();
+        let provider_fallback = launch_choices.provider_fallback.clone();
         let (mut chat_widget, initial_started_thread) = match session_selection {
             SessionSelection::StartFresh
             | SessionSelection::Exit
@@ -916,6 +927,7 @@ impl App {
                     // A replacement daemon owns its defaults. Retry only explicit choices.
                     if !launch_choices.accepted_model_migration {
                         (launch_choices.model, launch_choices.effort) = retry_model;
+                        launch_choices.provider_fallback = None;
                     }
                 }
                 // Count a startup tooltip once the initial chat widget can render it.
@@ -1457,6 +1469,7 @@ See the Codex keymap documentation for supported actions and examples."
             #[cfg(test)]
             _test_codex_home: None,
         };
+        app.provider_fallback = provider_fallback;
         if tui.is_owned_screen()
             && app.right_click_paste_environment.wsl
             && app.right_click_paste_environment.allows(
@@ -1679,6 +1692,8 @@ See the Codex keymap documentation for supported actions and examples."
             backends.set_preference_key(app.selected_backend_id(), "local");
         }
 
+        let discovered_cloud_id = crate::backend_id::BackendId::new();
+        let mut cloud_discovery = None;
         let mut parked_side_completions = HashMap::<_, Vec<AppEvent>>::new();
         let mut previous_owner = app.selected_backend_id();
         let mut previous_view = app.chat_widget.view_id().clone();
@@ -1702,6 +1717,9 @@ See the Codex keymap documentation for supported actions and examples."
             // Leave the hint for stderr if startup fails or the user exits from Agents.
             let mut awaiting_first_chat = true;
             loop {
+                if std::mem::take(&mut backends.rediscover_cloud) {
+                    cloud_discovery = discover_cloud.as_mut().map(|discover| discover());
+                }
                 if awaiting_first_chat && app.ready_for_migration_hint() {
                     awaiting_first_chat = false;
                     if let Some(hint) = crate::startup_recovery::take_migration_hint() {
@@ -1777,6 +1795,8 @@ See the Codex keymap documentation for supported actions and examples."
                     .then(|| backends.next_listening_backend(displayed_owner))
                     .flatten();
                 app.chat_widget.has_alternate_backend = alternate.is_some();
+                let local_session = backends.local_slot();
+                app.chat_widget.has_local_app_server = local_session.is_some();
                 let draft = multi_backend.then(|| app.backend_draft()).flatten();
                 let next_backend = draft.and(alternate);
                 let current_label = next_backend.and_then(|_| {
@@ -1886,7 +1906,9 @@ See the Codex keymap documentation for supported actions and examples."
                     let presentation = app.reconnect.presentation;
                     let wait_for_drain =
                         app.pending_startup_thread_start && backends.is_listening(displayed_owner);
-                    let attempt = app.prepare_reconnect(backends.session_at(displayed_session));
+                    let attempt = crate::boxed_future!(
+                        app.prepare_reconnect(backends.session_at(displayed_session))
+                    );
                     let future = Box::pin(async move {
                         if let reconnect::ReconnectPresentation::Startup(deadline) = presentation
                             && wait_for_drain
@@ -2040,7 +2062,7 @@ See the Codex keymap documentation for supported actions and examples."
                         cloud_discovery = None;
                         if let Some(backend) = result {
                             let (client, config) = *backend;
-                            app.register_discovered_cloud(&mut backends, client, config);
+                            app.register_discovered_cloud(&mut backends, discovered_cloud_id, client, config);
                         }
                         AppRunControl::Continue
                     }
@@ -2139,6 +2161,8 @@ See the Codex keymap documentation for supported actions and examples."
                                 if cell.as_any().is::<history_cell::SessionInfoCell>()
                         );
                         let event_session = match &event {
+                            // Account-wide reports use the local server even while viewing a Cloud thread.
+                            AppEvent::OpenAnalytics { .. } => local_session.unwrap_or(displayed_session),
                             AppEvent::SideCreated { backend_id, .. } if *backend_id != displayed_owner => {
                                 parked_side_completions.entry(*backend_id).or_default().push(event);
                                 continue;
@@ -2344,7 +2368,7 @@ See the Codex keymap documentation for supported actions and examples."
                         reconnect = None;
                         match result {
                             Ok(connected) => {
-                                if let Err(err) = Box::pin(app.finish_reconnect(tui, backends.session_at_mut(displayed_session), &mut app_event_rx, connected, CODEX_CLI_VERSION)).await {
+                                if let Err(err) = crate::boxed_future!(app.finish_reconnect(tui, backends.session_at_mut(displayed_session), &mut app_event_rx, connected, CODEX_CLI_VERSION)).await {
                                     break Err(err);
                                 }
                                 backends.resume_events(displayed_owner);
@@ -2354,13 +2378,13 @@ See the Codex keymap documentation for supported actions and examples."
                                 )));
                                 waiting_for_initial_session_configured = app.pending_startup_thread_start;
                                 if app.pending_startup_thread_start {
+                                    app.provider_fallback = None;
                                     let server = backends.session_at(displayed_session);
                                     let config = scoped.as_deref().unwrap_or(&app.config);
                                     launch_choices.persistent_available = server.persistent_available_for_new_chat(
                                         config,
                                         &launch_provider,
                                         launch_choices.model.as_deref(),
-                                        /*catalog*/ None,
                                     );
                                     spawn_startup_thread_start(
                                         server,

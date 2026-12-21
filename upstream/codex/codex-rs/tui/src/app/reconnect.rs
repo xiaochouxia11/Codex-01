@@ -199,12 +199,32 @@ pub(super) async fn reconnect(
     color_eyre::eyre::bail!("Automatic reconnect timed out while {stage}.");
 }
 
+fn with_network_policy<F: Future<Output = Result<Reconnected>>>(
+    session: &AppServerSession,
+    attempt: F,
+) -> impl Future<Output = Result<Reconnected>> + use<F> {
+    // A failed request can start recovery before we receive the disconnect event.
+    if let Some(network) = &session.network_policy {
+        network.policy().invalidate();
+    }
+    let network = session.network_policy.clone();
+    async move {
+        let mut connected = attempt.await?;
+        // Finish the policy read before restoring views that issue HTTP requests.
+        if let Some(network) = network {
+            network.refresh(connected.session.request_handle()).await;
+            connected.session.network_policy = Some(network);
+        }
+        Ok(connected)
+    }
+}
+
 impl App {
     pub(super) fn prepare_reconnect(
         &self,
         session: &AppServerSession,
     ) -> impl Future<Output = Result<Reconnected>> + use<> {
-        reconnect(
+        let attempt = reconnect(
             session.backend_id(),
             self.app_server_target.clone(),
             self.config.clone(),
@@ -216,7 +236,8 @@ impl App {
             session.thread_tool_transport(),
             self.reconnect.presentation,
             session.model_provider_override.clone(),
-        )
+        );
+        with_network_policy(session, attempt)
     }
 
     pub(crate) fn is_offline(&self) -> bool {
@@ -618,7 +639,7 @@ impl App {
             connection.is_managed_daemon = connection.is_local_daemon && managed_daemon;
         }
         self.model_catalog = Arc::new(
-            ModelCatalog::new(bootstrap.available_models, bootstrap.catalog_provider)
+            ModelCatalog::from_catalogs(app_server.catalogs.clone())
                 .for_backend(app_server.backend_id(), &mut self.provider_writes)
                 .with_collaboration_modes(bootstrap.collaboration_modes),
         );

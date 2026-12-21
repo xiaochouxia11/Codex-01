@@ -315,10 +315,12 @@ impl App {
         // Keep the picker check and model update in one event without recursively polling this
         // large dispatcher on the TUI thread's stack.
         let event = match event {
-            AppEvent::ScopedModelPicker { backend, thread_id, event } => {
+            AppEvent::ScopedModelPicker { backend, thread_id, provider_revision, event } => {
+                let catalog = self.chat_widget.model_catalog();
                 if backend != app_server.backend_id()
                     || thread_id != self.chat_widget.thread_id()
-                    || self.chat_widget.model_catalog().provider_may_have_changed()
+                    || catalog.provider_may_have_changed()
+                    || provider_revision != catalog.provider_revision()
                 {
                     return Ok(Dispatch::Done(AppRunControl::Continue));
                 }
@@ -1363,6 +1365,11 @@ impl App {
             AppEvent::OpenAnalytics { .. } if crate::analytics::member_usage_hidden() => {
                 self.chat_widget.add_error_message("Usage analytics are unavailable.".into());
             }
+            AppEvent::OpenAnalytics { .. }
+                if app_server.uses_remote_workspace() || !self.chat_widget.has_local_app_server =>
+            {
+                self.chat_widget.add_error_message("Analytics is only available with a local app server.".into());
+            }
             AppEvent::OpenAnalytics { view: summary_view } => {
                 tui.enter_alt_screen()?;
                 let mut view = self.retained_analytics.take().unwrap_or_else(|| {
@@ -1376,7 +1383,7 @@ impl App {
                     app_server.request_handle(),
                     tui.frame_requester(),
                     self.model_catalog.try_list_models()?,
-                    std::sync::Arc::new(self.config.clone()),
+                    self.environment_manager.http_client_factory().clone(),
                 );
                 self.overlay = Some(Overlay::Analytics(view));
                 tui.frame_requester().schedule_frame();
@@ -1984,6 +1991,7 @@ impl App {
                 expected_name,
                 fallback_title,
                 effort,
+                provider_model,
                 result,
             } => {
                 self.on_thread_title_started(
@@ -1995,6 +2003,7 @@ impl App {
                     expected_name,
                     fallback_title,
                     effort,
+                    provider_model,
                     result,
                     cancellation,
                 );

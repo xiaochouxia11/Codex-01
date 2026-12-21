@@ -501,22 +501,16 @@ pub(crate) async fn run_turn(
         turn_context.session_telemetry.user_prompt(&user_input);
     }
 
-    // Neither extension setup nor diff path discovery should delay recording accepted input.
-    let (extensions, display_roots) = tokio::join!(
-        build_skills_and_plugins(
-            &sess,
-            first_step_context.as_ref(),
-            &user_input,
-            &mentioned_plugins,
-            &cancellation_token,
-        ),
-        cancellation_token
-            .run_until_cancelled(turn_diff_display_roots(first_step_context.as_ref())),
-    );
+    let extensions = build_skills_and_plugins(
+        &sess,
+        first_step_context.as_ref(),
+        &user_input,
+        &mentioned_plugins,
+        &cancellation_token,
+    )
+    .await;
     drop(user_input);
-    let (Some((injection_items, explicitly_enabled_connectors)), Some(display_roots)) =
-        (extensions, display_roots)
-    else {
+    let Some((injection_items, explicitly_enabled_connectors)) = extensions else {
         return Ok(None);
     };
 
@@ -593,7 +587,7 @@ pub(crate) async fn run_turn(
     turn_diff_tracker
         .lock()
         .await
-        .update_environment_display_roots(display_roots);
+        .update_environment_count(first_step_context.environments.turn_environments().count());
 
     // `ModelClientSession` is turn-scoped and caches WebSocket + sticky routing state, so we reuse
     // one instance across retries within this turn.
@@ -620,7 +614,7 @@ pub(crate) async fn run_turn(
         };
 
         // New and overlapping review requests both arrive as pending mail.
-        let mail_step = if !pending_input.is_empty()
+        let mut input_step = if !pending_input.is_empty()
             && crate::guardian::is_basic_session_source(&turn_context.session_source)
             && let Some(review) = GuardianInput::mail(&sess, &pending_input)
         {
@@ -652,10 +646,50 @@ pub(crate) async fn run_turn(
         } else {
             None
         };
+        let mut capture_step = async || {
+            if !pending_input.is_empty() {
+                let pending_user_input =
+                    input_for_extensions(pending_input.iter().map(|entry| &entry.input));
+                if allow_plugin_mentions {
+                    required_plugins.extend(crate::plugins::collect_explicit_plugin_ids(
+                        &pending_user_input,
+                    ));
+                }
+                let (pending_required_servers, _) = required_mcp_servers_for_input(
+                    &sess,
+                    turn_context.as_ref(),
+                    &pending_user_input,
+                )
+                .or_cancel(&cancellation_token)
+                .await?;
+                required_servers.extend(pending_required_servers);
+                required_servers.sort_unstable();
+                required_servers.dedup();
+            }
+            sess.capture_step_context_with_required_mcp_servers(
+                Arc::clone(&turn_context),
+                &cancellation_token,
+                required_servers,
+                required_plugins,
+            )
+            .await
+        };
+        // A settings update during UserPromptSubmit must not split selection from sampling.
+        if input_step.is_none()
+            && pending_input
+                .iter()
+                .any(|entry| entry.additional_context.is_some())
+        {
+            input_step = Some(capture_step().await);
+        }
+        let input_model = match &input_step {
+            Some(Ok(step)) => Arc::clone(&step.settings.model_info),
+            _ => turn_context.capture_current_model_info(),
+        };
         if run_hooks_and_record_input_entries(
             &sess,
             &turn_context,
-            &turn_context.capture_current_model_info(),
+            &input_model,
             /*initial_input*/ None,
             &pending_input,
             Recording::Live(PersistContext::SteeredUserInput),
@@ -667,7 +701,7 @@ pub(crate) async fn run_turn(
         }
 
         // Record drained mail before returning an error so its waiters receive the turn failure.
-        let mail_step = mail_step.transpose()?;
+        let input_step = input_step.transpose()?;
 
         // A continuation can sample without any input to carry instructions.
         sess.record_submission_context(
@@ -691,44 +725,10 @@ pub(crate) async fn run_turn(
         .await;
 
         // Capture once so context, advertised tools, and tool calls share one request view.
-        let step_context = match (mail_step, next_step_context.take()) {
+        let step_context = match (input_step, next_step_context.take()) {
             (Some(step), _) => step,
             (None, Some(step)) if pending_input.is_empty() => step,
-            (None, None) if pending_input.is_empty() => {
-                sess.capture_step_context_with_required_mcp_servers(
-                    Arc::clone(&turn_context),
-                    &cancellation_token,
-                    required_servers,
-                    required_plugins,
-                )
-                .await?
-            }
-            (None, _) => {
-                let pending_user_input =
-                    input_for_extensions(pending_input.iter().map(|entry| &entry.input));
-                if allow_plugin_mentions {
-                    required_plugins.extend(crate::plugins::collect_explicit_plugin_ids(
-                        &pending_user_input,
-                    ));
-                }
-                let (pending_required_servers, _) = required_mcp_servers_for_input(
-                    &sess,
-                    turn_context.as_ref(),
-                    &pending_user_input,
-                )
-                .or_cancel(&cancellation_token)
-                .await?;
-                required_servers.extend(pending_required_servers);
-                required_servers.sort_unstable();
-                required_servers.dedup();
-                sess.capture_step_context_with_required_mcp_servers(
-                    Arc::clone(&turn_context),
-                    &cancellation_token,
-                    required_servers,
-                    required_plugins,
-                )
-                .await?
-            }
+            (None, _) => capture_step().await?,
         };
         // A decision can arrive while the model is writing a text-only reply.
         let prompt_pending_before_sampling = turn_context
@@ -1299,7 +1299,10 @@ impl TurnCompletionHooks {
 }
 
 #[instrument(level = "trace", skip_all)]
-async fn turn_diff_display_roots(step_context: &StepContext) -> Vec<(String, PathUri)> {
+pub(crate) async fn turn_diff_display_roots(
+    step_context: &StepContext,
+    target_id: &str,
+) -> Vec<(String, PathUri)> {
     // Guardian must not wait for remote Git discovery just to display diff paths.
     if crate::guardian::is_basic_session_source(&step_context.turn.session_source)
         || step_context
@@ -1321,7 +1324,7 @@ async fn turn_diff_display_roots(step_context: &StepContext) -> Vec<(String, Pat
     }
 
     let mut display_roots = Vec::new();
-    for turn_environment in step_context.environments.turn_environments() {
+    if let Ok(turn_environment) = step_context.environments.resolve_env(Some(target_id)) {
         let cwd = turn_environment.cwd();
         // A turn cwd is expected to be a directory. If it is a file, the failed `<cwd>/.git` probe
         // is ignored and ancestor search continues from its parent.
