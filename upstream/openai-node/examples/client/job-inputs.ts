@@ -507,8 +507,11 @@ export function checkImageContent(content: unknown): Diagnostic[] {
     let url = Object.hasOwn(part, 'image_url') ? part['image_url'] : undefined;
     let path = `/content/${index}/image_url`;
     if (type === 'image_url') {
-      url = isRecord(url) && Object.hasOwn(url, 'url') ? url['url'] : undefined;
-      path += '/url';
+      // Check a legacy Chat URL string at its original path.
+      if (typeof url !== 'string') {
+        url = isRecord(url) && Object.hasOwn(url, 'url') ? url['url'] : undefined;
+        path += '/url';
+      }
     } else {
       const hasUrl = url !== null && url !== undefined;
       const hasFile = hasSetting(part, 'file_id');
@@ -886,6 +889,33 @@ function enqueueDefinitions(s: Record<string, unknown>, state: Traversal): void 
   }
 }
 
+function lintConstraints(
+  s: Record<string, unknown>,
+  entry: SchemaEntry,
+  types: unknown[],
+  issue: SchemaIssue,
+): void {
+  if (
+    entry.path === '/schema' ||
+    (!entry.directBranch && entry.path.includes('/anyOf/')) ||
+    hasSerializer(types)
+  ) {
+    return;
+  }
+  const format = Object.getOwnPropertyDescriptor(s, 'format');
+  if (format?.enumerable && format.value === 'uri' && types.includes('string')) {
+    issue('schema_uri_format', 'format', [
+      'omit format and check the returned string against your URI rules before use',
+    ]);
+  }
+  const unique = Object.getOwnPropertyDescriptor(s, 'uniqueItems');
+  if (unique?.enumerable && unique.value === true && types.includes('array')) {
+    issue('schema_unique_items', 'uniqueItems', [
+      'omit uniqueItems and check for duplicates before using the array or converting it to a set',
+    ]);
+  }
+}
+
 function lintNode(
   s: Record<string, unknown>,
   entry: SchemaEntry,
@@ -921,6 +951,9 @@ function lintNode(
   }
   if (lintLeaf(s, entry, kind, plain, state, issue)) {
     return;
+  }
+  if (plain) {
+    lintConstraints(s, entry, types, issue);
   }
   if (array && !isRecord(schemaField(s, 'items'))) {
     issue('schema_items', 'items', ['object schema']);
