@@ -1,8 +1,8 @@
 # openai/homebrew-tools 同步记录
 
 - 上游：https://github.com/openai/homebrew-tools
-- 上游提交：610bf10992efab439f873b336af7df88276b6ff4
-- 上游 tree：e85cc7079595dddb4187164753af86d6a7179f01
+- 上游提交：8d6f151f2f92b2025d36cd5f18dc5c5facb92289
+- 上游 tree：493d2d49332198e6ba6e75897e5f4039f5f55194
 - 目录：upstream/homebrew-tools/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
