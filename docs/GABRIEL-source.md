@@ -1,8 +1,8 @@
 # openai/GABRIEL 同步记录
 
 - 上游：https://github.com/openai/GABRIEL
-- 上游提交：9caced978453d4ae857118eed01ed6abe9e72723
-- 上游 tree：c5c30ecf34b98aa20c60cbcfd8af008df18a4e51
+- 上游提交：1e34b903baf3bd5b0562f0e631b0921d1eeaa0a5
+- 上游 tree：7001c76891ccd883dc5b4abfd08c5b0b386cd5f3
 - 目录：upstream/GABRIEL/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
