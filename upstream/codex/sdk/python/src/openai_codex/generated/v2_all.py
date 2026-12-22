@@ -6840,6 +6840,13 @@ class ExistingCallThreadRealtimeStartTransport(BaseModel):
     type: Annotated[
         Literal["existingCall"], Field(title="ExistingCallThreadRealtimeStartTransportType")
     ]
+    use_voice_backend_observer: Annotated[
+        bool | None,
+        Field(
+            alias="useVoiceBackendObserver",
+            description="Use Voice Backend for the observer connection (requires realtime v3). Defaults to false.",
+        ),
+    ] = None
 
 
 class ThreadRealtimeStartTransport(
@@ -8218,6 +8225,9 @@ class BrowserUseRequirements(BaseModel):
     ] = None
     allow_history_access: Annotated[bool | None, Field(alias="allowHistoryAccess")] = None
     allow_webmcp: Annotated[bool | None, Field(alias="allowWebmcp")] = None
+    bypass_network_sandbox_policy: Annotated[
+        bool | None, Field(alias="bypassNetworkSandboxPolicy")
+    ] = None
     default_origin_policy: Annotated[
         BrowserUseOriginPolicy | None, Field(alias="defaultOriginPolicy")
     ] = None

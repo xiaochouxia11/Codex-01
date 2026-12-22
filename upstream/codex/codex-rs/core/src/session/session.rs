@@ -32,6 +32,7 @@ use crate::thread_manager::RequiredResumeSessionId;
 use crate::turn_metadata::ExecutionMetadata;
 use codex_analytics::ThreadProductUpdate;
 use codex_attachment_store::AttachmentStore;
+use codex_exec_server::ExecutorCapabilityDiscoveryV2Cache;
 use codex_extension_api::ExtensionDataInit;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::RouteAwareClientPool;
@@ -853,7 +854,7 @@ impl Session {
             window_number: Some(window_number),
             context_window_id: Some(context_window_id),
             analytics_enabled: Some(self.services.analytics_events_client.is_enabled()),
-            history_ingest_requested: turn_context.config.history_notes_enabled().then_some(true),
+            history_ingest_requested: turn_context.config.history_notes().history.then_some(true),
             forked_from_ordinal_exclusive: self
                 .forked_from_ordinal_exclusive
                 .filter(|_| responses_metadata.forked_from_thread_id.is_some()),
@@ -984,18 +985,25 @@ impl Session {
         let new_thread_ids = (!matches!(initial_history, InitialHistory::Resumed(_)))
             .then(|| prepare_ids(&initial_history));
         let reset_fork_window = config.features.enabled(Feature::TokenBudget);
-        let restore_child_window = matches!(&initial_history, InitialHistory::Forked(_))
-            && session_configuration.session_source.is_non_root_agent()
-            && reset_fork_window;
+        let subagent = session_configuration.session_source.is_non_root_agent();
+        let restore_fork_window = matches!(&initial_history, InitialHistory::Forked(_))
+            && (config.history_notes().enabled() || (subagent && reset_fork_window));
         if let (InitialHistory::Forked(records), Some(ids)) =
             (&mut initial_history, &new_thread_ids)
         {
+            let prepare_item = |item: &mut ResponseItemEnvelope| {
+                if restore_fork_window && !subagent {
+                    TokenBudgetContext::refresh_root_hint(&mut item.item, &ids.initial_window_id);
+                }
+                assign_missing_item_id(&mut item.item, &ids.context_ids);
+            };
             for record in records {
                 match record {
-                    RolloutItem::ResponseItem(item) => {
-                        assign_missing_item_id(&mut item.item, &ids.context_ids)
-                    }
-                    RolloutItem::Compacted(checkpoint) if restore_child_window => {
+                    RolloutItem::ResponseItem(item) => prepare_item(item),
+                    RolloutItem::Compacted(checkpoint) if restore_fork_window => {
+                        if !subagent && let Some(items) = &mut checkpoint.replacement_history {
+                            items.iter_mut().for_each(prepare_item);
+                        }
                         checkpoint.window_number = Some(0);
                         checkpoint.first_window_id = Some(ids.initial_window_id.clone());
                         checkpoint.previous_window_id = None;
@@ -1696,7 +1704,14 @@ impl Session {
             let inherited_environments = inherited_environments.unwrap_or_default();
             let executor_discovery = (!skip_executor_capability_discovery
                 && config.features.enabled(Feature::ExecutorCapabilityDiscoveryV2))
-            .then(|| thread_extension_data.get_or_init(super::ExecutorDiscovery::default));
+            .then(|| {
+                super::ExecutorDiscoveryPrewarm::new(
+                    &config,
+                    thread_extension_data.get_or_init(|| {
+                        ExecutorCapabilityDiscoveryV2Cache::with_telemetry(session_telemetry.clone())
+                    }),
+                )
+            });
             let turn_environments = Arc::new(ThreadEnvironments::from_selections(
                 environment_manager,
                 default_shell.clone(),
@@ -2100,7 +2115,12 @@ impl Session {
                 .or_else(|| ephemeral_fork_source.map(|source| source.to_string())),
                 tx_event.clone(),
                 &thread_extension_data,
-                crate::cyber_access_program::ApiKeyCyberAccessPrograms::from_config(&config),
+                crate::cyber_access_program::SessionPolicy::for_session(
+                    &config,
+                    &session_configuration.session_source,
+                    isolation,
+                    &models_manager,
+                ),
                 required_cyber_access_programs,
             );
             // Once tracing starts, startup cleanup must own the session before the next await.
@@ -2389,7 +2409,7 @@ impl Session {
             // record_initial_history can emit events. We record only after the SessionConfiguredEvent is emitted.
             Box::pin(sess.record_initial_history(initial_history)).await;
             Box::pin(sess.record_inherited_items(inherited_items)).await?;
-            if restore_child_window {
+            if restore_fork_window {
                 sess.state.lock().await.restore_auto_compact_window(
                     /*window_number*/ 0,
                     initial_auto_compact_window_ids,

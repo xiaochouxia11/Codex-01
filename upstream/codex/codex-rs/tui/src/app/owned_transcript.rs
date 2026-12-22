@@ -449,15 +449,6 @@ impl App {
             .mouse
             .filter(|mouse| self.pane_resize.is_none() && !tui.shortcut_hud_contains(*mouse))
             .map(|mouse| (mouse.column, mouse.row).into());
-        let tui_link_position = pointer.filter(|_| {
-            tui.link_hover.mouse.is_some_and(|mouse| {
-                mouse.modifiers.is_empty()
-                    || mouse.modifiers.intersects(
-                        crossterm::event::KeyModifiers::CONTROL
-                            | crossterm::event::KeyModifiers::SUPER,
-                    )
-            })
-        });
         let mut sidebar_targets = Vec::new();
         let sidebar_parent = self.sidebar_parent();
         let center_focused = self.workspace_center_owns_input();
@@ -544,10 +535,6 @@ impl App {
                 .and_then(|id| self.backend_registry.owner(id))
                 .unwrap_or_else(|| self.selected_backend_id());
             let label_style = self.backend_registry.thread_label_style(owner);
-            let link_pointer =
-                tui_link_position.filter(|_| self.chat_widget.no_modal_or_popup_active());
-            self.transcript_view
-                .paint_document_links(frame.buffer, link_pointer);
             if let Some(source) = displayed
                 && let Some(files) = self.local_transcript_files(source)
             {
@@ -606,8 +593,6 @@ impl App {
                                 );
                             },
                         );
-                        peer.transcript_view
-                            .paint_document_links(frame.buffer, link_pointer);
                         if let Some(files) = local_files {
                             let source = panes.passive_thread;
                             peer.transcript_view
@@ -1050,7 +1035,12 @@ impl App {
         let compact = resumed
             .as_ref()
             .map(|offer| HyperlinkLine::from(offer.compact_hint()));
-        let hint = prepared.composer_hint.as_ref().or(compact.as_ref());
+        // A selection hint must not replace the tip being dragged.
+        let hint = prepared
+            .composer_hint
+            .as_ref()
+            .or(compact.as_ref())
+            .filter(|_| working_tip.is_none());
         let rows = &mut self.agents_overview.cloud_rows;
         let waiting = self
             .thread_views
@@ -1077,7 +1067,6 @@ impl App {
             } else {
                 CommandPopupPlacement::Overlay
             },
-            working_tip,
             ..Default::default()
         };
         let bottom = chat_widget.bottom_pane_renderable(ComposerRenderOptions {
@@ -1115,18 +1104,19 @@ impl App {
             &thread_view.transcript_cells,
             completion_tip,
         );
+        let gap_has_content = chat_widget.no_modal_or_popup_active()
+            && view.composer_gap_has_content(transcript_width, hint, now);
         if let Some(gap) = composer_gap.as_mut() {
-            gap.needs_separator = rows_above_composer > 1
-                // Keep the tip under the pointer when selection hints or copy feedback appear.
-                && prepared.turn_tip.is_none()
-                && chat_widget.no_modal_or_popup_active()
-                && view.composer_gap_has_content(transcript_width, hint, now);
+            // Keep the layout stable when feedback temporarily replaces a tip.
+            gap.needs_separator =
+                rows_above_composer > 1 && prepared.turn_tip.is_none() && gap_has_content;
         }
         // Refresh the hint using the rows just painted.
         let footer = prompt_footer
             .or_else(|| view.footer_with_navigation(footer_width, motion, latest_navigation));
         let bottom = chat_widget.bottom_pane_renderable(ComposerRenderOptions {
             footer: footer.as_ref(),
+            working_tip: working_tip.filter(|_| !gap_has_content),
             composer_gap: composer_gap.as_ref(),
             ..options(view.has_active_interaction())
         });

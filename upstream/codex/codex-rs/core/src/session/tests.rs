@@ -678,7 +678,7 @@ async fn regular_turn_emits_turn_started_with_trace_id_without_waiting_for_start
     sess.set_session_startup_prewarm(
         crate::session::startup_prewarm::SessionStartupPrewarmHandle::new(
             handle,
-            /*warmup_claimed*/ Arc::default(),
+            /*warmup_claim*/ Arc::default(),
             std::time::Instant::now(),
             crate::client::WEBSOCKET_CONNECT_TIMEOUT,
             /*producer_span_link*/ None,
@@ -831,7 +831,7 @@ async fn timed_out_startup_prewarm_keeps_its_span_link() -> anyhow::Result<()> {
     session
         .set_session_startup_prewarm(SessionStartupPrewarmHandle::new(
             tokio::spawn(std::future::pending().instrument(prewarm)),
-            /*warmup_claimed*/ Arc::default(),
+            /*warmup_claim*/ Arc::default(),
             Instant::now(),
             Duration::ZERO,
             link,
@@ -871,7 +871,7 @@ async fn interrupting_regular_turn_waiting_on_startup_prewarm_emits_turn_aborted
     sess.set_session_startup_prewarm(
         crate::session::startup_prewarm::SessionStartupPrewarmHandle::new(
             handle,
-            /*warmup_claimed*/ Arc::default(),
+            /*warmup_claim*/ Arc::default(),
             std::time::Instant::now(),
             crate::client::WEBSOCKET_CONNECT_TIMEOUT,
             /*producer_span_link*/ None,
@@ -11519,7 +11519,7 @@ async fn build_initial_context_uses_retained_step_after_model_change() {
             .await
             .unwrap(),
     );
-    let (initial_a, expected_snapshot) = crate::compact::build_compaction_replacement_history(
+    let (initial_a, expected_snapshot, _) = crate::compact::build_compaction_replacement_history(
         &session,
         &step_a,
         &world_a,
@@ -11559,7 +11559,7 @@ async fn build_initial_context_uses_retained_step_after_model_change() {
         .0;
     let initial_b = crate::context_manager::updates::merge_world_state_updates(initial_b);
     let turn_contributions_b = session.build_turn_context_contribution_items(&step_b).await;
-    let (restored_a, restored_snapshot) = crate::compact::build_compaction_replacement_history(
+    let (restored_a, restored_snapshot, _) = crate::compact::build_compaction_replacement_history(
         &session,
         &step_a,
         &world_a,

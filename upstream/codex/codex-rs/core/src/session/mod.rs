@@ -37,6 +37,7 @@ use crate::context::ModelSwitchInstructions;
 use crate::context::MultiAgentRoleInstructions;
 use crate::context::NetworkRuleSaved;
 use crate::context::RecommendedPluginsInstructions;
+use crate::context::TokenBudgetContext;
 use crate::context::world_state::Placement;
 use crate::context::world_state::WorldState;
 use crate::context::world_state::WorldStateSnapshot;
@@ -271,7 +272,7 @@ mod daemon_recovery;
 mod environment;
 mod environment_attach;
 mod executor_discovery;
-pub(crate) use executor_discovery::ExecutorDiscovery;
+pub(crate) use executor_discovery::ExecutorDiscoveryPrewarm;
 pub(crate) use executor_discovery::SkipExecutorCapabilityDiscovery;
 mod extension_interruption;
 pub(crate) mod extension_metrics;
@@ -350,7 +351,10 @@ use self::session::SessionSettingsCommit;
 pub(crate) use self::session::SessionSettingsUpdate;
 pub(crate) use self::step_activation::LiveTurn;
 pub(crate) use self::step_activation::ProposedSettings;
+pub(crate) use self::step_activation::SettingsDestination;
 pub(crate) use self::step_activation::SettingsOutcome;
+pub use self::step_activation::ThreadSettingsPersistence;
+pub(crate) use self::step_activation::await_settings_host;
 #[cfg(test)]
 use self::turn::AssistantMessageStreamParsers;
 use self::turn::PreparedToolRecommendations;
@@ -397,6 +401,7 @@ use crate::turn_timing::record_turn_ttfm_metric;
 use crate::unified_exec::UnifiedExecProcessManager;
 use crate::windows_sandbox::WindowsSandboxLevelExt;
 use crate::windows_sandbox::local_binding_policy_for_sandbox;
+use codex_context_fragments::AnnotatedContent;
 use codex_core_plugins::PluginCommandAttribution;
 use codex_core_plugins::PluginsManager;
 use codex_git_utils::get_git_repo_root;
@@ -544,11 +549,37 @@ pub(crate) struct CompactionPrefix {
     pub(crate) auth_owner: Option<AuthOwner>,
 }
 
+/// Collect note contents asynchronously, then render the hint with the installed window ID.
+pub(crate) struct PreparedInitialContext {
+    prefix: Vec<ResponseItem>,
+    items: Vec<ResponseItem>,
+    window_hint: Option<PreparedWindowHint>,
+}
+
+struct PreparedWindowHint {
+    index: usize,
+    hints: Vec<AnnotatedContent>,
+}
+
+impl PreparedInitialContext {
+    pub(crate) fn render(
+        mut self,
+        step: &StepContext,
+        ids: AutoCompactWindowIds,
+    ) -> (Vec<ResponseItem>, Vec<ResponseItem>) {
+        if let Some(PreparedWindowHint { index, hints }) = self.window_hint {
+            let hint = TokenBudgetContext::render_for_step(step, ids, hints);
+            self.items.insert(index, hint);
+        }
+        (self.prefix, self.items)
+    }
+}
+
 pub(crate) enum CompactedHistoryInstallation<'a> {
     /// Install a local audio-only checkpoint if this exact history is still current.
     AudioBudget {
         snapshot: &'a ContextManager,
-        turn_context: &'a TurnContext,
+        step: &'a StepContext,
         started_item: &'a TurnItem,
     },
     Complete(
@@ -1902,7 +1933,9 @@ impl Session {
 
     pub(crate) async fn estimated_tokens_since_last_usage(&self) -> i64 {
         let state = self.state.lock().await;
-        state.history.estimated_tokens_since_last_usage()
+        state
+            .history
+            .estimated_tokens_since_last_usage(/*use_file_image_dimensions*/ false)
     }
 
     pub(crate) async fn total_token_usage(&self) -> Option<TokenUsage> {
@@ -2427,18 +2460,13 @@ impl Session {
             credential_masking_warning,
         ) = {
             let mut state = self.state.lock().await;
-            let mut updated =
-                match self.apply_session_settings(&state.session_configuration, &updates) {
-                    Ok(updated) => updated,
-                    Err(err) => {
-                        warn!("rejected session settings update: {err}");
-                        return Err(err);
-                    }
-                };
-
-            if let Some(catalog) = self.services.models_manager.refreshed_model_catalog() {
-                model_catalog_settings::normalize(&mut updated.step_settings, &catalog);
-            }
+            let updated = match self.prepare_settings(&state.session_configuration, &updates) {
+                Ok(updated) => updated,
+                Err(err) => {
+                    warn!("rejected session settings update: {err}");
+                    return Err(err);
+                }
+            };
 
             if !should_commit(&state.session_configuration, &updated) {
                 return Ok(None);
@@ -2555,17 +2583,27 @@ impl Session {
         Ok(Some(commit))
     }
 
+    fn prepare_settings(
+        &self,
+        current: &SessionConfiguration,
+        updates: &SessionSettingsUpdate,
+    ) -> ConstraintResult<SessionConfiguration> {
+        let mut candidate = self.apply_session_settings(current, updates)?;
+        if let Some(catalog) = self.services.models_manager.refreshed_model_catalog() {
+            model_catalog_settings::normalize(&mut candidate.step_settings, &catalog);
+        }
+        Ok(candidate)
+    }
+
     pub(crate) async fn preview_settings(
         &self,
         updates: &SessionSettingsUpdate,
     ) -> ConstraintResult<ThreadConfigSnapshot> {
         let configuration = {
             let state = self.state.lock().await;
-            self.apply_session_settings(&state.session_configuration, updates)?
+            self.prepare_settings(&state.session_configuration, updates)?
         };
-        Ok(self
-            .effective_thread_config_snapshot(&configuration, configuration.environments.clone())
-            .await)
+        Ok(configuration.thread_config_snapshot(configuration.environments.clone()))
     }
 
     pub(crate) async fn selected_model_info(&self) -> Arc<ModelInfo> {
@@ -4938,10 +4976,6 @@ impl Session {
         }
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "step settings and environments require active_turn then state; cloud snapshots require the catalog publication lock"
-    )]
     #[tracing::instrument(
         name = "step_context.capture",
         level = "info",
@@ -4964,12 +4998,10 @@ impl Session {
         // Match apply_turn_settings and activate_turn_environments: active_turn before state.
         // Wait for executor startup below, after releasing both locks.
         let (mut settings, active_collaboration_mode, environments, inherited_environments) = {
-            let _active = self
-                .active_turn
-                .lock()
+            let (_active, state) = self
+                .lock_active_with(&self.state)
                 .or_cancel(cancellation_token)
                 .await?;
-            let state = self.state.lock().or_cancel(cancellation_token).await?;
             let settings = turn_context.next_step_settings.load_full();
             let active_collaboration_mode =
                 settings.active_collaboration_mode(state.history.reference_context_item_ref());
@@ -5036,6 +5068,10 @@ impl Session {
             self.emit_instruction_warnings(warnings).await;
             loaded_agents_md.map(|docs| (docs, Instant::now()))
         });
+        #[expect(
+            clippy::await_holding_invalid_type,
+            reason = "cloud snapshots require the catalog publication lock"
+        )]
         let prepare_tools = Box::pin(async {
             let selected_capability_roots = self
                 .resolve_selected_capability_roots_for_step(&environments)
@@ -5370,7 +5406,13 @@ impl Session {
         communication: &crate::PendingAgentMessage,
         config: &Config,
     ) -> ResponseItem {
-        let mut response_item = communication.to_model_input_item();
+        Self::annotate_agent_message(communication.to_model_input_item(), config)
+    }
+
+    pub(crate) fn annotate_agent_message(
+        mut response_item: ResponseItem,
+        config: &Config,
+    ) -> ResponseItem {
         if let ResponseItem::AgentMessage {
             content,
             internal_chat_message_metadata_passthrough,
@@ -5610,13 +5652,25 @@ impl Session {
             let replacement = match installation {
                 CompactedHistoryInstallation::AudioBudget {
                     snapshot,
-                    turn_context,
+                    step,
                     started_item,
                 } => {
                     if !state.history.same_audio_input(snapshot) {
                         return false;
                     }
                     let (window_number, window_ids) = state.advance_auto_compact_window();
+                    // Audio eviction retains the prompt, including its old window identity.
+                    if step.turn.config.history_notes().enabled() {
+                        items.retain(|entry| !TokenBudgetContext::is_window_hint(&entry.item));
+                        items.push(
+                            TokenBudgetContext::render_for_step(
+                                step,
+                                window_ids.clone(),
+                                Vec::new(),
+                            )
+                            .into(),
+                        );
+                    }
                     CompactedHistoryReplacement {
                         items,
                         world_state_baseline,
@@ -5629,7 +5683,7 @@ impl Session {
                             compaction_model_hash: None,
                             reviewer_compaction_hash: None,
                         },
-                        started_item: Some((turn_context, started_item)),
+                        started_item: Some((&step.turn, started_item)),
                     }
                 }
                 CompactedHistoryInstallation::Complete(metadata, _) => {
@@ -5868,29 +5922,32 @@ impl Session {
         step_context: &StepContext,
         world_state: &WorldState,
     ) -> (Vec<WorldStateUpdate>, WorldStateSnapshot) {
-        let rendered = world_state.render_full_with_host_roster().await;
-        self.assemble_initial_context(step_context, rendered).await
+        let (prepared, snapshot) = self
+            .prepare_initial_context(step_context, world_state)
+            .await;
+        let ids = self.state.lock().await.auto_compact_window_ids().clone();
+        let (prefix, items) = prepared.render(step_context, ids);
+        let updates = prefix
+            .into_iter()
+            .map(WorldStateUpdate::prefix_item)
+            .chain(items.into_iter().map(WorldStateUpdate::item))
+            .collect();
+        (updates, snapshot)
     }
 
-    pub(crate) async fn assemble_initial_context(
+    pub(crate) async fn prepare_initial_context(
         &self,
         step_context: &StepContext,
-        (snapshot, updates): (WorldStateSnapshot, Vec<WorldStateUpdate>),
-    ) -> (Vec<WorldStateUpdate>, WorldStateSnapshot) {
+        world_state: &WorldState,
+    ) -> (PreparedInitialContext, WorldStateSnapshot) {
+        let (snapshot, updates) = world_state.render_full_with_host_roster().await;
         let turn_context = step_context.turn.as_ref();
         let mut developer_sections = Vec::<RenderedFragment>::with_capacity(8);
         let mut contextual_user_sections = Vec::<RenderedFragment>::with_capacity(2);
         let mut standalone_items = Vec::<ResponseItem>::new();
         let mut context_window_hints = Vec::new();
-        let (session_source, auto_compact_window_ids) = {
-            let state = self.state.lock().await;
-            (
-                state.session_configuration.session_source.clone(),
-                state.auto_compact_window_ids().clone(),
-            )
-        };
         let separate_guardian_developer_message =
-            crate::guardian::is_basic_session_source(&session_source);
+            crate::guardian::is_basic_session_source(&turn_context.session_source);
         // Keep the guardian policy prompt out of the aggregated developer bundle so it
         // stays isolated as its own top-level developer message for guardian subagents.
         if !separate_guardian_developer_message
@@ -5964,16 +6021,12 @@ impl Session {
             }
         }
         // This is full-context metadata. Steady-state context diffs should not re-emit it.
-        if turn_context.config.features.enabled(Feature::TokenBudget)
-            && step_context
-                .settings
-                .model_info
-                .resolved_context_window()
-                .is_some()
-        {
-            // Keep the legacy bridge hint when native Notes is disabled. A failed
-            // native request must not fall back to the bridge.
-            if !turn_context.config.history_notes_enabled()
+        let mut hints = if step_context.needs_window_identity() {
+            // Only legacy configurations use MCP hints. A failed native fetch never falls back.
+            let config = &turn_context.config;
+            if step_context.token_budget_enabled()
+                && !config.history_notes().notes
+                && config.tool_registry.notes == Default::default()
                 && let Some((text, source_tool_namespace)) = self
                     .services
                     .mcp_runtime
@@ -6004,23 +6057,17 @@ impl Session {
                         (!text.is_empty()).then_some((text, call.source_tool_namespace))
                     })
             {
-                context_window_hints.push(codex_context_fragments::AnnotatedContent::text(
+                context_window_hints.push(AnnotatedContent::text(
                     text,
                     ContentItemKind("notes.thread_hint".to_string()),
                     ContentItemMetadata::tool(source_tool_namespace.map(Into::into)),
                 ));
             }
-            standalone_items.push(
-                crate::context::TokenBudgetContext::new(
-                    session_source
-                        .get_agent_path()
-                        .unwrap_or_else(codex_protocol::AgentPath::root),
-                    auto_compact_window_ids,
-                    step_context.token_budget.as_ref(),
-                )
-                .render_with_hints(context_window_hints),
-            );
-        }
+            Some(context_window_hints)
+        } else {
+            None
+        };
+        let mut window_hint = None;
         let (mut prefix, context) = split_prefix_updates(updates);
         let mut items = Vec::with_capacity(4);
         let mut context = context.into_iter();
@@ -6089,6 +6136,13 @@ impl Session {
             ) {
                 items.push(developer_message);
             }
+            // The window hint is the first standalone item in the first fragment run.
+            if let Some(hints) = hints.take() {
+                window_hint = Some(PreparedWindowHint {
+                    index: items.len(),
+                    hints,
+                });
+            }
             items.append(&mut standalone_items);
             if let Some(initial_multi_agent_mode) = initial_multi_agent_mode
                 && let Some(message) =
@@ -6137,12 +6191,12 @@ impl Session {
         for item in prefix.iter_mut().chain(&mut items) {
             item.set_turn_id_if_missing(&turn_context.sub_id);
         }
-        let updates = prefix
-            .into_iter()
-            .map(WorldStateUpdate::prefix_item)
-            .chain(items.into_iter().map(WorldStateUpdate::item))
-            .collect();
-        (updates, snapshot)
+        let context = PreparedInitialContext {
+            prefix,
+            items,
+            window_hint,
+        };
+        (context, snapshot)
     }
 
     pub(crate) async fn persist_rollout_items(&self, items: &[RolloutItem]) -> bool {
@@ -6254,17 +6308,17 @@ impl Session {
         );
         crate::context::world_state::ActiveInputContext::from_history(&history)
             .retain(history.annotated_items(), &mut retained_client_items);
-        // Resolve the roster before allocating a new context window.
-        let rendered = world_state.render_full_with_host_roster().await;
+        let (prepared, world_state_snapshot) = self
+            .prepare_initial_context(step_context, &world_state)
+            .await;
         let (window_number, window_ids) = self.state.lock().await.start_new_context_window();
-        let (context_updates, world_state_snapshot) =
-            self.assemble_initial_context(step_context, rendered).await;
-        let context_items =
-            crate::context_manager::updates::merge_world_state_updates(context_updates)
-                .into_iter()
-                .map(ResponseItemEnvelope::new)
-                .chain(retained_client_items.into_values())
-                .collect();
+        let (prefix, context) = prepared.render(step_context, window_ids.clone());
+        let context_items = prefix
+            .into_iter()
+            .chain(context)
+            .map(ResponseItemEnvelope::new)
+            .chain(retained_client_items.into_values())
+            .collect();
         let turn_context_item = step_context.to_turn_context_item();
         self.replace_compacted_history(
             context_items,
