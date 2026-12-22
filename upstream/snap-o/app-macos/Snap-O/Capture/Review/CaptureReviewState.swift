@@ -24,12 +24,12 @@ enum CaptureReviewTool: String, CaseIterable {
 final class CaptureReviewState {
   enum DiscardAction: Equatable {
     case returnToLive
+    case newCapture(CaptureKind)
     case selectDevice(Device)
     case openDevice(DeviceOpenRequest)
   }
 
   let operation: any CaptureOperation
-  let fileStore: FileStore
   let playback: CaptureReviewPlayback
   let dragExport: CaptureReviewDragExport
   private(set) var edits = MediaEdits()
@@ -40,9 +40,11 @@ final class CaptureReviewState {
   private(set) var isClosing = false
   private(set) var isSaving = false
   private(set) var errorMessage: String?
-  private(set) var imageCopyID: UUID?
+  private(set) var copyID: UUID?
+  private(set) var isCopying = false
   var pendingDiscard: DiscardAction?
 
+  private let fileStore: FileStore
   private let history: CaptureHistoryRepository
   private enum Reader { case playback, drag }
   private struct Read {
@@ -73,6 +75,7 @@ final class CaptureReviewState {
 
   func deferSwitch(_ action: DiscardAction) -> Bool {
     guard !operation.isComplete || currentCapture != nil else { return false }
+    if case .newCapture = action, operation.kind == .screenshot, edits == MediaEdits() { return false }
     pendingDiscard = action
     return true
   }
@@ -204,25 +207,74 @@ final class CaptureReviewState {
     errorMessage = nil
   }
 
-  func copyImage(to pasteboard: NSPasteboard = .general) throws {
-    guard !isClosing else { return }
+  func imageForCopy() throws -> CGImage {
+    let image = try edits.annotatedImage ?? originalImage()
+    return try CaptureCropExporter.croppedImage(image, to: crop)
+  }
+
+  var canExport: Bool {
+    currentCapture != nil && !isClosing && !isSaving && pendingDiscard == nil
+  }
+
+  var canCopy: Bool {
+    canExport && !isCopying && !playback.isTrimming
+  }
+
+  func copy(write: (any NSPasteboardWriting) -> Bool) async {
+    guard canCopy else { return }
     do {
       let request = try exportRequest()
-      guard request.capture.media.isImage, let url = request.capture.media.url else { return }
-      let image = try CaptureCropExporter.image(at: url, edits: request.edits)
-      pasteboard.clearContents()
-      if pasteboard.writeObjects([NSImage(cgImage: image, size: CGSize(width: image.width, height: image.height))]) {
-        imageCopyID = UUID()
+      let copied: Bool
+      switch request.capture.media {
+      case .image:
+        let image = try imageForCopy()
+        copied = write(NSImage(cgImage: image, size: CGSize(width: image.width, height: image.height)))
+      case .video:
+        isCopying = true
+        defer { isCopying = false }
+        let url = try await temporaryExport(request)
+        copied = write(url as NSURL)
+        if !copied { fileStore.discardTemporaryFile(at: url) }
+      }
+      if copied {
+        copyID = UUID()
+      } else {
+        errorMessage = "Could not copy the capture."
       }
     } catch {
       errorMessage = error.localizedDescription
-      throw error
     }
+  }
+
+  func showInFinder(reveal: (URL) -> Void) async {
+    guard canExport else { return }
+    do {
+      let url = try await temporaryExport(exportRequest())
+      reveal(url)
+    } catch {
+      errorMessage = error.localizedDescription
+    }
+  }
+
+  private func temporaryExport(_ request: CaptureExportRequest) async throws -> URL {
+    if request.capture.media.isImage { return try fileStore.makeImageDrag(request) }
+
+    let capturedAt = request.capture.media.capturedAt
+    // Finder and the clipboard need their own file, independent of the preview and any drag.
+    if let prepared = dragExport.preparedFile(for: request) {
+      return try fileStore.makeDragCopy(of: prepared, capturedAt: capturedAt, kind: .video)
+    }
+    let destination = try fileStore.makeUniqueDragDestination(capturedAt: capturedAt, kind: .video)
+    try await export(request, to: destination)
+    return destination
   }
 
   func export(to url: URL) async throws {
     guard !isClosing else { throw CancellationError() }
-    let request = try exportRequest()
+    try await export(exportRequest(), to: url)
+  }
+
+  private func export(_ request: CaptureExportRequest, to url: URL) async throws {
     try await performExport {
       try await self.fileStore.saveExport(request, to: url)
     }

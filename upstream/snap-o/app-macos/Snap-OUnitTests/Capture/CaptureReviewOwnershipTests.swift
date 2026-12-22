@@ -1,5 +1,6 @@
 import AppKit
 import Clocks
+import Dependencies
 import DependenciesTestSupport
 import Observation
 import Testing
@@ -82,6 +83,28 @@ struct CaptureReviewOwnershipTests {
       review.undo()
       #expect(review.edits.annotatedImage == nil)
     }
+    await review.close()
+  }
+
+  @Test
+  func newCaptureOnlyAsksAboutCurrentScreenshotEdits() async throws {
+    let fixture = Fixture()
+    defer { fixture.cleanup() }
+    fixture.operation.state = try .ready(fixture.image(0))
+    fixture.operation.isComplete = true
+    let review = fixture.review()
+    let action = CaptureReviewState.DiscardAction.newCapture(.screenshot)
+    #expect(!review.deferSwitch(action))
+
+    review.setCrop(CGRect(x: 0, y: 0, width: 0.5, height: 1))
+    #expect(review.deferSwitch(action))
+    review.pendingDiscard = nil
+    review.undo()
+    #expect(!review.deferSwitch(action))
+
+    review.beginEdit()
+    review.endEdit(stroke: stroke(.pen))
+    #expect(review.deferSwitch(action))
     await review.close()
   }
 
@@ -245,6 +268,229 @@ struct CaptureReviewOwnershipTests {
     await fixture.repository.delete([entry.id])
     #expect(review.currentCapture == original)
     #expect(try FileManager.default.fileExists(atPath: #require(original?.media.url).path))
+    await review.close()
+  }
+
+  @Test
+  func copyReusesThePreviewAndIncludesCurrentEdits() async throws {
+    let fixture = Fixture()
+    defer { fixture.cleanup() }
+    fixture.operation.state = try .ready(fixture.image(0))
+    let review = fixture.review()
+    let original = try #require(review.displayImage)
+    #expect(try review.imageForCopy() === original)
+
+    review.beginEdit()
+    review.endEdit(stroke: stroke(.pen))
+    let annotated = try #require(review.displayImage)
+    #expect(annotated !== original)
+    #expect(try review.imageForCopy() === annotated)
+
+    review.setCrop(CGRect(x: 0, y: 0, width: 0.5, height: 1))
+    let cropped = try review.imageForCopy()
+    #expect(cropped.width == original.width / 2 && cropped.height == original.height)
+    let pixels = NSBitmapImageRep(cgImage: cropped)
+    let ink = try #require(pixels.colorAt(x: cropped.width / 2, y: cropped.height / 2))
+    let background = try #require(pixels.colorAt(x: 0, y: 0))
+    #expect(ink.alphaComponent > background.alphaComponent)
+
+    var copied: NSImage?
+    await review.copy {
+      copied = $0 as? NSImage
+      return copied != nil
+    }
+    #expect(copied?.size == CGSize(width: 64, height: 128))
+    #expect(review.copyID != nil)
+
+    review.undo()
+    #expect(try review.imageForCopy() === annotated)
+    review.undo()
+    #expect(try review.imageForCopy() === original)
+    await review.close()
+  }
+
+  @Test
+  func recordingCopyAndFinderKeepIndependentMP4sAfterClosing() async throws {
+    let fixture = Fixture()
+    defer { fixture.cleanup() }
+    try fixture.loadRecording()
+    let drag = CaptureReviewDragExport { _, destination in
+      try Data("edited".utf8).write(to: destination)
+      return NSImage(size: Fixture.size)
+    }
+    let review = fixture.review(dragExport: drag)
+    review.setTrim(CaptureTrimRange(start: 1, end: 3))
+    await review.prepareDrag()
+    let prepared = try #require(drag.preparedFile(for: review.exportRequest()))
+    let actions = try #require(CaptureMediaActions(review: review))
+    var revealed: URL?
+    await actions.showInFinder { revealed = $0 }
+    let file = try #require(revealed)
+    #expect(file != prepared && file.pathExtension == "mp4")
+    #expect(try Data(contentsOf: file) == Data("edited".utf8))
+    #expect(review.copyID == nil && !review.isClosing)
+    try Data("modified in Finder".utf8).write(to: file)
+
+    var copied: URL?
+    await actions.copy {
+      copied = $0 as? URL
+      return copied != nil
+    }
+    let url = try #require(copied)
+    #expect(url != prepared && url.isFileURL && url.pathExtension == "mp4")
+    #expect(review.copyID != nil && review.canCopy)
+    #expect(review.trim == CaptureTrimRange(start: 1, end: 3))
+    await review.close()
+    #expect(!FileManager.default.fileExists(atPath: prepared.path))
+    #expect(try Data(contentsOf: url) == Data("edited".utf8))
+    #expect(try Data(contentsOf: file) == Data("modified in Finder".utf8))
+    #expect(await fixture.repository.currentSnapshot().entries.isEmpty)
+  }
+
+  @Test
+  func recordingCopyIgnoresAnExternallyModifiedDrag() async throws {
+    let fixture = Fixture()
+    defer { fixture.cleanup() }
+    try fixture.loadRecording()
+    let review = fixture.review(dragExport: CaptureReviewDragExport { _, destination in
+      try Data("original".utf8).write(to: destination)
+      return NSImage(size: Fixture.size)
+    })
+    await review.prepareDrag()
+    let item = try #require(try review.makeDragItem(frame: CGRect(origin: .zero, size: Fixture.size)))
+    try Data("modified elsewhere".utf8).write(to: #require(item.item as? URL))
+    var copied: URL?
+    await review.copy {
+      copied = $0 as? URL
+      return copied != nil
+    }
+    await review.close()
+    #expect(try Data(contentsOf: #require(copied)) == Data("original".utf8))
+  }
+
+  @Test
+  func recordingCopySnapshotsCurrentCropAndTrimWhileDragIsStale() async throws {
+    let fixture = Fixture()
+    defer { fixture.cleanup() }
+    try fixture.loadRecording()
+    let review = fixture.review(dragExport: CaptureReviewDragExport { _, destination in
+      try Data("stale".utf8).write(to: destination)
+      return NSImage(size: Fixture.size)
+    })
+    await review.prepareDrag()
+    review.setCrop(CGRect(x: 0.5, y: 0, width: 0.5, height: 1))
+    review.setTrim(CaptureTrimRange(start: 1, end: 3))
+    let gate = TestSuspension()
+    var copied: URL?
+    try await withDependencies {
+      $0.videoFiles.inspect = { _ in VideoFileInfo(duration: 4, size: CGSize(width: 128, height: 128)) }
+      $0.videoFiles.export = { source, settings, destination in
+        #expect(settings.size == CGSize(width: 64, height: 128))
+        #expect(settings.transform == CGAffineTransform(translationX: -64, y: 0))
+        #expect(settings.timeRange?.start.seconds == 1 && settings.timeRange?.end.seconds == 3)
+        try await gate.wait()
+        #expect(try Data(contentsOf: source) == Data("original".utf8))
+        try Data("current".utf8).write(to: destination)
+      }
+    } operation: {
+      let copy = Task {
+        await review.copy {
+          copied = $0 as? URL
+          return copied != nil
+        }
+      }
+      await gate.waitUntilStarted()
+      #expect(copied == nil && review.copyID == nil)
+      #expect(review.isCopying && !review.canCopy)
+      review.setTrim(nil)
+      review.setCrop(CaptureCropGeometry.fullImage)
+      let close = Task { await review.close() }
+      try await waitForState { review.isClosing }
+      #expect(fixture.operation.closeCount == 0)
+      gate.resume()
+      await copy.value
+      await close.value
+    }
+    #expect(review.copyID != nil && !review.isCopying)
+    #expect(try Data(contentsOf: #require(copied)) == Data("current".utf8))
+  }
+
+  @Test
+  func rejectedRecordingCopyDiscardsFileWithoutConfirming() async throws {
+    let fixture = Fixture()
+    defer { fixture.cleanup() }
+    try fixture.loadRecording()
+    let review = fixture.review()
+    var rejected: URL?
+    await review.copy {
+      rejected = $0 as? URL
+      return false
+    }
+    let url = try #require(rejected)
+    #expect(!FileManager.default.fileExists(atPath: url.path))
+    #expect(review.errorMessage != nil && review.copyID == nil)
+    #expect(review.canCopy && !review.isCopying)
+    await review.close()
+  }
+
+  @Test
+  func finderRevealsEditedScreenshotWithoutSavingOrClosingReview() async throws {
+    let fixture = Fixture()
+    defer { fixture.cleanup() }
+    let capture = try fixture.image(0)
+    fixture.operation.state = .ready(capture)
+    let review = fixture.review()
+    let actions = try #require(CaptureMediaActions(review: review))
+    review.setCrop(CGRect(x: 0, y: 0, width: 0.5, height: 1))
+    review.beginEdit()
+    review.endEdit(stroke: stroke(.pen))
+    let edits = review.edits
+    var revealed: URL?
+    await actions.showInFinder { revealed = $0 }
+
+    let url = try #require(revealed)
+    #expect(url != capture.media.url)
+    #expect(url.lastPathComponent == actions.filename)
+    #expect(review.currentCapture == capture && review.edits == edits)
+    #expect(!review.isClosing && !review.isSaving)
+    #expect(await fixture.repository.currentSnapshot().entries.isEmpty)
+    await review.close()
+
+    let exported = try CaptureCropExporter.image(at: url)
+    #expect(exported.width == 64 && exported.height == 128)
+    let ink = try #require(NSBitmapImageRep(cgImage: exported).colorAt(x: 32, y: 64))
+    #expect(ink.alphaComponent > 0.9 && ink.redComponent > ink.greenComponent)
+  }
+
+  @Test
+  func onlyReadyReviewsOfferMediaActions() async throws {
+    let fixture = Fixture()
+    defer { fixture.cleanup() }
+    let review = fixture.review()
+    #expect(CaptureMediaActions(review: review) == nil)
+    fixture.operation.state = try .ready(fixture.image(0))
+    #expect(CaptureMediaActions(review: review) != nil)
+    review.pendingDiscard = .returnToLive
+    #expect(CaptureMediaActions(review: review) == nil)
+    review.pendingDiscard = nil
+    await review.close()
+    #expect(CaptureMediaActions(review: review) == nil)
+  }
+
+  @Test
+  func failedRevealKeepsEdits() async throws {
+    let fixture = Fixture()
+    defer { fixture.cleanup() }
+    let capture = try fixture.image(0)
+    fixture.operation.state = .ready(capture)
+    let review = fixture.review()
+    let actions = try #require(CaptureMediaActions(review: review))
+    let crop = CGRect(x: 0, y: 0, width: 0.5, height: 1)
+    review.setCrop(crop)
+    try FileManager.default.removeItem(at: #require(capture.media.url))
+    await actions.showInFinder { _ in Issue.record("Revealed a failed export") }
+    #expect(review.errorMessage != nil)
+    #expect(review.crop == crop && !review.isClosing)
     await review.close()
   }
 
@@ -442,6 +688,16 @@ struct CaptureReviewOwnershipTests {
         device: device,
         media: .image(url: url, capturedAt: date, display: DisplayInfo(size: Self.size, densityScale: 1))
       )
+    }
+
+    func loadRecording() throws {
+      let url = fileStore.makePreviewDestination(deviceID: operation.device.id, capturedAt: .now, kind: .video)
+      try Data("original".utf8).write(to: url)
+      operation.kind = .recording
+      operation.state = .ready(CaptureMedia(
+        device: operation.device,
+        media: .video(url: url, capturedAt: .now, display: DisplayInfo(size: Self.size, densityScale: 1))
+      ))
     }
 
     func cleanup() {

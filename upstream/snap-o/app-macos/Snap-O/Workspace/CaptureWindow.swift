@@ -57,6 +57,7 @@ struct CaptureWindow: View {
 
   var body: some View {
     workspaceContent(controller: controller)
+      .frame(minWidth: WorkspaceLayout.minimumCaptureEdge, minHeight: WorkspaceLayout.minimumCaptureEdge + CaptureToolbar.height)
       .onChange(of: workspace.layout, initial: true) {
         session.updatePaneVisibility()
       }
@@ -190,7 +191,7 @@ struct CaptureWindow: View {
   private func destinationName(for action: CaptureReviewState.DiscardAction?) -> String? {
     let label: (name: String, server: String?)
     switch action {
-    case nil, .returnToLive: return nil
+    case nil, .returnToLive, .newCapture: return nil
     case .selectDevice(let device): label = labelWithServer(device.displayTitle, deviceID: device.id)
     case .openDevice(let request): label = deviceLabel(for: request)
     }
