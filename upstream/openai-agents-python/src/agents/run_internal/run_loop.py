@@ -90,7 +90,7 @@ from ..tool import (
     HostedMCPTool,
     ProgrammaticToolCallingTool,
     Tool,
-    dispose_resolved_computers,
+    _dispose_run_computers,
 )
 from ..tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from ..tracing import Span, SpanError, agent_span, get_current_trace, task_span, turn_span
@@ -996,13 +996,20 @@ async def _persist_stream_input_if_needed(
     ]
     if input_items_to_save:
         _raise_if_stopped()
+        # Resume skips the initial input. Until the append returns, we cannot tell
+        # whether the Session committed it, even if the write raises or is cancelled.
+        state = streamed_result._state
+        if state is not None:
+            state._terminal_unrecoverable = True
         await save_result_to_session(
             session,
             input_items_to_save,
             [],
-            streamed_result._state,
+            state,
             wrapper=context_wrapper,
         )
+        if state is not None:
+            state._terminal_unrecoverable = False
     streamed_result._stream_input_persisted = True
 
 
@@ -2520,9 +2527,7 @@ async def start_streaming(
         finally:
             try:
                 await streamed_result._await_stream_release(
-                    _run_cleanup(
-                        "protected", dispose_resolved_computers, run_context=context_wrapper
-                    )
+                    _run_cleanup("protected", _dispose_run_computers, run_context=context_wrapper)
                 )
             except Exception as error:
                 log_tool_action_warning(

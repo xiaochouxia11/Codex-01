@@ -108,7 +108,7 @@ from ..tool_guardrails import (
     ToolOutputGuardrailData,
     ToolOutputGuardrailResult,
 )
-from ..tracing import Span, SpanError, function_span, get_current_trace
+from ..tracing import Span, SpanError, function_span, get_current_trace, guardrail_span
 from ..tracing.provider import _function_tool_id_callback
 from ..util import _coro, _error_tracing
 from ..util._approvals import evaluate_function_tool_approval
@@ -2991,6 +2991,15 @@ async def execute_approved_tools(
 # --------------------------
 
 
+def _mark_tool_guardrail_error(span: Span[Any]) -> None:
+    # Callback exceptions can contain the input or output being checked.
+    try:
+        span.set_error(SpanError(message="Guardrail execution failed", data=None))
+    except Exception:
+        # A tracing failure must not replace the callback exception.
+        pass
+
+
 async def _execute_tool_input_guardrails(
     *,
     func_tool: FunctionTool,
@@ -3004,12 +3013,16 @@ async def _execute_tool_input_guardrails(
 
     for guardrail in func_tool.tool_input_guardrails:
         _raise_if_stopped()
-        gr_out = await guardrail.run(
-            ToolInputGuardrailData(
-                context=tool_context,
-                agent=agent,
-            )
-        )
+        with guardrail_span(f"Tool input ({guardrail.get_name()})") as span:
+            data = ToolInputGuardrailData(context=tool_context, agent=agent)
+            try:
+                gr_out = await guardrail.run(data)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _mark_tool_guardrail_error(span)
+                raise
+            span.span_data.triggered = gr_out.behavior["type"] != "allow"
 
         tool_input_guardrail_results.append(
             ToolInputGuardrailResult(
@@ -3040,14 +3053,19 @@ async def _execute_tool_output_guardrails(
 
     final_result = real_result
     for output_guardrail in func_tool.tool_output_guardrails:
-        with _ToolResultCallback("validating"):
-            gr_out = await output_guardrail.run(
-                ToolOutputGuardrailData(
-                    context=tool_context,
-                    agent=agent,
-                    output=real_result,
-                )
-            )
+        with (
+            _ToolResultCallback("validating"),
+            guardrail_span(f"Tool output ({output_guardrail.get_name()})") as span,
+        ):
+            data = ToolOutputGuardrailData(context=tool_context, agent=agent, output=real_result)
+            try:
+                gr_out = await output_guardrail.run(data)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _mark_tool_guardrail_error(span)
+                raise
+            span.span_data.triggered = gr_out.behavior["type"] != "allow"
 
         tool_output_guardrail_results.append(
             ToolOutputGuardrailResult(

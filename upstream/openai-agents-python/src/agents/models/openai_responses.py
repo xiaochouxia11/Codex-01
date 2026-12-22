@@ -71,6 +71,7 @@ from ..tool import (
     Tool,
     ToolSearchTool,
     WebSearchTool,
+    _computer_for_serialization,
     has_required_tool_search_surface,
     validate_responses_programmatic_tool_calling_configuration,
     validate_responses_tool_search_configuration,
@@ -102,7 +103,7 @@ from ._openai_websocket import (
 )
 from ._response_terminal import response_error_event_failure_error, response_terminal_failure_error
 from ._retry_runtime import (
-    iter_error_chain,
+    retry_error_chain,
     should_disable_provider_managed_retries,
     should_disable_websocket_pre_event_retries,
 )
@@ -1236,7 +1237,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         return super()._supports_default_prompt_cache_key()
 
     def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:
-        errors = tuple(iter_error_chain(request.error, include_context=not request.has_hosted_mcp))
+        errors = retry_error_chain(request.error, has_hosted_mcp=request.has_hosted_mcp)
         if _did_websocket_close_invalidate(errors):
             return ModelRetryAdvice(
                 suggested=False,
@@ -2112,7 +2113,7 @@ class Converter:
     def _has_unresolved_computer_tool(cls, tools: Sequence[Tool] | None) -> bool:
         return any(
             isinstance(tool, ComputerTool)
-            and not isinstance(tool.computer, Computer | AsyncComputer)
+            and not isinstance(_computer_for_serialization(tool), Computer | AsyncComputer)
             for tool in tools or ()
         )
 
@@ -2310,7 +2311,7 @@ class Converter:
 
     @classmethod
     def _convert_preview_computer_tool(cls, tool: ComputerTool[Any]) -> ResponsesToolParam:
-        computer = tool.computer
+        computer = _computer_for_serialization(tool)
         if not isinstance(computer, Computer | AsyncComputer):
             raise UserError(
                 "Computer tool is not initialized for serialization. Call "
