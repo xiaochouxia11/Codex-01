@@ -1,0 +1,15 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "property_index",
+    src = "lib.rs",
+    expected_deps = [
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/value/integer_id",
+    ],
+    visibility = [
+        "//jillclimb/runtime/heap:__pkg__",
+        "//tests/suites/property_index:__pkg__",
+    ],
+    deps = ["//jillclimb/runtime/value"],
+)

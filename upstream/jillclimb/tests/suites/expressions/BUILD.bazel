@@ -1,0 +1,29 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "expressions_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/expressions",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "arithmetic_test",
+    src = "arithmetic.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/builtins/bigint_ops",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/expressions",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

@@ -1,0 +1,34 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "heap_storage",
+    src = "lib.rs",
+    expected_deps = [
+        "//jillclimb/runtime/bytecode/errors",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/shared_binding",
+        "//lib/runtime/byte_location",
+        "//lib/runtime/credit",
+    ],
+    visibility = [
+        "//jillclimb/runtime/buffers:__pkg__",
+        "//jillclimb/runtime/builtins/buffer_span:__pkg__",
+        "//jillclimb/runtime/builtins/json_work:__pkg__",
+        "//jillclimb/runtime/builtins/regexp/regexp_stack:__pkg__",
+        "//jillclimb/runtime/collection:__pkg__",
+        "//jillclimb/runtime/environment:__pkg__",
+        "//jillclimb/runtime/frames:__pkg__",
+        "//jillclimb/runtime/heap:__pkg__",
+        "//jillclimb/runtime/jobs:__pkg__",
+        "//jillclimb/runtime/module_graph:__pkg__",
+        "//jillclimb/runtime/module_graph/table:__pkg__",
+        "//jillclimb/runtime/module_state:__pkg__",
+        "//jillclimb/runtime/programs:__pkg__",
+        "//jillclimb/runtime/suspension:__pkg__",
+        "//tests/suites/policy:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/policy",
+        "//lib/runtime/byte_location",
+    ],
+)

@@ -1,0 +1,14 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "regexpp",
+    src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
+    count = 1094,
+    exceptions = ":conflicts.tsv",
+    fixtures = "@additional_regexpp",
+    title = "regexpp",
+)

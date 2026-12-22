@@ -1,0 +1,271 @@
+load("@rules_license//rules:license.bzl", "license")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//build:rust.bzl", "host_library", "host_shared_library", "host_test")
+load("//build/web:licenses.bzl", "browser_site")
+load("//build/web:web.bzl", "browser_bundle")
+load("//tests/oracles:engines.bzl", "ENGINES")
+
+host_library(
+    name = "web",
+    src = "host.rs",
+    compile_data = [":window"],
+    deps = [
+        "//bin/snapshot_codec",
+        "//host/lib/local_storage",
+        "//jillclimb",
+        "@crates//serde_json",
+    ],
+)
+
+host_test(
+    name = "web_test",
+    src = "test.rs",
+    compile_data = glob(["cases/*.js"]) + ["starter-26.textproto"],
+    visibility = ["//build/coverage:__pkg__"],
+    deps = [
+        ":web",
+        "//bin/snapshot_codec",
+        "//jillclimb",
+        "//tests/suites/compatibility/fixture_text",
+        "@crates//serde_json",
+    ],
+)
+
+host_shared_library(
+    name = "engine",
+    src = "engine.rs",
+    # Binaryen narrows addresses to 32 bits but keeps Rust's usize and the
+    # checkpoint format at 64 bits. The cap covers guest and host allocations
+    # together, including checkpoints, well below the 4 GiB boundary.
+    rustc_flags = select({
+        "@rules_rs//rs/platforms/config:wasm64-unknown-unknown": ["-Clink-arg=--max-memory=268435456"],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    deps = [
+        ":web",
+        "@crates//wasm-bindgen",
+    ],
+)
+
+license(
+    name = "react_license",
+    package_name = "React",
+    license_kind = "@rules_license//licenses/spdx:MIT",
+    license_text = "@react//:LICENSE",
+)
+
+license(
+    name = "reconciler_license",
+    package_name = "react-reconciler",
+    license_kind = "@rules_license//licenses/spdx:MIT",
+    license_text = "@react_reconciler//:LICENSE",
+)
+
+license(
+    name = "scheduler_license",
+    package_name = "scheduler",
+    license_kind = "@rules_license//licenses/spdx:MIT",
+    license_text = "@scheduler//:LICENSE",
+)
+
+license(
+    name = "meriyah_license",
+    package_name = "Meriyah",
+    license_kind = "@rules_license//licenses/spdx:ISC",
+    license_text = "@meriyah//:LICENSE.md",
+)
+
+# Inline each CommonJS entry point in its own lexical scope. No loader,
+# string compilation or network access is available to the guest.
+genrule(
+    name = "window",
+    srcs = [
+        "elements.js",
+        "window.js",
+        "@react//:cjs/react.production.js",
+        "@react_reconciler//:cjs/react-reconciler.production.js",
+        "@scheduler//:cjs/scheduler.production.js",
+    ],
+    outs = ["window.bundle.js"],
+    cmd = """
+sed -e '/@elements/r $(location elements.js)' \\
+    -e '/@react-core/r $(location @react//:cjs/react.production.js)' \\
+    -e '/@scheduler/r $(location @scheduler//:cjs/scheduler.production.js)' \\
+    -e '/@reconciler/r $(location @react_reconciler//:cjs/react-reconciler.production.js)' \\
+    $(location window.js) | sed 's/^export //' > $@
+""",
+    package_metadata = [
+        ":react_license",
+        ":reconciler_license",
+        ":scheduler_license",
+        "//:license",
+    ],
+)
+
+filegroup(
+    name = "parser",
+    srcs = ["@meriyah//:dist/meriyah.min.mjs"],
+    package_metadata = [":meriyah_license"],
+)
+
+filegroup(
+    name = "ui",
+    srcs = [
+        "ascent.webp",
+        "branch-difference.js",
+        "branch-layout.js",
+        "branch-map.css",
+        "branch-map.js",
+        "branch-overview.js",
+        "branch-report.js",
+        "branch-windows.css",
+        "branch-windows.js",
+        "checkpoint.js",
+        "climber.webp",
+        "dom.js",
+        "elements.js",
+        "evaluator.js",
+        "execution.js",
+        "function-source.css",
+        "function-source.js",
+        "guest-window.js",
+        "index.html",
+        "jsx.js",
+        "repl-prompt.js",
+        "source-links.js",
+        "style.css",
+        "trail.js",
+        "ui.js",
+        "window.css",
+        "worker.js",
+        "workspace-tabs.css",
+        "workspace-tabs.js",
+    ],
+    package_metadata = ["//:license"],
+)
+
+filegroup(
+    name = "no_results",
+    srcs = ["local/conformance.json"],
+    package_metadata = ["//:license"],
+)
+
+browser_bundle(
+    name = "bundle",
+    srcs = [
+        ":parser",
+        ":ui",
+    ],
+    engine = ":engine",
+    package_metadata = ["//:license"],
+    tags = ["manual"],
+)
+
+browser_site(
+    name = "site",
+    bundle = ":bundle",
+    conformance = ":no_results",
+    tags = ["manual"],
+)
+
+browser_site(
+    name = "site_with_conformance",
+    testonly = True,
+    bundle = ":bundle",
+    conformance = "//tests/conformance/report:summary",
+    tags = ["manual"],
+)
+
+filegroup(
+    name = "notices",
+    srcs = [":site"],
+    output_group = "notices",
+    tags = ["manual"],
+)
+
+alias(
+    name = "node",
+    actual = select({
+        "@rules_rs//rs/platforms/config:aarch64-apple-darwin": "@node_darwin_arm64//:bin/node",
+        "@rules_rs//rs/platforms/config:x86_64-apple-darwin": "@node_darwin_x64//:bin/node",
+        "@rules_rs//rs/platforms/config:aarch64-unknown-linux-gnu": "@node_linux_arm64//:bin/node",
+        "@rules_rs//rs/platforms/config:x86_64-unknown-linux-gnu": ENGINES["NODE"],
+    }),
+    tags = ["manual"],
+)
+
+alias(
+    name = "chrome",
+    actual = select({
+        "@rules_rs//rs/platforms/config:aarch64-apple-darwin": "@chrome_mac_arm64//:browser",
+        "@rules_rs//rs/platforms/config:x86_64-apple-darwin": "@chrome_mac_x64//:browser",
+        "@rules_rs//rs/platforms/config:aarch64-unknown-linux-gnu": "@chrome_linux_arm64//:browser",
+        "@rules_rs//rs/platforms/config:x86_64-unknown-linux-gnu": "@chrome_linux64//:browser",
+    }),
+    tags = ["manual"],
+)
+
+# Keep the cross-build opt-in like the engine itself.
+sh_test(
+    name = "site_test",
+    size = "small",
+    srcs = ["site_test.sh"],
+    args = [
+        "$(rootpath :site)",
+        "$(rootpath :no_results)",
+        "$(rootpath :node)",
+        "$(rootpath react_test.mjs)",
+    ],
+    data = [
+        "react_test.mjs",
+        ":no_results",
+        ":node",
+        ":site",
+    ],
+    tags = ["manual"],
+)
+
+# The test serves the site on loopback inside the sandbox (mise run web-test).
+sh_test(
+    name = "browser_test",
+    size = "medium",
+    srcs = ["browser_test.sh"],
+    args = [
+        "$(rootpath :node)",
+        "$(rootpath browser_test.mjs)",
+        "$(rootpath :site)",
+        "$(rootpath @playwright_core//:index.mjs)",
+        "$(rootpath :chrome)",
+    ],
+    data = [
+        "branch_repls_test.mjs",
+        "browser_steps.mjs",
+        "browser_test.mjs",
+        "climb_test.mjs",
+        "gestures_test.mjs",
+        "timeline_test.mjs",
+        "trail_assets_test.mjs",
+        ":chrome",
+        ":node",
+        ":site",
+        "@playwright_core//:driver",
+        "@playwright_core//:index.mjs",
+    ],
+    tags = ["manual"],
+)
+
+sh_test(
+    name = "site_with_conformance_test",
+    size = "small",
+    srcs = ["site_test.sh"],
+    args = [
+        "$(rootpath :site_with_conformance)",
+        "$(rootpath //tests/conformance/report:summary)",
+    ],
+    data = [
+        ":site_with_conformance",
+        "//tests/conformance/report:summary",
+    ],
+    tags = ["manual"],
+)

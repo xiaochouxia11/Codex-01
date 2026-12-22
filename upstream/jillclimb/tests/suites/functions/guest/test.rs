@@ -1,0 +1,121 @@
+//! Guest calls and exception handling through the public embedding interface.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use std::thread;
+
+use jillclimb::{
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Program, Realm, Resource, Value,
+    ValueHandle, compile,
+};
+use jillclimb_host::{Local, run};
+
+const DEPTH: u16 = 4096;
+const COUNT: &str = include_str!("cases/count.js");
+
+fn program(source: &str) -> Program<Vec<u8>> {
+    run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap()
+}
+
+fn count(program: &Program<Vec<u8>>, policy: &Policy, n: u16, success: bool) {
+    let realm = Realm::new(&Local, policy);
+    let Some(target) = run(realm.execute_object(program)).unwrap() else {
+        panic!("expected f")
+    };
+    let input = ValueHandle::Number(f64::from(n));
+    let result = run(realm.call(target, ValueHandle::Undefined, &[input]));
+    if success {
+        assert_eq!(result.unwrap(), input);
+    } else {
+        assert!(matches!(
+            result,
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+        ));
+    }
+}
+
+/// Frames include the callee of a direct embedding call. Zero disallows
+/// even the root script. Fresh realms apply their limits to shared code.
+#[test]
+fn frame_boundaries() {
+    let program = program(COUNT);
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Frames, Limit::Finite(0));
+        let realm = Realm::new(&Local, &policy);
+        assert!(matches!(
+            run(realm.execute(&program)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+        ));
+        for frames in [1u16, 12] {
+            policy.set(Resource::Frames, Limit::Finite(usize::from(frames)));
+            count(&program, &policy, frames - 1, true);
+            count(&program, &policy, frames, false);
+        }
+    }
+}
+
+/// A workload above the untrusted frame limit completes on a bounded
+/// native stack. Guest catches cannot intercept the frame quota.
+#[test]
+fn deep_calls() {
+    thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let program = program(COUNT);
+            count(&program, &Policy::default(), DEPTH, false);
+            count(&program, &Policy::permissive(), DEPTH, true);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Deep guest throws run every finally body in stack order and preserve
+/// the original thrown object. A guest throw leaves the realm usable.
+#[test]
+fn deep_unwind() {
+    thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let realm = Realm::new(&Local, &Policy::permissive());
+            let source = include_str!("cases/deep_unwind.js");
+            let Some(target) = run(realm.execute_object(&program(source))).unwrap() else {
+                panic!("expected g")
+            };
+            let input = ValueHandle::Number(f64::from(DEPTH));
+            let Err(ExecutionError::Exception(thrown)) =
+                run(realm.call(target, ValueHandle::Undefined, &[input]))
+            else {
+                panic!("expected throw")
+            };
+            assert_eq!(
+                thrown,
+                run(realm.execute_value(&program(include_str!("cases/deep_unwind_2.js")))).unwrap()
+            );
+            assert_eq!(
+                run(realm.execute(&program(include_str!("cases/deep_unwind_3.js")))).unwrap(),
+                Value::Number(f64::from(DEPTH) + 1.0)
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Async declarations, arrows and methods share a hidden prototype.
+/// Async generators also own a fresh instance prototype but cannot construct.
+#[test]
+fn async_function_objects() {
+    let source = include_str!("cases/async_function_objects.js");
+    let code = program(source);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}

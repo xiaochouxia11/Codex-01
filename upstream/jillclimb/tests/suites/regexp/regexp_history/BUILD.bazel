@@ -1,0 +1,30 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "regexp_history_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/regexp/regexp_history",
+        "//jillclimb/runtime/builtins/regexp/regexp_legacy",
+        "//jillclimb/runtime/builtins/regexp/regexp_record",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/coerce",
+        "//jillclimb/runtime/gc",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "history_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/regexp/regexp_record",
+        "//jillclimb/runtime/gc",
+    ],
+)

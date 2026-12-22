@@ -1,0 +1,15 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "completion_test",
+    size = "small",
+    src = "completion_test.rs",
+    compile_data = glob([
+        "completion_cases/*.js",
+        "completion_cases/*.js.in",
+    ]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)

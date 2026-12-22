@@ -1,0 +1,44 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "wasm_js_snapshot",
+    src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+        "cases/*.wat",
+        "cases/*.wat.in",
+        "historical.rs",
+    ]),
+    deps = [
+        "//extensions/wasm",
+        "//extensions/wasm/snapshot",
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+        "//tests/suites/wasm_host",
+        "//tests/suites/wasm_js_host",
+        "//tests/suites/wasm_js_snapshot/paired_realms",
+        "//willclimb",
+    ],
+)
+
+compile_fail_test(
+    name = "clients",
+    src = "clients.rs",
+    deps = [
+        "//extensions/wasm",
+        "//jillclimb",
+        "//willclimb",
+    ],
+)
+
+compile_fail_test(
+    name = "restore_clients",
+    src = "restore_clients.rs",
+    deps = [
+        "//extensions/wasm",
+        "//willclimb",
+    ],
+)

@@ -1,0 +1,15 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "icu4c",
+    size = "small",
+    src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
+    count = 6,
+    fixtures = "@additional_icu4c",
+    known_failures = [],
+    title = "ICU4C casing",
+)

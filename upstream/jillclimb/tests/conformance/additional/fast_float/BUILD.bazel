@@ -1,0 +1,14 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "fast_float",
+    src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
+    count = 119,
+    fixtures = "@additional_fast_float",
+    known_failures = [],
+    title = "fast_float",
+)

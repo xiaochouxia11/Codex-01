@@ -1,0 +1,40 @@
+load("//build:rust.bzl", "interpreter_library")
+
+filegroup(
+    name = "legacy_wasm_adapter",
+    srcs = ["wasm_adapter_v9.raw.js"],
+    package_metadata = ["//:license"],
+)
+
+interpreter_library(
+    name = "bytecode",
+    src = "lib.rs",
+    compile_data = [":legacy_wasm_adapter"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites:__subpackages__",
+        "//tests/suites/bytecode/clients:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/regexp/regexp_host",
+        "//jillclimb/runtime/bytecode/errors",
+        "//jillclimb/runtime/bytecode/flow",
+        "//jillclimb/runtime/bytecode/image_snapshot",
+        "//jillclimb/runtime/bytecode/image_storage",
+        "//jillclimb/runtime/bytecode/module_rows",
+        "//jillclimb/runtime/bytecode/patches",
+        "//jillclimb/runtime/bytecode/pattern_verify",
+        "//jillclimb/runtime/bytecode/records",
+        "//jillclimb/runtime/bytecode/sections",
+        "//jillclimb/runtime/bytecode/validation",
+        "//jillclimb/runtime/bytecode/verification_storage",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/utf16",
+    ],
+)
+
+exports_files(
+    ["wasm_adapter_v9.raw.js"],
+    visibility = ["//tests/suites/module_jobs:__pkg__"],
+)

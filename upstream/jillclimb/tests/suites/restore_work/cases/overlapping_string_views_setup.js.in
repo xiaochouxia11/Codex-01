@@ -1,0 +1,2 @@
+const text = "abc💡".repeat({}), views = [];
+for (let i = 1; i <= {count}; ++i) views.push(text.slice(i, -i));

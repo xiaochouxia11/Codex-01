@@ -1,0 +1,18 @@
+load("//build:inventory.bzl", "rust_inventory")
+load("//build:upstream_files.bzl", "upstream_files_test")
+load(":profiles.bzl", "PROFILES", "STRICT_PROFILES")
+
+upstream_files_test(name = "upstream_files_test")
+
+test_suite(
+    name = "all_suites",
+    tests = ["//tests/conformance/additional/" + name for name in PROFILES],
+)
+
+test_suite(
+    name = "all_strict",
+    tags = ["manual"],
+    tests = STRICT_PROFILES,
+)
+
+rust_inventory()

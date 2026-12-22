@@ -1,0 +1,142 @@
+//! Abrupt statement completions through the public compiler and interpreter.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use jillclimb::{CompileOptions, ExecutionError, Limit, Policy, Realm, Resource, Value, compile};
+use jillclimb_host::{Local, run};
+
+/// An empty try result becomes undefined. Normal finalizers preserve the
+/// preceding completion, while abrupt finalizers replace it.
+#[test]
+fn completions() {
+    let policy = Policy::default();
+    for (source, expected) in [
+        (
+            include_str!("completion_cases/completions.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("completion_cases/completions_2.js"),
+            Value::Number(2.0),
+        ),
+        (
+            include_str!("completion_cases/completions_3.js"),
+            Value::Number(7.0),
+        ),
+        (
+            include_str!("completion_cases/completions_4.js"),
+            Value::Number(8.0),
+        ),
+        (
+            include_str!("completion_cases/completions_5.js"),
+            Value::Number(8.0),
+        ),
+        (
+            include_str!("completion_cases/completions_6.js"),
+            Value::Number(4.0),
+        ),
+    ] {
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        assert_eq!(
+            run(Realm::new(&Local, &policy).execute(&program)).unwrap(),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+/// An empty catch resets the statement result in script and eval. Function
+/// epilogues discard it, but pattern effects and abrupt finalizers still run.
+#[test]
+fn required_try_completions() {
+    for (source, expected) in [
+        (
+            include_str!("completion_cases/required_try_completions.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("completion_cases/required_try_completions_2.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("completion_cases/required_try_completions_3.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("completion_cases/required_try_completions_4.js"),
+            Value::Boolean(true),
+        ),
+        (
+            include_str!("completion_cases/required_try_completions_5.js"),
+            Value::Undefined,
+        ),
+        (
+            include_str!("completion_cases/required_try_completions_6.js"),
+            Value::Number(12.0),
+        ),
+    ] {
+        let policy = Policy::default();
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        assert_eq!(
+            run(Realm::new(&Local, &policy).execute(&program)).unwrap(),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+/// Discarded catch completions must leave enough fuel for a long strict
+/// tail transfer. Its return carries the terminal mutation through the chain.
+#[test]
+fn deep_catch_tail_return() {
+    let source = include_str!("completion_cases/deep_catch_tail_return.js");
+    let mut policy = Policy::default();
+    policy.set(Resource::Frames, Limit::Finite(2));
+    policy.set(Resource::MemoryBytes, Limit::Finite(2 * 1024 * 1024));
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// A pending throw survives a normal finalizer and is superseded by
+/// another throw. Neither finalizer re-enters its own handler.
+#[test]
+fn rethrow() {
+    let policy = Policy::default();
+    for (source, expected) in [
+        (
+            include_str!("completion_cases/rethrow.js"),
+            Value::Number(1.0),
+        ),
+        (
+            include_str!("completion_cases/rethrow_2.js"),
+            Value::Number(2.0),
+        ),
+    ] {
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        let Err(ExecutionError::Exception(value)) =
+            run(Realm::new(&Local, &policy).execute(&program))
+        else {
+            panic!("{source}")
+        };
+        assert_eq!(value.raw(), expected);
+    }
+}
+
+/// No catch or finally clause can replace a pause for more fuel.
+#[test]
+fn fuel_suspension_does_not_unwind() {
+    let mut policy = Policy::permissive();
+    let source = format!(
+        include_str!("completion_cases/fuel_suspension_does_not_unwind.js.in"),
+        include_str!("completion_cases/fuel_suspension_does_not_unwind.js").repeat(64)
+    );
+    let program = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
+    let result = run(Realm::new(&Local, &policy).execute(&program));
+    assert!(matches!(
+        result,
+        Err(ExecutionError::Exception(thrown)) if thrown.raw() == Value::Number(3.0)
+    ));
+    policy.set(Resource::Fuel, Limit::Finite(20));
+    assert!(jillclimb_host::poll(Realm::new(&Local, &policy).execute(&program)).is_pending());
+}

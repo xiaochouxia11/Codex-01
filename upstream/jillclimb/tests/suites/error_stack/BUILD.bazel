@@ -1,0 +1,26 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "error_stack_test",
+    size = "small",
+    src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "setter_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/prototype_setter",
+        "//jillclimb/runtime/value",
+    ],
+)

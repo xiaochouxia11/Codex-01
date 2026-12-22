@@ -1,0 +1,59 @@
+load("//build:inventory.bzl", "interpreter_tree")
+load("//build:rust.bzl", "interpreter_library")
+load("//build/panic_check:defs.bzl", "panic_validation")
+
+interpreter_tree(
+    export_namespace = True,
+    deps = ["//lib:rust_tree"],
+)
+
+interpreter_library(
+    name = "jillclimb",
+    src = "lib.rs",
+    crate_name = "jillclimb",
+    uses_services = [
+        "//jillclimb/runtime/clock",
+        "//jillclimb/runtime/entropy",
+    ],
+    validations = panic_validation("//build/panic_check"),
+    visibility = ["//visibility:public"],
+    deps = [
+        "//jillclimb/compiler/json_module",
+        "//jillclimb/compiler/parsed",
+        "//jillclimb/compiler/parser",
+        "//jillclimb/compiler/text_module",
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtin",
+        "//jillclimb/runtime/builtins/collation",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/bytecode/cache",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/collection",
+        "//jillclimb/runtime/compile_permission",
+        "//jillclimb/runtime/cursor",
+        "//jillclimb/runtime/dynamic",
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/extension",
+        "//jillclimb/runtime/frames",
+        "//jillclimb/runtime/gc",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/host_roots",
+        "//jillclimb/runtime/import_permission",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/module_graph",
+        "//jillclimb/runtime/module_state",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/realm_permission",
+        "//jillclimb/runtime/shared_wait",
+        "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/suspension",
+        "//jillclimb/runtime/trace_display",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/vm",
+        "//jillclimb/runtime/vm_call",
+        "//lib/runtime/fuel_pump",
+    ],
+)

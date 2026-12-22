@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "math",
+    src = "math.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/math:__pkg__",
+    ],
+    deps = ["//lib/runtime/float"],
+)

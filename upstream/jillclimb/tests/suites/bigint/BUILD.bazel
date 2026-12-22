@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "bigint_test",
+    src = "bigint_test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/bigint",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "square_test",
+    src = "square.rs",
+    deps = ["//jillclimb/runtime/builtins/bigint_square"],
+)

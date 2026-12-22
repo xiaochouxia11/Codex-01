@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "character_test",
+    size = "small",
+    src = "character_test.rs",
+    data = [
+        "@unicodetools//:DerivedCoreProperties.txt",
+        "@unicodetools//:UnicodeData.txt",
+    ],
+    env = {
+        "PROPERTIES": "$(rootpath @unicodetools//:DerivedCoreProperties.txt)",
+        "UNICODE_DATA": "$(rootpath @unicodetools//:UnicodeData.txt)",
+    },
+    deps = ["//jillclimb/compiler/character"],
+)

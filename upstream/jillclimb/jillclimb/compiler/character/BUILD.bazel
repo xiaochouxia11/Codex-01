@@ -1,0 +1,23 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "character",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/character:__pkg__",
+    ],
+)
+
+genrule(
+    name = "tables",
+    srcs = ["@unicodetools//:DerivedCoreProperties.txt"],
+    outs = [
+        "start.bin",
+        "continue.bin",
+    ],
+    cmd = "$(location //build/generators/character:generate) $< $(location start.bin) $(location continue.bin)",
+    package_metadata = ["//build/generators/ucd:unicode_license"],
+    tools = ["//build/generators/character:generate"],
+)

@@ -1,0 +1,184 @@
+//! `WebKit`'s stress runner, projected to one no-JIT Script run per file.
+//! Keep embedded diagnostics, strictness and iteration counts unchanged.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::fs;
+
+use jillclimb_observations::{Outcome, Result, run, text, upstream};
+use jillclimb_subject::{Grants, Observed, Subject};
+
+// Tools/Scripts/run-jsc-stress-tests, NoJIT. At the pinned revision
+// Source/JavaScriptCore/jsc.cpp:651-663 installs this non-enumerable
+// property. Options.cpp disables baseline JIT; OptionsList.h sets the
+// warmup threshold to 500, so the optional clamp does not lower 100.
+const LOOPS: &str = include_str!("cases/loops.js");
+
+struct Script {
+    source: String,
+    grants: Grants,
+    progress: Option<&'static str>,
+    witness: Option<String>,
+}
+
+impl Script {
+    fn new(name: &str, source: String) -> Self {
+        let eval = match name {
+            "destructuring-array-class-static.js"
+            | "destructuring-assignment-require-object-coercible-params.js"
+            | "destructuring-assignment-syntax.js"
+            | "destructuring-for-in-of.js"
+            | "destructuring-object-class-static.js" => Some(include_str!("cases/eval.js")),
+            "for-statement-head-destructuring-declaration-requires-initializer.js" => {
+                Some(include_str!("cases/syntax.js"))
+            }
+            _ => None,
+        };
+        let print = match name {
+            "regexp-backreference-backtrack-interpreter.js" => Some(include_str!("cases/third.js")),
+            "regexp-backreference-dangling-surrogate.js" => Some(include_str!("cases/seventh.js")),
+            "regexp-lookbehind-greedy-backreference.js" => Some(include_str!("cases/no_errors.js")),
+            _ => None,
+        };
+        let progress = match name {
+            n if n.starts_with("destructuring-evaluation-order-") => {
+                Some(include_str!("cases/log.js"))
+            }
+            "regexp-noncapturing-group-backreference-count.js" => {
+                Some(include_str!("cases/modifiers.js"))
+            }
+            // Upstream checks survival, without asserting a specific match.
+            "yarr-jit-backreference-partially-captured-subpattern.js" => {
+                Some(include_str!("cases/regexp.js"))
+            }
+            _ => eval.or(print),
+        };
+        let witness = if name == "destructuring-class-in-constructor-exception.js" {
+            // The original catches *every* exception. In a separate replay,
+            // check that object rest finished and array rest threw TypeError.
+            let marked = source
+                .replacen("let [...", "__phase = 1; let [...", 1)
+                .replacen(
+                    "catch {",
+                    "catch (__e) { if (__phase === 1 && __e instanceof TypeError) __phase = 2;",
+                    1,
+                );
+            Some(format!(include_str!("cases/items.js.in"), marked = marked))
+        } else {
+            None
+        };
+        Self {
+            source,
+            grants: Grants {
+                print: print.is_some(),
+            },
+            progress,
+            witness,
+        }
+    }
+
+    fn observe(&self, subject: &Subject) -> Outcome {
+        let run = subject.run(self.grants, |session| {
+            if self.source.contains("testLoopCount") {
+                let installed = session.script(LOOPS)?;
+                if !matches!(installed, Observed::Boolean(true)) {
+                    return Ok(Outcome::Unsupported(format!(
+                        "testLoopCount: {installed:?}"
+                    )));
+                }
+            }
+            let result = session.script(&self.source)?;
+            let detail = format!("Script completed: {result:?}");
+            let check = if let Some(expr) = self.progress {
+                session.script(expr)
+            } else if let Some(witness) = &self.witness {
+                subject.script(witness)
+            } else {
+                return Ok(Outcome::Pass(detail));
+            };
+            Ok(match check {
+                Ok(Observed::Boolean(true)) => Outcome::Pass(format!("{detail}, progress=true")),
+                Ok(value) => Outcome::Ambiguous(format!("{detail}, progress={value:?}")),
+                Err(error) => {
+                    Outcome::from(error).with_detail(&format!("{detail}, progress failed"))
+                }
+            })
+        });
+        let outcome = run.result.unwrap_or_else(Outcome::from);
+        if run.output.is_empty() {
+            return outcome;
+        }
+        // Some stress tests only print failures. Even a single blank line
+        // disqualifies a normal completion. Preserve terminal errors too.
+        let outcome = if let Outcome::Pass(detail) = outcome {
+            Outcome::Mismatch(detail)
+        } else {
+            outcome
+        };
+        outcome.with_detail(&format!("print: {}", text(&run.output)))
+    }
+}
+
+/// Run each scored script in its own realm without JSC hooks.
+#[test]
+fn stress() -> Result<()> {
+    let root = upstream()?;
+    let manifest = fs::read_to_string(root.join("manifest.tsv"))?;
+    let mut cases = Vec::new();
+    for row in manifest.lines() {
+        let (path, _) = row.split_once('\t').ok_or("malformed JSC manifest")?;
+        if let Some(name) = path.strip_prefix("JSTests/stress/") {
+            // Only //tests/suites/limited_host imposes a grammar depth limit.
+            if name == "destructuring-pattern-deep-recursion.js" {
+                continue;
+            }
+            let script = Script::new(name, fs::read_to_string(root.join(path))?);
+            cases.push((path.to_owned(), script));
+        }
+    }
+    let subject = Subject::new()?;
+    run(cases, |script| script.observe(&subject))
+}
+
+/// An uncaught assertion, wrong diagnostic or print cannot pass by completion.
+#[test]
+fn exceptions_and_diagnostics() -> Result<()> {
+    let subject = Subject::new()?;
+    let check = |source: &str| {
+        let mut script = Script::new("", source.to_owned());
+        script.grants.print = true;
+        script.observe(&subject)
+    };
+    assert!(matches!(
+        check(include_str!("cases/exceptions_and_diagnostics.js")),
+        Outcome::Pass(_)
+    ));
+    for source in [
+        include_str!("cases/exceptions_and_diagnostics_2.js"),
+        include_str!("cases/exceptions_and_diagnostics_3.js"),
+        include_str!("cases/exceptions_and_diagnostics_4.js"),
+        include_str!("cases/exceptions_and_diagnostics_5.js"),
+    ] {
+        let result = check(source);
+        assert!(matches!(result, Outcome::Mismatch(_)), "{result:?}");
+    }
+    Ok(())
+}
+
+/// A skipped loop or check must be distinguishable from successful execution.
+#[test]
+fn progress() -> Result<()> {
+    let subject = Subject::new()?;
+    let check = |source: &str| {
+        let mut script = Script::new("", source.to_owned());
+        script.progress = Some(include_str!("cases/progress.js"));
+        script.observe(&subject)
+    };
+    let loop_body = include_str!("cases/progress_2.js");
+    assert!(matches!(check(loop_body), Outcome::Pass(_)));
+    assert!(matches!(
+        check(include_str!("cases/progress_3.js")),
+        Outcome::Ambiguous(_)
+    ));
+    Ok(())
+}

@@ -1,0 +1,25 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "array_edit_test",
+    size = "small",
+    src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+compile_fail_test(
+    name = "resume_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/array_edit",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

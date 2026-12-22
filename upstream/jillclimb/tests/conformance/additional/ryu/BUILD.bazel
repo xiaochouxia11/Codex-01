@@ -1,0 +1,13 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "ryu",
+    size = "small",
+    src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
+    count = 127,
+    fixtures = "@additional_ryu",
+    known_failures = [],
+    title = "Ryū d2s",
+    deps = ["//tests/conformance/additional/decimal_spelling"],
+)

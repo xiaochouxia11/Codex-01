@@ -1,0 +1,23 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "table",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/runtime/module_graph:__subpackages__",
+        "//tests/suites/module_graph:__pkg__",
+        "//tests/suites/module_jobs:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/json",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/modules",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/utf16",
+        "//jillclimb/runtime/value",
+    ],
+)

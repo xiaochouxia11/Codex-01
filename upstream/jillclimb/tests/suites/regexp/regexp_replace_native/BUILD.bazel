@@ -1,0 +1,28 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "regexp_replace_native_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/regexp/regexp_index",
+        "//jillclimb/runtime/builtins/regexp/regexp_instance",
+        "//jillclimb/runtime/builtins/regexp/regexp_replace",
+        "//jillclimb/runtime/builtins/regexp/regexp_replace_native",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "sequence_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/regexp/regexp_replace",
+        "//jillclimb/runtime/builtins/regexp/regexp_replace_native",
+    ],
+)

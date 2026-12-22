@@ -1,0 +1,26 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "property_test",
+    size = "small",
+    src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "reference_test",
+    size = "small",
+    src = "reference_test.rs",
+    compile_data = glob([
+        "reference_cases/*.js",
+        "reference_cases/*.js.in",
+    ]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)

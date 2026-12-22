@@ -1,0 +1,10 @@
+const module = new WebAssembly.Module(new Uint8Array({bytes:?}));
+const {{ first, second, write }} = new WebAssembly.Instance(module).exports;
+const primary = first.buffer, other = second.buffer;
+const fake = Object.create(first);
+fake.id = 0;
+first.mirror = other;
+write();
+new Uint8Array(primary)[1] = 11;
+new Uint8Array(other)[0] = 23;
+primary !== other;

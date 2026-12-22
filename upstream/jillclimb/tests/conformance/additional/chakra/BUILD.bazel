@@ -1,0 +1,21 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "chakra",
+    # The million-element array takes several minutes in unoptimized builds.
+    size = "enormous",
+    src = "test.rs",
+    compile_data = ["inherited.txt"] + glob(["cases/*.js"]),
+    count = 48,
+    exceptions = "conflicts.tsv",
+    fixtures = "@additional_chakra",
+    # The expected transcripts include engine-generated error messages.
+    implementation_details = [
+        "test/Array/array_ctr.js",
+        "test/Array/array_length.js",
+        "test/Array/array_splice2.js",
+        "test/Array/shift_unshift.js",
+        "test/Array/toLocaleString.js",
+    ],
+    title = "ChakraCore",
+)

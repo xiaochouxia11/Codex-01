@@ -1,0 +1,11 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "acorn",
+    src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
+    count = 157,
+    exceptions = ":conflicts.tsv",
+    fixtures = "@additional_acorn",
+    title = "Acorn",
+)

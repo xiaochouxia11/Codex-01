@@ -1,0 +1,14 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "go_big",
+    src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
+    count = 182,
+    fixtures = "@additional_go_big",
+    known_failures = [],
+    title = "Go math/big",
+)

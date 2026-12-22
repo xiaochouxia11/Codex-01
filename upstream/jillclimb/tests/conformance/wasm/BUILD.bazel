@@ -1,0 +1,40 @@
+load("//build:rust.bzl", "host_library", "host_test")
+load("//tests/conformance:catalog.bzl", "describe")
+load("//tests/conformance:resources.bzl", "SHARD_TAGS")
+
+describe(
+    name = "core",
+    count_files = [
+        "assertions",
+        "cached-assertions",
+    ],
+    title = "WebAssembly Core (excluding stack exhaustion)",
+)
+
+host_test(
+    name = "core",
+    size = "large",
+    src = "test.rs",
+    args = ["--nocapture"],
+    data = [
+        "@wasm_spec//:LICENSE",
+        "@wasm_spec//:core",
+    ],
+    env = {"SPEC_LICENSE": "$(rootpath @wasm_spec//:LICENSE)"},
+    tags = SHARD_TAGS,
+    visibility = ["//tests/conformance:__pkg__"],
+    deps = [":wasm"],
+)
+
+host_library(
+    name = "wasm",
+    testonly = True,
+    src = "core.rs",
+    compile_data = glob(["core_cases/*.wat"]),
+    visibility = ["//tests/suites/willclimb:__pkg__"],
+    deps = [
+        "//tests/suites/wasm_host",
+        "//willclimb",
+        "@crates//wast",
+    ],
+)

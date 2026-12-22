@@ -1,0 +1,30 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "script_test",
+    size = "small",
+    src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "operands",
+    src = "operands.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/typed_arguments",
+        "//jillclimb/runtime/builtins/typed_methods",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/view_access",
+    ],
+)

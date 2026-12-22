@@ -1,0 +1,28 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "atomics_wait",
+    src = "lib.rs",
+    uses_services = ["//jillclimb/runtime/clock"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/shared_wait:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/atomics",
+        "//jillclimb/runtime/builtins/math",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/clock",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/promise_objects",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/realm_lease",
+        "//jillclimb/runtime/shared_wait",
+        "//jillclimb/runtime/value",
+    ],
+)

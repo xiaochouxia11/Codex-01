@@ -1,0 +1,28 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "site_test",
+    src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/activation_site",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/cursor",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//tests/conformance/host",
+    ],
+)
+
+compile_fail_test(
+    name = "clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/activation_site",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/heap",
+    ],
+)

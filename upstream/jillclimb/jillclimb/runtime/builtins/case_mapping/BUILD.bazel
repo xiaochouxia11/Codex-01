@@ -1,0 +1,32 @@
+load("//build:rust.bzl", "interpreter_library")
+
+genrule(
+    name = "tables",
+    srcs = [
+        "@unicodetools//:CaseFolding.txt",
+        "@unicodetools//:DerivedCoreProperties.txt",
+        "@unicodetools//:PropList.txt",
+        "@unicodetools//:SpecialCasing.txt",
+        "@unicodetools//:UnicodeData.txt",
+    ],
+    outs = ["tables.rs"],
+    cmd = """$(location //build/generators/case_mapping:generate) \\
+        $(location @unicodetools//:UnicodeData.txt) \\
+        $(location @unicodetools//:SpecialCasing.txt) \\
+        $(location @unicodetools//:CaseFolding.txt) \\
+        $(location @unicodetools//:DerivedCoreProperties.txt) \\
+        $(location @unicodetools//:PropList.txt) > $@""",
+    package_metadata = ["//build/generators/ucd:unicode_license"],
+    tools = ["//build/generators/case_mapping:generate"],
+)
+
+interpreter_library(
+    name = "case_mapping",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/case_mapping:__pkg__",
+    ],
+    deps = ["//jillclimb/runtime/utf16"],
+)

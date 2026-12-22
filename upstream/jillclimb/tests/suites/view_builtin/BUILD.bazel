@@ -1,0 +1,43 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "view_builtin_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/array_like",
+        "//jillclimb/runtime/builtins/buffer_builtin",
+        "//jillclimb/runtime/builtins/data_access",
+        "//jillclimb/runtime/builtins/data_builtin",
+        "//jillclimb/runtime/builtins/typed_array",
+        "//jillclimb/runtime/builtins/typed_index",
+        "//jillclimb/runtime/builtins/typed_write",
+        "//jillclimb/runtime/builtins/view_builtin",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/view_access",
+        "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "data_access_clients_test",
+    src = "data_access_clients.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/data_access",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/view_access",
+    ],
+)

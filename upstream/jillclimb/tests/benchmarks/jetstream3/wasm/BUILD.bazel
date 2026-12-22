@@ -1,0 +1,8 @@
+load("//tests/benchmarks:defs.bzl", "script_suite")
+
+script_suite(
+    name = "wasm",
+    size = "enormous",
+    inputs = "//tests/benchmarks/jetstream3/wasm/jetstream_wasm_cases",
+    shard_count = 12,
+)

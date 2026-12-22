@@ -1,0 +1,25 @@
+load("//build:rust.bzl", "host_library")
+
+exports_files(
+    ["behavior.js"],
+    visibility = ["//tests:__subpackages__"],
+)
+
+host_library(
+    name = "host",
+    testonly = True,
+    src = "lib.rs",
+    visibility = [
+        "//tests/conformance:__subpackages__",
+        "//tests/conformance/additional/subject:__pkg__",
+        "//tests/oracles:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+    deps = [
+        "//host/lib/immediate_executor",
+        "//host/lib/local_storage",
+        "//host/lib/script_grant",
+        "//host/lib/tick_clock",
+        "//jillclimb",
+    ],
+)

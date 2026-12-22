@@ -1,0 +1,23 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+load(":vendor/ladybird/error_messages.bzl", "ERROR_MESSAGE_CASES")
+
+additional_suite(
+    name = "libjs",
+    src = "test.rs",
+    compile_data = [
+        "recorder.js",
+        "vendor/ladybird/assertions.tsv",
+    ] + glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
+    count = 362,
+    fixtures = "@additional_libjs",
+    # Five Proxy matchers can fail on the missing InternalError constructor
+    # before reaching the operation. The cyclic_proxy_lookup test in
+    # //tests/suites/error_conditions checks that cyclic reads, writes and
+    # membership tests throw RangeError.
+    implementation_details = ERROR_MESSAGE_CASES,
+    known_failures = [],
+    title = "Ladybird LibJS",
+)

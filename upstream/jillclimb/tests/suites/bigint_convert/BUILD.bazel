@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "bigint_convert_test",
+    src = "bigint_convert_test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/bigint",
+        "//jillclimb/runtime/builtins/bigint_convert",
+        "//tests/conformance/host",
+    ],
+)
+
+compile_fail_test(
+    name = "bigint_convert_clients",
+    src = "clients.rs",
+    deps = ["//jillclimb/runtime/builtins/bigint_convert"],
+)

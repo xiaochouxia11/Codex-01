@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "bigint_store",
+    src = "store.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+    deps = [
+        "//jillclimb/runtime/bigint_store/bigint_storage",
+    ],
+)

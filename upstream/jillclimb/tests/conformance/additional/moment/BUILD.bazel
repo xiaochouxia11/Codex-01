@@ -1,0 +1,12 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "moment",
+    src = "test.rs",
+    compile_data = ["vendor/moment-timezone/utc.js"] + glob(["cases/*.js.in"]),
+    count = 431870,
+    fixtures = "@additional_moment",
+    known_failures = [],
+    shards = 16,
+    title = "Moment Timezone",
+)

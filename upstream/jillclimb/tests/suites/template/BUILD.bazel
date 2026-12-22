@@ -1,0 +1,48 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "restore_test",
+    size = "small",
+    src = "restore_test.rs",
+    compile_data = glob(["restore_cases/*.js"]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "template_test",
+    size = "small",
+    src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/template",
+        "//jillclimb/runtime/value",
+        "//tests/conformance/host",
+    ],
+)
+
+compile_fail_test(
+    name = "template_clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/template",
+    ],
+)

@@ -1,0 +1,34 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "extension_api_test",
+    src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/value",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "properties",
+    src = "properties.rs",
+    compile_data = glob(["properties_cases/*.js"]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "call_clients",
+    src = "clients.rs",
+    deps = ["//jillclimb"],
+)

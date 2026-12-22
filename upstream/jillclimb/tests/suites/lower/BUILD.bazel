@@ -1,0 +1,62 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "lower_test",
+    size = "small",
+    src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
+    deps = [
+        "//jillclimb/compiler/lower",
+        "//jillclimb/compiler/syntax",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/policy",
+    ],
+)
+
+host_test(
+    name = "program_test",
+    size = "small",
+    src = "program_test.rs",
+    compile_data = glob(["program_cases/*.js"]),
+    deps = [
+        "//jillclimb",
+        "//jillclimb/compiler/lower",
+        "//jillclimb/compiler/parsed",
+        "//jillclimb/runtime/bytecode",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "publication_test",
+    size = "small",
+    src = "publication_test.rs",
+    compile_data = glob([
+        "publication_cases/*.js",
+        "publication_cases/*.js.in",
+    ]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+compile_fail_test(
+    name = "postorder_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/compiler/lower_core",
+        "//jillclimb/compiler/syntax",
+        "//jillclimb/runtime/policy",
+    ],
+)
+
+compile_fail_test(
+    name = "parsed_clients",
+    src = "parsed_clients.rs",
+    deps = [
+        "//jillclimb/compiler/parsed",
+        "//jillclimb/runtime/policy",
+    ],
+)

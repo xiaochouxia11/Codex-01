@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "suspended_reference",
+    src = "suspended_reference.rs",
+    compile_data = glob(["suspended_reference_cases/*.js"]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)

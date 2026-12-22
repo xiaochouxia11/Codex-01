@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "local_storage",
+    src = "lib.rs",
+    visibility = [
+        "//bin:__pkg__",
+        "//bin/web:__pkg__",
+        "//tests/benchmarks/code_mode/workload:__pkg__",
+        "//tests/conformance/host:__pkg__",
+    ],
+    deps = ["//jillclimb"],
+)

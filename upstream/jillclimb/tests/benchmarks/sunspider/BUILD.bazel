@@ -1,0 +1,8 @@
+load("//tests/benchmarks:defs.bzl", "upstream_suite")
+
+upstream_suite(
+    name = "sunspider",
+    size = "large",
+    cases = "//tests/benchmarks/sunspider/sunspider_cases",
+    repository = "@benchmark_sunspider",
+)

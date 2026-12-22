@@ -1,0 +1,14 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "formatjs",
+    src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
+    count = 19,
+    fixtures = "@additional_formatjs",
+    known_failures = [],
+    title = "FormatJS NumberFormat",
+)

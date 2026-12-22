@@ -1,0 +1,125 @@
+load("//build:rust.bzl", "host_binary", "host_library", "host_test")
+load("//tests/benchmarks/benchmark_plan:plan.bzl", "benchmark_plan")
+load(":defs.bzl", "benchmark_test")
+
+benchmark_plan(
+    name = "max_seed",
+    order = "shuffle",
+    seed = 18446744073709551615,
+)
+
+_PLANS = [
+    ":max_seed",
+    "//tests/benchmarks/benchmark_plan:inventory",
+    "//tests/benchmarks/benchmark_plan:reverse",
+    "//tests/benchmarks/benchmark_plan:selection",
+    "//tests/benchmarks/benchmark_plan:shuffle42",
+]
+
+host_test(
+    name = "order_test",
+    size = "small",
+    src = "order_test.rs",
+    compile_data = ["cases/fulfilled.js"],
+    data = _PLANS + [
+        "//tests/benchmarks/sunspider",
+        "//tests/benchmarks/sunspider:divan",
+    ],
+    env = {label.split(":")[-1].upper(): "$(rootpath %s)" % label for label in _PLANS} | {
+        "DIVAN_RUNNER": "$(rootpath //tests/benchmarks/sunspider:divan)",
+        "FIXED_RUNNER": "$(rootpath //tests/benchmarks/sunspider)",
+    },
+    tags = ["manual"],
+    deps = ["//tests/benchmarks/benchmark_corpus"],
+)
+
+host_test(
+    name = "warm_test",
+    size = "small",
+    src = "warm_test.rs",
+    compile_data = [
+        "cases/export.wat",
+        "warm_cases/fresh.js.in",
+        "cases/instance.js",
+        "cases/no_call.js.in",
+    ],
+    data = ["//tests/benchmarks/sunspider:divan"],
+    env = {"DIVAN_RUNNER": "$(rootpath //tests/benchmarks/sunspider:divan)"},
+    tags = ["manual"],
+    deps = [
+        "//tests/benchmarks/benchmark_corpus",
+        "//tests/benchmarks/benchmark_inputs",
+        "//tests/suites/wasm_host",
+    ],
+)
+
+config_setting(
+    name = "profile",
+    define_values = {"jillclimb_callgrind": "true"},
+    visibility = ["//visibility:public"],
+)
+
+host_binary(
+    name = "sample",
+    testonly = True,
+    src = "sample.rs",
+    tags = ["manual"],
+    visibility = ["//tests/benchmarks:__subpackages__"],
+    deps = [":benchmarks"],
+)
+
+host_binary(
+    name = "code_mode_sample",
+    testonly = True,
+    src = "code_mode_sample.rs",
+    tags = ["manual"],
+    visibility = ["//tests/benchmarks/code_mode:__pkg__"],
+    deps = ["//tests/benchmarks/code_mode/workload"],
+)
+
+host_library(
+    name = "benchmarks",
+    testonly = True,
+    src = "lib.rs",
+    visibility = ["//tests/benchmarks:__subpackages__"],
+    deps = [
+        "//extensions/wasm",
+        "//host/lib/immediate_executor",
+        "//host/lib/tick_clock",
+        "//jillclimb",
+        "//tests/benchmarks/benchmark_corpus",
+        "//tests/benchmarks/benchmark_plan",
+        "//tests/benchmarks/benchmark_source",
+        "//tests/benchmarks/callgrind",
+        "//tests/suites/wasm_js_host",
+    ],
+)
+
+test_suite(
+    name = "all_suites",
+    tags = ["manual"],
+    tests = [
+        "//tests/benchmarks/boa",
+        "//tests/benchmarks/code_mode",
+        "//tests/benchmarks/jetstream3",
+        "//tests/benchmarks/jetstream3/wasm",
+        "//tests/benchmarks/sunspider",
+    ],
+)
+
+benchmark_test(
+    name = "runner_test",
+    src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+        "cases/*.wat",
+    ]),
+    data = [],
+    env = {},
+    deps = [
+        ":benchmarks",
+        "//tests/benchmarks/benchmark_inputs",
+        "//tests/suites/wasm_host",
+    ],
+)

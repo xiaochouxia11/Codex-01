@@ -1,0 +1,299 @@
+//! Use the `ast` and `error` cases from regexpp's `test/parser.ts` to check
+//! literal acceptance by both the public parser and compiler. We do not
+//! compare regexpp's trees, diagnostics, offsets or match behavior.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::fmt::Write;
+use std::fs;
+use std::path::Path;
+
+use jillclimb_observations::{Outcome, Result};
+use jillclimb_subject::{CompileOptions, Error, Kind, Subject};
+
+struct Case {
+    literal: String,
+    expected: Expected,
+    detail: String,
+}
+
+impl Case {
+    fn inventory(directory: &Path) -> Result<Vec<(String, Self)>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(directory)? {
+            names.push(
+                entry?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| "non-UTF-8 filename")?,
+            );
+        }
+        names.sort_unstable();
+        let mut cases = Vec::new();
+        for name in names {
+            cases.extend(Self::parse(
+                &name,
+                &fs::read_to_string(directory.join(&name))?,
+            )?);
+        }
+        Ok(cases)
+    }
+
+    fn parse(name: &str, text: &str) -> Result<Vec<(String, Self)>> {
+        let mut lines = text.lines();
+        if lines.next() != Some("{") || lines.next() != Some("  \"options\": {") {
+            return Err("expected options".into());
+        }
+        let first = lines
+            .next()
+            .and_then(|line| line.strip_suffix(','))
+            .ok_or("missing option")?;
+        let second = lines.next().ok_or("missing option")?;
+        let mut options = [first, second];
+        options.sort_unstable();
+        let [edition, strict] = options;
+        let edition: u16 = edition
+            .strip_prefix("    \"ecmaVersion\": ")
+            .ok_or("missing edition")?
+            .parse()?;
+        let strict: bool = strict
+            .strip_prefix("    \"strict\": ")
+            .ok_or("missing strict")?
+            .parse()?;
+        if lines.next() != Some("  },") || lines.next() != Some("  \"patterns\": {") {
+            return Err("expected patterns".into());
+        }
+        let mut cases = Vec::new();
+        loop {
+            let key = lines
+                .next()
+                .and_then(|line| line.strip_prefix("    \""))
+                .and_then(|line| line.strip_suffix("\": {"))
+                .ok_or("expected literal")?;
+            let literal = decode_key(key)?;
+            let id = format!("{name}/{}", cases.len() + 1);
+            let (tag, expected) = match lines.next() {
+                Some("      \"ast\": {") => ("ast", Expected::Ast),
+                Some("      \"error\": {") => ("error", Expected::Error),
+                _ => return Err("expected ast or error".into()),
+            };
+            let mut hex = String::new();
+            for unit in literal.encode_utf16() {
+                write!(hex, "{unit:04x}")?;
+            }
+            // In regexpp's src/validator.ts, strict disables Annex B extensions.
+            // Record both options for review against conflicts.tsv. jillclimb
+            // always uses the current grammar with Annex B enabled.
+            let detail =
+                format!("ecmaVersion={edition} strict={strict} expected={tag} utf16be={hex}");
+            cases.push((
+                id,
+                Self {
+                    literal,
+                    expected,
+                    detail,
+                },
+            ));
+            if lines.find(|line| !line.starts_with("        ")) != Some("      }") {
+                return Err("invalid pattern record".into());
+            }
+            match lines.next() {
+                Some("    },") => (),
+                Some("    }") => break,
+                _ => return Err("invalid pattern separator".into()),
+            }
+        }
+        if !lines.eq(["  }", "}"]) {
+            return Err("unexpected fixture trailer".into());
+        }
+        Ok(cases)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Expected {
+    Ast,
+    Error,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum Reading {
+    Literal,
+    Syntax(usize),
+}
+
+// The fixtures are individually pinned, pretty-printed JSON. Read the record
+// boundaries and discriminants, leaving the nested regexpp AST opaque.
+fn decode_key(encoded: &str) -> Result<String> {
+    let mut key = String::new();
+    let mut chars = encoded.chars();
+    while let Some(character) = chars.next() {
+        let decoded = match character {
+            '"' | '\0'..='\u{1f}' => return Err("invalid fixture key".into()),
+            '\\' => match chars.next() {
+                Some('\\') => '\\',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('u') => {
+                    let mut code = 0;
+                    for _ in 0..4 {
+                        let digit = chars.next().ok_or("truncated Unicode escape")?;
+                        code = code * 16 + digit.to_digit(16).ok_or("invalid Unicode escape")?;
+                    }
+                    char::from_u32(code).ok_or("non-scalar fixture key")?
+                }
+                _ => return Err("unexpected fixture key escape".into()),
+            },
+            other => other,
+        };
+        key.push(decoded);
+    }
+    Ok(key)
+}
+
+fn observe(subject: &Subject, literal: &str) -> std::result::Result<Reading, Outcome> {
+    // Even an empty input or line comment must fill the expression position.
+    let source = format!(include_str!("cases/literal.js.in"), literal = literal);
+    let parsed = match subject.parse(&source, CompileOptions::default()) {
+        Ok(tree) => {
+            let Some(nodes) = tree.nodes() else {
+                return Err(Outcome::Infrastructure("missing parse tree".into()));
+            };
+            let [token, group, statement, script] = nodes else {
+                return Err(Outcome::Ambiguous("unexpected parse tree".into()));
+            };
+            if script.kind != Kind::Script
+                || statement.kind != Kind::ExpressionStatement
+                || group.kind != Kind::Group
+                || token.kind != Kind::RegExp
+                || token.token.start != 2
+                || token.token.text(&source) != Some(literal)
+            {
+                return Err(Outcome::Ambiguous(
+                    "expected one complete RegExp literal".into(),
+                ));
+            }
+            Reading::Literal
+        }
+        Err(Error::Syntax(offset)) => Reading::Syntax(offset),
+        Err(error) => return Err(error.into()),
+    };
+    let compiled = match subject.compile(&source, CompileOptions::default()) {
+        Ok(_) => Reading::Literal,
+        Err(Error::Syntax(offset)) => Reading::Syntax(offset),
+        Err(error) => return Err(error.into()),
+    };
+    // Both entry points must report the same byte offset in the wrapper.
+    if compiled != parsed {
+        return Err(Outcome::Ambiguous(format!(
+            "parse={parsed:?} compile={compiled:?}"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn verdict(expected: Expected, reading: Reading, missing: Option<&str>) -> Outcome {
+    let detail = format!("actual={reading:?}");
+    match (expected, reading) {
+        (Expected::Ast, Reading::Literal) => Outcome::Pass(detail),
+        (Expected::Error, Reading::Syntax(_)) => match missing {
+            None => Outcome::Pass(detail),
+            Some(reason) => Outcome::Unsupported(format!("{detail} {reason}")),
+        },
+        (Expected::Ast, Reading::Syntax(_)) | (Expected::Error, Reading::Literal) => {
+            Outcome::Mismatch(detail)
+        }
+    }
+}
+
+/// A syntax rejection earns no credit without evidence of modern grammar support.
+#[test]
+fn profile() -> Result<()> {
+    let cases =
+        Case::inventory(&jillclimb_observations::upstream()?.join("test/fixtures/parser/literal"))?;
+    let subject = Subject::new()?;
+    let mut missing = None;
+    for probe in [
+        "/./dgimsuy",
+        include_str!("cases/profile.raw.js"),
+        include_str!("cases/profile_2.raw.js"),
+        include_str!("cases/profile_3.raw.js"),
+        include_str!("cases/profile_4.raw.js"),
+        include_str!("cases/profile_5.raw.js"),
+        include_str!("cases/profile_6.raw.js"),
+    ] {
+        let observed = observe(&subject, probe);
+        if observed != Ok(Reading::Literal) {
+            missing = Some(format!("positive control {probe:?} observed {observed:?}"));
+            break;
+        }
+    }
+    jillclimb_observations::run(cases, |case| {
+        let outcome = match observe(&subject, &case.literal) {
+            Ok(reading) => verdict(case.expected, reading, missing.as_deref()),
+            Err(failure) => failure,
+        };
+        outcome.with_detail(&case.detail)
+    })
+}
+
+/// Keys retain raw line separators, escaped controls, astral text and doubled slashes.
+#[test]
+fn projection_preserves_spelling() -> Result<()> {
+    assert_eq!(decode_key(r"/\\u0041\u001f\r\n/")?, "/\\u0041\u{1f}\r\n/");
+    assert_eq!(decode_key("/\u{2028}🦋\u{2029}/")?, "/\u{2028}🦋\u{2029}/");
+    for invalid in [r"\u0", r"\uxxxx", r"\uD800", r"\q", "\\"] {
+        decode_key(invalid).unwrap_err();
+    }
+    Ok(())
+}
+
+/// Apparent successes from comments, other expressions and invalid flags are rejected.
+#[test]
+fn requires_a_complete_literal() -> Result<()> {
+    let subject = Subject::new()?;
+    assert_eq!(
+        observe(
+            &subject,
+            include_str!("cases/requires_a_complete_literal.raw.js")
+        ),
+        Ok(Reading::Literal)
+    );
+    for invalid in [
+        "",
+        include_str!("cases/requires_a_complete_literal_2.raw.js"),
+        include_str!("cases/requires_a_complete_literal_3.raw.js"),
+        include_str!("cases/requires_a_complete_literal_4.raw.js"),
+        include_str!("cases/requires_a_complete_literal_5.raw.js"),
+    ] {
+        assert!(matches!(observe(&subject, invalid), Ok(Reading::Syntax(_))));
+    }
+    for other in [
+        include_str!("cases/requires_a_complete_literal_6.raw.js"),
+        include_str!("cases/requires_a_complete_literal_7.raw.js"),
+        include_str!("cases/requires_a_complete_literal_8.raw.js"),
+    ] {
+        assert!(matches!(
+            observe(&subject, other),
+            Err(Outcome::Ambiguous(_))
+        ));
+    }
+    Ok(())
+}
+
+/// Flipped expectations and unsupported negative matches never pass.
+#[test]
+fn rejects_false_matches() {
+    assert!(matches!(
+        verdict(Expected::Ast, Reading::Syntax(2), None),
+        Outcome::Mismatch(_)
+    ));
+    assert!(matches!(
+        verdict(Expected::Error, Reading::Literal, None),
+        Outcome::Mismatch(_)
+    ));
+    assert!(matches!(
+        verdict(Expected::Error, Reading::Syntax(2), Some("missing")),
+        Outcome::Unsupported(_)
+    ));
+}

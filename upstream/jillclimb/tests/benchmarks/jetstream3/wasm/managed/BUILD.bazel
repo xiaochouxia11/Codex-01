@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "host_binary")
+
+host_binary(
+    name = "managed",
+    testonly = True,
+    src = "generate.rs",
+    compile_data = [
+        "generate_cases/load_module.js.in",
+        "generate_cases/preload.js.in",
+        "generate_cases/run.js.in",
+        "shell.js",
+    ],
+    tags = ["manual"],
+    visibility = ["//tests/benchmarks/jetstream3/wasm/jetstream_wasm_cases:__pkg__"],
+    deps = [
+        "//tests/benchmarks/benchmark_inputs",
+        "@crates//serde",
+        "@crates//serde_json",
+    ],
+)

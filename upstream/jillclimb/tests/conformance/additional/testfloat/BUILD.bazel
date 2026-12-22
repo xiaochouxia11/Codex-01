@@ -1,0 +1,35 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+# Freeze the output of //build/testfloat:regenerate with gzip -n -9.
+# Normal and strict runs have no dependency on the native reference tools.
+genrule(
+    name = "vectors",
+    testonly = True,
+    srcs = [
+        "vendor/berkeley/NOTICE",
+        "vendor/berkeley/level1.txt.gz",
+        "@additional_testfloat//:COPYING.txt",
+        "@additional_testfloat_extra//:COPYING.txt",
+    ],
+    outs = ["level1.txt"],
+    cmd = """
+        {
+            cat $(location @additional_testfloat//:COPYING.txt) $(location @additional_testfloat_extra//:COPYING.txt)
+            echo 'jillclimb uses the generated vectors only. See //build/testfloat:regenerate.'
+        } | cmp - $(location vendor/berkeley/NOTICE)
+        gzip -dc $(location vendor/berkeley/level1.txt.gz) > $@
+    """,
+    visibility = ["//build/testfloat:__pkg__"],
+)
+
+additional_suite(
+    name = "testfloat",
+    src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
+    count = 139392,
+    fixtures = "@additional_testfloat",
+    known_failures = [],
+    paths = {"VECTORS": ":vectors"},
+    shards = 3,
+    title = "Berkeley TestFloat",
+)

@@ -1,0 +1,8 @@
+load("//tests/benchmarks:defs.bzl", "upstream_suite")
+
+upstream_suite(
+    name = "boa",
+    size = "large",
+    cases = "//tests/benchmarks/boa/boa_cases",
+    repository = "@benchmark_boa",
+)

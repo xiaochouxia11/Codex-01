@@ -1,0 +1,25 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "bytecode_test",
+    src = "bytecode_test.rs",
+    compile_data = glob(["bytecode_cases/*.js"]),
+    deps = [
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/bytecode/records",
+        "//jillclimb/runtime/policy",
+    ],
+)
+
+host_test(
+    name = "verification_provider_test",
+    src = "verification_provider.rs",
+    deps = [
+        "//jillclimb/runtime/bytecode/errors",
+        "//jillclimb/runtime/bytecode/flow",
+        "//jillclimb/runtime/bytecode/records",
+        "//jillclimb/runtime/bytecode/sections",
+        "//jillclimb/runtime/bytecode/validation",
+        "//jillclimb/runtime/policy",
+    ],
+)

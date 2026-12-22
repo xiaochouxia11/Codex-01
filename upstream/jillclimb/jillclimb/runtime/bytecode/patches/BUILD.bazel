@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "patches",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/compiler/default_export:__pkg__",
+        "//jillclimb/compiler/json_module:__pkg__",
+        "//jillclimb/compiler/lower_core:__pkg__",
+        "//jillclimb/compiler/text_module:__pkg__",
+        "//jillclimb/runtime/bytecode:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/bytecode/records",
+        "//jillclimb/runtime/policy",
+    ],
+)

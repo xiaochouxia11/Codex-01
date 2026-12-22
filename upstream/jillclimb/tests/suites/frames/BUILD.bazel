@@ -1,0 +1,42 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "frames_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/frames",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/registers",
+        "//jillclimb/runtime/value",
+    ],
+)
+
+host_test(
+    name = "providers",
+    src = "providers.rs",
+    compile_data = glob([
+        "providers_cases/*.js",
+        "providers_cases/*.js.in",
+    ]),
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/frames",
+        "//jillclimb/runtime/suspension",
+        "//tests/conformance/host",
+        "//tests/suites/frames/register_provider",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "resume_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/frames",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/registers",
+        "//jillclimb/runtime/value",
+    ],
+)

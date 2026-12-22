@@ -1,0 +1,67 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+compile_fail_test(
+    name = "derive_test",
+    src = "derive.rs",
+    deps = [
+        "//build/snapshot_derive",
+        "//jillclimb/runtime/snapshot",
+    ],
+)
+
+host_test(
+    name = "snapshot_test",
+    src = "test.rs",
+    proc_macro_deps = ["//build/snapshot_derive"],
+    deps = [
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/value",
+    ],
+)
+
+host_test(
+    name = "temporal_iterator_record_test",
+    src = "records.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/builtins/iterator_state",
+        "//jillclimb/runtime/builtins/temporal_record",
+        "//jillclimb/runtime/snapshot",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "jobs",
+    src = "jobs.rs",
+    compile_data = glob(["jobs_cases/*.js"]) + ["jobs.tsv"],
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "states",
+    src = "states.rs",
+    compile_data = glob(["states_cases/*.js"]) + ["states.tsv"],
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/host_roots",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/snapshot",
+    ],
+)

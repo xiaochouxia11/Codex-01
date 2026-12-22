@@ -1,0 +1,64 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "embedding_test",
+    src = "embedding_test.rs",
+    compile_data = glob(["embedding_cases/*.js"]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "json_builtin_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/builtins/json_builtin",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)
+
+host_test(
+    name = "callbacks_test",
+    src = "callbacks.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/json_builtin",
+        "//jillclimb/runtime/builtins/json_stringify",
+        "//jillclimb/runtime/builtins/json_work",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "json_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/builtins/json_builtin",
+        "//jillclimb/runtime/builtins/json_output",
+        "//jillclimb/runtime/builtins/json_revive",
+        "//jillclimb/runtime/builtins/json_stringify",
+        "//jillclimb/runtime/builtins/json_work",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

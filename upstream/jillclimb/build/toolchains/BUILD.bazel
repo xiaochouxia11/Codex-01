@@ -1,0 +1,85 @@
+load("@rules_license//rules:license.bzl", "license")
+load("@rules_license//rules:license_kind.bzl", "license_kind")
+load("//build:inventory.bzl", "rust_inventory")
+load(":check_sysroot.bzl", "check_sysroot")
+load(":coverage.bzl", "coverage_tools", "profiler_metadata")
+load(":toolchains.bzl", "licensed_std", "toolchains")
+
+toolchains(
+    branch_version = "nightly/2026-07-01",
+    version = "1.98.1",
+)
+
+# The source-built sysroot omits the license files above its crate roots.
+licensed_std(
+    name = "wasm_std",
+    package_metadata = [
+        ":builtins_license",
+        ":rust_license",
+        ":unicode_license",
+    ],
+    rust_std = ":full_rust_std",
+    tags = ["manual"],
+)
+
+# rules_license provides individual licenses, not exceptions.
+license_kind(name = "Apache-2.0 WITH LLVM-exception")
+
+license(
+    name = "builtins_license",
+    package_name = "Rust compiler-builtins",
+    license_kinds = [
+        "@rules_license//licenses/spdx:MIT",
+        ":Apache-2.0 WITH LLVM-exception",
+    ],
+    license_text = "@rust_notices//:library/compiler-builtins/LICENSE.txt",
+)
+
+license(
+    name = "rust_license",
+    package_name = "Rust standard library",
+    license_kind = "@rules_license//licenses/spdx:MIT",
+    license_text = "@rust_notices//:LICENSE-MIT",
+)
+
+license(
+    name = "unicode_license",
+    package_name = "Rust Unicode data",
+    license_kind = "@rules_license//licenses/spdx:Unicode-3.0",
+    license_text = "@rust_notices//:LICENSES/Unicode-3.0.txt",
+)
+
+check_sysroot(
+    name = "verify",
+    branch_llvm = select({
+        "//build:branch_coverage": "@coverage_llvm//:tools",
+        "//conditions:default": None,
+    }),
+    profiler = select({
+        "//build:source_coverage": ":profiler_metadata",
+        "//conditions:default": None,
+    }),
+    tags = ["manual"],
+    target_compatible_with = ["//build:core_only"],
+    visibility = ["//visibility:public"],
+)
+
+profiler_metadata(
+    name = "profiler_metadata",
+    std = ":selected_std",
+    tags = ["manual"],
+    target_compatible_with = ["//build:core_only"],
+    visibility = ["//visibility:public"],
+)
+
+coverage_tools(
+    name = "coverage_tools",
+    branch_llvm = select({
+        "//build:branch_coverage": "@coverage_llvm//:tools",
+        "//conditions:default": None,
+    }),
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+rust_inventory()

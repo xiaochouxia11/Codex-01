@@ -1,0 +1,116 @@
+crate_inputs = use_repo_rule("//build:crate_inputs.bzl", "crate_inputs")
+
+crate_inputs(name = "crate_inputs")
+
+crate = use_extension("@rules_rs//rs:extensions.bzl", "crate")
+
+# The Rust port credits the original implementation in src/lib.rs, not LICENSE-MIT.
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "zmij_original",
+    files = {"LICENSE": "a69b36adb8d116376bcd580772fa45f08fffecc17833cb9822532f4e4f5ec372"},
+    project = "vitaut/zmij",
+    revision = "26b4aae7771c52314465d747a635ad8c9dab1272",
+)
+
+# rules_rs owns package_metadata. The license provider carries no runtime files.
+crate.annotation(
+    crate = "zmij",
+    data = ["//build:zmij_license"],
+)
+
+# Core hex escapes permit only a single underscore between digits.
+crate.annotation(
+    crate = "wast",
+    patches = ["//tests/conformance/wasm:vendor/wast/hex-escape.patch"],
+    visibility = [
+        "//tests/conformance/wasm:__pkg__",
+        "//tests/suites/wasm_host:__pkg__",
+    ],
+)
+
+# The independent validator belongs only in the differential test.
+crate.annotation(
+    crate = "wasmparser",
+    visibility = ["//tests/suites/wasm_module:__pkg__"],
+)
+crate.annotation(
+    crate = "base16ct",
+    visibility = [
+        "//tests/benchmarks/code_mode/cases:__pkg__",
+        "//tests/benchmarks/code_mode/workload:__pkg__",
+        "//tests/conformance/additional/duktape:__pkg__",
+        "//tests/conformance/additional/uca:__pkg__",
+        "//tests/suites/compatibility/fixture_text:__pkg__",
+    ],
+)
+crate.annotation(
+    crate = "base64",
+    visibility = ["//tests/benchmarks/code_mode/cases:__pkg__"],
+)
+crate.annotation(
+    crate = "divan",
+    visibility = ["//tests/benchmarks:__subpackages__"],
+)
+crate.annotation(
+    crate = "miniz_oxide",
+    visibility = ["//tests/benchmarks/benchmark_inputs:__pkg__"],
+)
+crate.annotation(
+    crate = "rand_mt",
+    visibility = ["//tests/benchmarks/code_mode/cases:__pkg__"],
+)
+crate.annotation(
+    crate = "serde",
+    visibility = [
+        "//tests/benchmarks/benchmark_plan:__pkg__",
+        "//tests/benchmarks/code_mode/cases:__pkg__",
+        "//tests/benchmarks/jetstream3:__subpackages__",
+    ],
+)
+crate.annotation(
+    crate = "serde_json",
+    visibility = [
+        "//bin/web:__pkg__",
+        "//tests/benchmarks/benchmark_plan:__pkg__",
+        "//tests/benchmarks/code_mode:__subpackages__",
+        "//tests/benchmarks/jetstream3:__subpackages__",
+        "//tests/conformance/report:__subpackages__",
+    ],
+)
+crate.annotation(
+    crate = "sha2",
+    visibility = [
+        "//tests/benchmarks/benchmark_plan:__pkg__",
+        "//tests/benchmarks/code_mode/cases:__pkg__",
+        "//tests/benchmarks/code_mode/workload:__pkg__",
+        "//tests/conformance/additional/duktape:__pkg__",
+        "//tests/conformance/additional/uca:__pkg__",
+        "//tests/suites/compatibility/fixture_text:__pkg__",
+    ],
+)
+crate.annotation(
+    crate = "spdx",
+    visibility = ["//build/web:__pkg__"],
+)
+crate.annotation(
+    crate = "wasm-bindgen",
+    visibility = ["//bin/web:__pkg__"],
+)
+crate.from_cargo(
+    name = "crates",
+    allow_git_cli = False,
+    cargo_lock = "//build:Cargo.lock",
+    cargo_toml = "@crate_inputs//:Cargo.toml",
+    incompatible_no_root_alias_targets = True,
+    incompatible_no_root_crate_data = True,
+    platform_triples = [
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "wasm64-unknown-unknown",
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+    ],
+)
+use_repo(crate, "crates")

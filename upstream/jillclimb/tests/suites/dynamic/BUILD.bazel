@@ -1,0 +1,68 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "dynamic_test",
+    size = "small",
+    src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
+    deps = [
+        "//jillclimb",
+        "//jillclimb/compiler/parser",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/dynamic",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//tests/conformance/host",
+        "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "permissions_test",
+    src = "permissions.rs",
+    deps = [
+        "//jillclimb/runtime/bytecode/image_storage",
+        "//jillclimb/runtime/compile_permission",
+        "//jillclimb/runtime/dynamic/guest_source",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/realm_permission",
+    ],
+)
+
+host_test(
+    name = "source_client_test",
+    size = "small",
+    src = "source_client.rs",
+    deps = [
+        "//jillclimb/runtime/dynamic/guest_source",
+        "//jillclimb/runtime/policy",
+    ],
+)
+
+host_test(
+    name = "sources_test",
+    size = "small",
+    src = "sources.rs",
+    compile_data = glob([
+        "sources_cases/*.js",
+        "sources_cases/*.js.in",
+    ]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "entry_test",
+    src = "entry.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/dynamic",
+        "//jillclimb/runtime/policy",
+    ],
+)

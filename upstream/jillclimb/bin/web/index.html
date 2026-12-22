@@ -1,0 +1,712 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="img-src blob:; media-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>jillclimb · Time-travel JavaScript console</title>
+  <meta name="description" content="Run JavaScript in jillclimb, build an interactive window and rewind both the UI and the code behind it.">
+  <link rel="stylesheet" href="./style.css?v=BUILD">
+  <link rel="stylesheet" href="./workspace-tabs.css?v=BUILD">
+  <link rel="stylesheet" href="./branch-map.css?v=BUILD">
+  <link rel="stylesheet" href="./branch-windows.css?v=BUILD">
+  <link rel="stylesheet" href="./function-source.css?v=BUILD">
+  <script type="module" src="./ui.js?v=BUILD"></script>
+</head>
+<body>
+  <header>
+    <svg class="mark" viewBox="0 0 48 40" aria-hidden="true">
+      <path d="M2 36 16 14l5 8L32 6l15 30H2Z" fill="currentColor"/>
+      <path d="m9 36 7-12 3 5 12-16-5 13 3 1-8 9Z" fill="var(--surface)"/>
+      <path d="M31 9V1h11l-3 3 3 3h-9v2Z" fill="currentColor"/>
+    </svg>
+    <div class="identity">
+      <h1>jillclimb</h1>
+    </div>
+    <nav id="workspaces" aria-label="Show REPL">
+      <button id="branch-toggle" aria-label="Branches" disabled aria-controls="timeline" aria-expanded="false"
+              title="Open branch pane">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="2" y="3" width="20" height="18" rx="2"/>
+          <path class="pane-fill" d="M3 4h6v16H3zM9 4v16"/>
+          <path class="pane-arrow" d="m14 9 3 3-3 3"/>
+        </svg>
+        Branches
+      </button>
+      <button id="workspace-main" disabled title="Show Main where you left it" aria-controls="window">Main</button>
+      <div id="fork-list">
+        <button hidden id="fork-list-toggle" aria-expanded="false" aria-controls="workspace-tabs">Forks</button>
+        <div id="workspace-tabs"></div>
+      </div>
+      <button id="workspace-tiles" hidden aria-controls="saved-windows">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="18" rx="2"/><path d="M11 3v18m0-9h11"/></svg>
+        <span>Tiles</span>
+      </button>
+    </nav>
+    <button id="theme" class="icon" aria-label="Switch to dark mode" title="Switch to dark mode">
+      <svg class="moon" viewBox="0 0 24 24"><path d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"/></svg>
+      <svg class="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+    </button>
+    <button id="reset" aria-label="Reset" disabled title="Reset to the example">
+      <svg viewBox="0 0 24 24"><path d="M3 5v6h6M3 11a9 9 0 1 1 2 7"/></svg>
+      <span>Reset</span>
+    </button>
+  </header>
+
+  <div id="scrim"></div>
+  <main>
+    <div class="checkpoint-bar" id="checkpoint-bar">
+      <div class="transport" role="group" aria-label="Checkpoint controls">
+        <span class="checkpoint"><strong id="position">–</strong> / <span id="total">–</span></span>
+        <button id="back" disabled title="Previous checkpoint" aria-label="Previous checkpoint">
+          <svg viewBox="0 0 24 24"><path d="M5 5v14M19 5 9 12l10 7Z"/></svg>
+        </button>
+        <div class="step-scrubber">
+          <input id="scrub" disabled type="range" min="0" max="0" value="0"
+                 aria-label="Branch checkpoint">
+          <span id="scrub-tip" hidden dir="auto"></span>
+        </div>
+        <button id="next" disabled title="Next checkpoint" aria-label="Next checkpoint">
+          <svg viewBox="0 0 24 24"><path d="M19 5v14M5 5l10 7-10 7Z"/></svg>
+        </button>
+        <button id="local-latest" hidden title="Go to the latest step in this REPL">Latest</button>
+        <button id="fork-here" aria-label="Fork in new pane" disabled aria-controls="saved-windows"
+                title="Open a second pane to try a new input from this checkpoint">
+          Fork<span> in new pane</span>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 4v16m3-8h6m-3-3v6"/></svg>
+        </button>
+      </div>
+      <span id="checkpoint-caption" aria-live="polite"></span>
+      <div class="window-bar">
+        <h2>
+          <button id="window-toggle" aria-label="Preview" aria-controls="stage" aria-expanded="true">
+            <span>Preview</span>
+            <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+        </h2>
+        <button id="edit-jsx" hidden aria-controls="input" title="Load the latest JSX on this branch into the editor">Edit JSX</button>
+      </div>
+    </div>
+
+    <nav id="timeline" aria-label="Branches" hidden>
+      <div class="map-bar">
+        <h2 id="map-title">Branches</h2>
+        <button id="all-branches" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>All branches
+        </button>
+        <button id="all-steps" title="View checkpoints across all branches">All steps</button>
+      </div>
+      <div id="branch-overview"></div>
+      <section id="branch-details" hidden>
+        <div id="branch-map"></div>
+        <button id="compare-step" hidden aria-controls="comparison" aria-expanded="false">
+          <span class="map-chevron" aria-hidden="true"></span>Compare
+        </button>
+        <div id="comparison" hidden></div>
+      </section>
+    </nav>
+
+    <section id="saved-windows" hidden tabindex="-1" aria-labelledby="saved-title">
+      <div class="saved-bar">
+        <h2 id="saved-title">Saved panes</h2>
+        <label><input type="checkbox" id="scrub-together"> Link sliders</label>
+        <div class="window-cursors">
+          <button id="first-difference"><span>First difference</span></button>
+          <button id="branch-tips">All latest</button>
+        </div>
+      </div>
+      <div id="window-frames"></div>
+      <template id="branch-repl">
+        <figure class="saved-window">
+          <figcaption>
+            <strong class="pair-name"></strong>
+            <span class="frame-point"></span>
+            <div class="frame-history">
+              <output class="frame-difference" hidden><bdi></bdi> <code></code></output>
+              <button class="pane-prev" disabled>
+                <svg viewBox="0 0 24 24"><path d="M5 5v14M19 5 9 12l10 7Z"/></svg>
+              </button>
+              <input type="range" min="1">
+              <button class="pane-next" disabled>
+                <svg viewBox="0 0 24 24"><path d="M19 5v14M5 5l10 7-10 7Z"/></svg>
+              </button>
+              <button class="pane-latest" hidden>Latest</button>
+              <span class="draft-hint">First input saves this fork</span>
+            </div>
+            <button class="pane-fork">
+              Fork<span> in new pane</span>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 4v16m3-8h6m-3-3v6"/></svg>
+            </button>
+            <button hidden class="discard-draft" title="Discard draft fork" aria-label="Discard draft fork">Discard</button>
+            <button class="icon expand-frame">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path class="out" d="M14 4h6v6m0-6-6 6M10 20H4v-6m0 6 6-6"/>
+                <path class="in" d="M20 10h-6V4m0 6 6-6M4 14h6v6m0-6-6 6"/>
+              </svg>
+            </button>
+          </figcaption>
+          <div class="session-footer">
+            <div class="session-tabs" role="tablist" aria-label="REPL view">
+              <button role="tab" aria-selected="true">UI</button>
+              <button role="tab" aria-selected="false" tabindex="-1">Console</button>
+              <button role="tab" aria-selected="false" tabindex="-1">Variables</button>
+            </div>
+            <div class="session-note">
+              <span role="status"></span>
+              <button class="stop" hidden>Stop</button>
+            </div>
+          </div>
+          <div class="frame-viewport" role="tabpanel">
+            <div class="session-stage" role="region" tabindex="0"></div>
+          </div>
+          <div class="session-console" role="tabpanel" hidden>
+            <div class="session-log" role="log" tabindex="0"></div>
+            <form class="session-prompt">
+              <textarea rows="2" placeholder="JavaScript or JSX…" spellcheck="false"
+                        autocapitalize="off" autocomplete="off" title="Enter to run · Shift+Enter for a new line"></textarea>
+              <button type="submit">Run</button>
+            </form>
+          </div>
+          <div class="session-vars" role="tabpanel" tabindex="0" hidden></div>
+        </figure>
+      </template>
+    </section>
+
+    <section id="window" aria-labelledby="window-toggle">
+      <div id="stage" class="session-stage" role="region" aria-label="Branch UI" tabindex="0" aria-live="polite"></div>
+      <div id="split" role="separator" tabindex="0" aria-label="Window height"
+           aria-controls="window" aria-valuenow="72" aria-valuemin="20" aria-valuemax="80"
+           title="Drag or use ↑ and ↓ to resize · Double-click to reset"></div>
+    </section>
+
+    <div class="console-bar bar">
+      <h2><svg viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9 0h7"/></svg>Console</h2>
+      <div id="views" class="session-tabs" role="group" aria-label="Branch view">
+        <button aria-controls="console" aria-pressed="true">Console</button>
+        <button aria-controls="inspector" aria-pressed="false">Variables</button>
+      </div>
+      <button id="window-help" aria-haspopup="dialog" aria-controls="window-api" aria-label="Window API">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6C9 4 6 4 3 5v14c3-1 6-1 9 1 3-2 6-2 9-1V5c-3-1-6-1-9 1v14"/></svg>
+        <span><span class="api-label">Window </span>API</span>
+      </button>
+      <button id="shortcuts" title="Keyboard shortcuts" aria-haspopup="dialog" aria-controls="keys">
+        <svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.1m4 0h.1m4 0h.1m4 0h.1M6 12h.1m4 0h.1m4 0h.1m4 0h.1M9 15h6"/></svg>
+        Shortcuts
+      </button>
+    </div>
+    <section id="console" aria-label="Console">
+      <section id="log" class="session-log" tabindex="0" aria-label="Console history">
+        <noscript>Enable JavaScript to run this demo.</noscript>
+      </section>
+      <div class="composer">
+        <form class="session-prompt">
+          <svg viewBox="0 0 24 24"><path d="m8 5 7 7-7 7"/></svg>
+          <textarea id="input" rows="1" disabled aria-label="JavaScript input"
+                    placeholder="JavaScript or JSX…" spellcheck="false" autocapitalize="off"
+                    autocomplete="off" title="Enter to run · Shift+Enter for a new line"></textarea>
+          <button id="run" disabled>
+            <svg viewBox="0 0 20 20"><path d="M5 3v14l12-7Z"/></svg>
+            <span>Run</span>
+          </button>
+        </form>
+        <div id="hint" aria-live="polite"></div>
+        <div id="rejections" role="status" hidden>unhandled promise rejection at this checkpoint</div>
+      </div>
+    </section>
+
+    <aside id="inspector" aria-label="Inspector">
+      <div id="inspector-split" role="separator" tabindex="0" aria-label="Variables width"
+           aria-orientation="vertical" aria-controls="inspector" aria-valuenow="275" aria-valuemin="240"
+           title="Drag or use ← and → to resize · Double-click to reset"></div>
+      <div class="bar">
+        <h2><svg viewBox="0 0 24 24"><path d="M9 3H8q-3 0-3 3v3q0 3-3 3 3 0 3 3v3q0 3 3 3h1m6-18h1q3 0 3 3v3q0 3 3 3-3 0-3 3v3q0 3-3 3h-1"/></svg>Variables <span id="count"></span></h2>
+        <span class="scope">Global scope</span>
+      </div>
+      <section id="variables" class="session-vars" tabindex="0" aria-label="Global variables"></section>
+      <details id="runtime">
+        <summary>Fuel &amp; memory</summary>
+        <div class="metrics">
+          <div id="fuel" title="Total execution fuel spent at this checkpoint">
+            Total fuel <strong>–</strong><svg viewBox="0 0 160 42" preserveAspectRatio="none" aria-hidden="true"></svg>
+          </div>
+          <div id="memory" title="Live guest memory reserved at this checkpoint">
+            Memory <strong>–</strong><svg viewBox="0 0 160 42" preserveAspectRatio="none" aria-hidden="true"></svg>
+          </div>
+        </div>
+      </details>
+    </aside>
+  </main>
+
+  <footer class="project-footer">
+    <div id="status" role="status">Loading…</div>
+    <nav aria-label="Project links">
+      <button id="about-demo" aria-haspopup="dialog" aria-label="About this demo">About</button>
+      <a id="compare-link" href="#compare" aria-haspopup="dialog">Engine comparison</a>
+      <a id="conformance-link" href="#conformance" aria-haspopup="dialog">Conformance</a>
+      <a id="licenses" href="./NOTICES.txt?v=BUILD" aria-haspopup="dialog">Licenses</a>
+      <a href="https://github.com/openai/jillclimb" target="_blank" rel="noopener noreferrer"
+         aria-label="GitHub repository for jillclimb (opens in a new tab)">GitHub</a>
+    </nav>
+  </footer>
+
+  <dialog id="intro" aria-labelledby="intro-title" aria-describedby="intro-summary intro-rewind intro-try intro-example">
+    <h2 id="intro-title">A REPL you can rewind</h2>
+    <p id="intro-summary">This tab runs jillclimb’s JavaScript engine, compiled from Rust to WebAssembly. Its custom React renderer draws this scene from JSX.</p>
+    <p id="intro-rewind">Each command or move saves a snapshot of the engine’s state. Rewinding restores the climber and <code>altitude</code> together without rerunning the component.</p>
+    <h3 id="intro-try">Try making a fork</h3>
+    <p id="intro-example">Climb twice, rewind one step with the top slider, then descend. See both paths in <strong>Branches</strong>, just left of Main.</p>
+    <form method="dialog">
+      <button autofocus>Got it</button>
+    </form>
+  </dialog>
+
+  <template id="function-source">
+    <dialog class="function-source">
+      <header>
+        <div class="source-identity"><h2></h2><span></span></div>
+        <button class="source-copy" aria-label="Copy source"><span role="status">Copy</span></button>
+        <button class="source-close icon" aria-label="Close source" title="Close source" autofocus>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+      <div class="source-body"><pre role="region" aria-label="Function source" tabindex="0"></pre></div>
+    </dialog>
+  </template>
+
+  <dialog aria-labelledby="confirm">
+    <p id="confirm"></p>
+    <form method="dialog">
+      <button value="cancel" autofocus>Cancel</button>
+      <button id="discard" value="discard"></button>
+    </form>
+  </dialog>
+
+  <dialog id="keys" aria-labelledby="keys-title">
+    <h2 id="keys-title">Keyboard shortcuts</h2>
+    <dl>
+      <div><dt>Run JavaScript</dt><dd><kbd>Enter</kbd></dd></div>
+      <div><dt>Insert a new line</dt><dd><kbd>Shift</kbd> <kbd>Enter</kbd></dd></div>
+      <div><dt>Recall a command from the first or last input line</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd></div>
+      <div><dt>Step through the timeline with the slider focused</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div>
+      <div><dt>Browse rows in the branch map</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd></div>
+      <div><dt>Follow a parent, or open a branch or child step</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div>
+      <div><dt>Inspect a branch, restore a checkpoint or toggle a range</dt><dd><kbd>Enter</kbd></dd></div>
+      <div><dt>Return to all branches, then close the pane</dt><dd><kbd>Esc</kbd></dd></div>
+    </dl>
+    <form method="dialog"><button autofocus>Close</button></form>
+  </dialog>
+
+  <dialog id="window-api" aria-labelledby="api-title">
+    <form method="dialog">
+      <h2 id="api-title">Window API</h2>
+      <button autofocus>Close</button>
+    </form>
+    <p>For an empty REPL, rewind to step 01. Your first input starts a fork, so you can
+      return to the climb at any time.</p>
+    <p>Run <code>&lt;h1&gt;Hello&lt;/h1&gt;</code> to draw your first window.
+      Use HTML tags and React style objects. End with a JSX expression or call
+      <code>ui.render(jsx)</code>. Clear the view with <code>ui.render(null)</code>.</p>
+    <p>The pane stays fixed as you scroll. Content outside its bounds is clipped.
+      For a scrollable list, give it <code>style={{ height: "100%", overflowY: "auto" }}</code>.</p>
+    <p>Use <code>cqw</code> and <code>cqh</code> to size elements relative to the pane.</p>
+    <p>Clicks run nested <code>onClick</code> handlers from the inside out in one checkpoint.
+      Use <code>event.stopPropagation()</code> to stop there. Capture handlers aren’t supported.</p>
+    <p>Inputs, text areas and selects save edits on change, even without a handler.
+      Text commits when you leave the field. If you supply <code>value</code> or
+      <code>checked</code>, update it in <code>onChange</code> from <code>event.target.value</code>
+      or <code>event.target.checked</code>. Use one handler per control.
+      <code>defaultValue</code> and <code>defaultChecked</code> aren’t supported.</p>
+    <p>jillclimb saves the rendered elements, hooks and handlers. Rewinding doesn’t rerun
+      components or effects. The guest has no browser DOM, raw HTML or external resources.</p>
+    <p>The starter also uses <code>&lt;row&gt;</code>, <code>&lt;column&gt;</code>,
+      <code>&lt;title&gt;</code> and <code>&lt;trail value={40} /&gt;</code>.</p>
+    <p>The <a href="./trail.js?v=BUILD" target="_blank" rel="noopener">trail renderer</a>
+      loads each image when a trail first uses it. <code>Climb</code> names both files.
+      <a href="./ascent.webp?v=BUILD" target="_blank" rel="noopener">ascent.webp</a> is the mountain painting.
+      <a href="./climber.webp?v=BUILD" target="_blank" rel="noopener">climber.webp</a> contains the three poses.</p>
+    <p>In the Climb demo, run <code>&lt;Climb panorama={false} /&gt;</code> to see the route
+      without the painting, or <code>&lt;Climb climber={false} /&gt;</code> to hide the hiker.
+      Run <code>&lt;Climb /&gt;</code> to restore both at the same altitude.</p>
+  </dialog>
+
+  <dialog class="report" id="engines" aria-labelledby="engines-title">
+    <form method="dialog">
+      <div>
+        <h2 id="engines-title">Engine comparison</h2>
+        <small>As of <time datetime="2026-12-17T03:54Z">17 Dec 2026, 03:54 UTC</time></small>
+      </div>
+      <button autofocus>Close</button>
+    </form>
+    <div id="compare-views" role="group" aria-label="Comparison view">
+      <button id="runtime-view" aria-controls="compare-runtime" aria-pressed="true">Runtime</button>
+      <button id="embedding-view" aria-controls="compare-embedding" aria-pressed="false">Embedding</button>
+    </div>
+    <section class="report-scroll" id="compare-runtime" aria-labelledby="runtime-view" tabindex="0">
+      <p><strong>jillclimb</strong> lets a Rust host add fuel or memory to a paused script and resume it
+        without repeating host calls. Between turns, the host can save and restore pending promises,
+        queued jobs and spent fuel.</p>
+      <table aria-labelledby="engines-title runtime-view">
+        <thead>
+          <tr>
+            <th scope="col">Engine / version</th>
+            <th scope="col">Language / memory safety</th>
+            <th scope="col">JS execution</th>
+            <th scope="col">Fuel</th>
+            <th scope="col">Resume after fuel runs out?</th>
+            <th scope="col">Memory limit</th>
+            <th scope="col">Garbage collection</th>
+            <th scope="col">Save &amp; restore</th>
+            <th scope="col">Guest Wasm</th>
+            <th scope="col">Engine as Wasm</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">jillclimb<small>Commit <code>BUILD_COMMIT</code></small></th>
+            <td>Safe Rust<small><code>unsafe</code> forbidden in core</small></td>
+            <td>Interpreter<small>Registers</small></td>
+            <td>Yes<small>Instructions and built-ins</small></td>
+            <td>Yes<small>Host refills the budget</small></td>
+            <td>Live guest bytes<small>Refill on demand</small></td>
+            <td>Mark and compact<small>Automatic under memory pressure</small></td>
+            <td>Idle realm<small>Full collection before each save</small></td>
+            <td>Optional<small>willclimb</small></td>
+            <td>Yes<small>This demo</small></td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <a href="https://earendil-works.github.io/djs/" target="_blank" rel="noopener">djs</a>
+              <small><a href="https://github.com/earendil-works/djs/tree/v0.3.1" target="_blank" rel="noopener">0.3.1</a></small>
+            </th>
+            <td>
+              <a href="https://github.com/earendil-works/djs/blob/v0.3.1/crates/djs-core/src/lib.rs" target="_blank" rel="noopener">Rust, safe by default</a>
+              <small><a href="https://github.com/earendil-works/djs/blob/v0.3.1/crates/djs-wasm/Cargo.toml#L31-L33" target="_blank" rel="noopener"><code>unsafe</code> in shipped Wasm</a></small>
+            </td>
+            <td>Interpreter<small>Stack</small></td>
+            <td><a href="https://earendil-works.github.io/djs/limits.html" target="_blank" rel="noopener">Yes</a><small>Slices and total cap</small></td>
+            <td>No<small>Slices yield, total cap ends run</small></td>
+            <td><a href="https://earendil-works.github.io/djs/rust-api.html" target="_blank" rel="noopener">Adjustable heap cap</a><small>Rust host</small></td>
+            <td><a href="https://earendil-works.github.io/djs/gc.html" target="_blank" rel="noopener">Mark and compact</a></td>
+            <td><a href="https://earendil-works.github.io/djs/snapshots.html" target="_blank" rel="noopener">Idle run</a><small>Awaiting host calls</small></td>
+            <td>—</td>
+            <td>Yes<small><a href="https://earendil-works.github.io/djs/js-api.html" target="_blank" rel="noopener">djs.wasm</a></small></td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <a href="https://github.com/boa-dev/boa/blob/v0.22/docs/vm.md" target="_blank" rel="noopener">Boa</a>
+              <small><a href="https://docs.rs/crate/boa_engine/0.22.0" target="_blank" rel="noopener">0.22.0</a></small>
+            </th>
+            <td>Rust<small><a href="https://docs.rs/boa_engine/0.22.0/src/boa_engine/vm/mod.rs.html#443" target="_blank" rel="noopener"><code>unsafe</code> in VM</a></small></td>
+            <td>Interpreter<small>Registers</small></td>
+            <td>
+              <a href="https://docs.rs/boa_engine/0.22.0/boa_engine/script/struct.Script.html#method.evaluate_async_with_budget" target="_blank" rel="noopener">Slices only</a>
+              <small>By instruction cost</small>
+            </td>
+            <td><a href="https://docs.rs/boa_engine/0.22.0/src/boa_engine/vm/mod.rs.html#950-983" target="_blank" rel="noopener">After a yield</a><small>Slice resets automatically</small></td>
+            <td>
+              <a href="https://docs.rs/boa_engine/0.22.0/boa_engine/vm/struct.RuntimeLimits.html" target="_blank" rel="noopener">Stack limits</a>
+              <small>No heap cap</small>
+            </td>
+            <td><a href="https://docs.rs/boa_gc/0.22.0/boa_gc/" target="_blank" rel="noopener">Mark and sweep</a></td>
+            <td>—</td>
+            <td>—</td>
+            <td>Yes<small><a href="https://github.com/boa-dev/boa/blob/v0.22/README.md#L118-L133" target="_blank" rel="noopener">wasm32</a></small></td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <a href="https://bellard.org/quickjs/quickjs.html" target="_blank" rel="noopener">QuickJS</a>
+              <small><a href="https://github.com/bellard/quickjs/blob/3d5e064e9dd67c70f7962836505a7fa067bf0a4e/VERSION" target="_blank" rel="noopener">2026-06-04</a></small>
+            </th>
+            <td>C<small><a href="https://github.com/bellard/quickjs/blob/3d5e064e9dd67c70f7962836505a7fa067bf0a4e/quickjs.c#L2163-L2179" target="_blank" rel="noopener">Raw pointers</a></small></td>
+            <td>Interpreter<small>Stack</small></td>
+            <td>No<small>Interrupt callback</small></td>
+            <td>—</td>
+            <td>Adjustable cap<small>Per runtime</small></td>
+            <td>Reference counts<small>Cycle removal</small></td>
+            <td>Bytecode or data<small>Not a running VM</small></td>
+            <td>—</td>
+            <td>Third-party<small><a href="https://github.com/justjake/quickjs-emscripten" target="_blank" rel="noopener">Emscripten</a></small></td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <a href="https://www.moddable.com/documentation/xs/XS%20in%20C" target="_blank" rel="noopener">Moddable XS</a>
+              <small><a href="https://github.com/Moddable-OpenSource/moddable/releases/tag/10.5.0" target="_blank" rel="noopener">SDK 10.5.0</a></small>
+            </th>
+            <td>C<small><a href="https://github.com/Moddable-OpenSource/moddable/blob/10.5.0/xs/sources/xsMemory.c#L220-L230" target="_blank" rel="noopener">Raw pointers</a></small></td>
+            <td>Interpreter<small>Stack</small></td>
+            <td>
+              <a href="https://github.com/Moddable-OpenSource/moddable/blob/10.5.0/xs/sources/xsRun.c#L4516-L4550" target="_blank" rel="noopener">Optional meter</a>
+            </td>
+            <td>No<small>Continue or abort in callback</small></td>
+            <td>Fixed at creation<small>On some hosts</small></td>
+            <td>Mark and sweep<small>Compacts chunks</small></td>
+            <td><a href="https://github.com/Moddable-OpenSource/moddable/blob/10.5.0/xs/sources/xsSnapshot.c" target="_blank" rel="noopener">VM snapshot</a></td>
+            <td>—</td>
+            <td>Yes<small><a href="https://github.com/Moddable-OpenSource/moddable/blob/10.5.0/tools/mcconfig/make.wasm.mk#L22-L70" target="_blank" rel="noopener">Emscripten</a></small></td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <a href="https://v8.dev/docs" target="_blank" rel="noopener">V8</a>
+              <small><a href="https://github.com/v8/v8/blob/15.9.128.73/include/v8-version.h" target="_blank" rel="noopener">15.9.128.73</a></small>
+            </th>
+            <td>C++<small><a href="https://github.com/v8/v8/blob/15.9.128.73/src/heap/memory-allocator.cc#L90-L97" target="_blank" rel="noopener">Raw pointers</a></small></td>
+            <td>Interpreter + JIT<small><a href="https://v8.dev/docs/ignition" target="_blank" rel="noopener">Registers</a></small></td>
+            <td>No<small>Interrupt callback</small></td>
+            <td>—</td>
+            <td><a href="https://github.com/v8/v8/blob/15.9.128.73/include/v8-isolate.h" target="_blank" rel="noopener">Heap cap</a><small>Callback can raise it</small></td>
+            <td><a href="https://v8.dev/blog/trash-talk" target="_blank" rel="noopener">Generational</a></td>
+            <td><a href="https://v8.dev/blog/custom-startup-snapshots" target="_blank" rel="noopener">Startup snapshot</a><small>Initialized heap</small></td>
+            <td>Built in</td>
+            <td>—</td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <a href="https://developer.apple.com/documentation/javascriptcore" target="_blank" rel="noopener">JavaScriptCore (JSC)</a>
+              <small><a href="https://developer.apple.com/documentation/safari-release-notes/safari-27_3-release-notes" target="_blank" rel="noopener">Safari 27.3</a></small>
+              <small><a href="https://github.com/WebKit/WebKit/tree/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore" target="_blank" rel="noopener">WebKit 9b9c1454</a></small>
+            </th>
+            <td>C++<small><a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/heap/Heap.cpp#L698-L716" target="_blank" rel="noopener">Raw pointers</a></small></td>
+            <td>Interpreter + JIT<small>Registers</small></td>
+            <td>
+              No<small><a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/API/JSContextRefPrivate.h" target="_blank" rel="noopener">Private time limit</a></small>
+            </td>
+            <td>—</td>
+            <td>
+              <a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/heap/Heap.cpp" target="_blank" rel="noopener">GC threshold</a>
+              <small>Not a hard cap</small>
+            </td>
+            <td><a href="https://webkit.org/blog/12967/understanding-gc-in-jsc-from-scratch/" target="_blank" rel="noopener">Generational</a></td>
+            <td><a href="https://webkit.org/blog/9329/a-new-bytecode-format-for-javascriptcore/" target="_blank" rel="noopener">Bytecode cache</a></td>
+            <td>Built in</td>
+            <td>Third-party<small><a href="https://mbbill.github.io/JSC.js/" target="_blank" rel="noopener">JSC.js</a></small></td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <a href="https://spidermonkey.dev/" target="_blank" rel="noopener">SpiderMonkey</a>
+              <small><a href="https://www.firefox.com/en-US/firefox/162.0.1/releasenotes/" target="_blank" rel="noopener">Firefox 162.0.1</a></small>
+            </th>
+            <td>C++, Rust, JS<small><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/src/gc/Allocator.cpp#L76-L96" target="_blank" rel="noopener">Raw pointers in C++</a></small></td>
+            <td>Interpreter + JIT<small>Stack</small></td>
+            <td>No<small>Interrupt callback</small></td>
+            <td>—</td>
+            <td><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/public/GCAPI.h" target="_blank" rel="noopener">Soft GC heap cap</a><small>Adjustable</small></td>
+            <td><a href="https://firefox-source-docs.mozilla.org/js/gc.html" target="_blank" rel="noopener">Generational</a></td>
+            <td><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/public/experimental/JSStencil.h" target="_blank" rel="noopener">Compiled scripts</a></td>
+            <td>Built in</td>
+            <td>Yes<small><a href="https://spidermonkey.dev/" target="_blank" rel="noopener">WASI</a></small></td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <a href="https://www.graalvm.org/javascript/" target="_blank" rel="noopener">GraalJS</a>
+              <small><a href="https://github.com/oracle/graaljs/releases/tag/graal-25.6.5.1" target="_blank" rel="noopener">25.6.5.1</a></small>
+            </th>
+            <td>Java<small><a href="https://github.com/oracle/graal/blob/8ef3c6d7f7383e2d69678031818b40c732d3bdb5/truffle/src/com.oracle.truffle.api/src/com/oracle/truffle/api/impl/FrameWithoutBoxing.java#L289-L331" target="_blank" rel="noopener"><code>Unsafe</code> in Truffle</a></small></td>
+            <td>Interpreter + JIT<small>Self-optimizing Truffle AST</small></td>
+            <td>No<small><a href="https://www.graalvm.org/latest/security-guide/sandboxing/" target="_blank" rel="noopener">Statement cap</a> cancels context</small></td>
+            <td>—</td>
+            <td>Soft heap cap<small>Sandbox option</small></td>
+            <td>JVM collector</td>
+            <td><a href="https://www.graalvm.org/latest/reference-manual/embed-languages/#code-caching-across-multiple-contexts" target="_blank" rel="noopener">Code cache</a></td>
+            <td>Optional<small>GraalWasm</small></td>
+            <td>—</td>
+          </tr>
+        </tbody>
+      </table>
+      <p><strong>Memory safety.</strong> jillclimb forbids <code>unsafe</code> in its interpreter libraries.
+        Embedders can still use <code>unsafe</code> in their own code. The table describes implementation
+        choices, not a security audit.</p>
+      <p><strong>Tradeoffs.</strong> V8, JSC, SpiderMonkey and GraalJS can compile hot JS to machine code.
+        jillclimb always interprets it.</p>
+      <p><strong>Garbage collection.</strong> jillclimb pauses execution to trace live values and
+        reclaim unreachable objects, including cycles. If only the host holds an object, dropping
+        its last owned handle lets the collector reclaim it. Live weak references and finalization
+        registries still keep their targets alive. Each snapshot runs a full collection without
+        spending guest fuel.</p>
+      <p><strong>GraalJS</strong> translates the parser’s tree into executable Truffle nodes.
+        For example, <a href="https://github.com/oracle/graaljs/blob/graal-25.6.5.1/graal-js/src/com.oracle.truffle.js/src/com/oracle/truffle/js/nodes/binary/JSAddNode.java#L82-L159" target="_blank" rel="noopener"><code>+</code> can specialize</a>
+        for numbers or strings. The JIT uses <a href="https://www.graalvm.org/jdk25.6/graalvm-as-a-platform/language-implementation-framework/PartialEvaluation/" target="_blank" rel="noopener">partial evaluation</a>
+        to compile hot functions.</p>
+      <p><strong>Fuel</strong> counts VM work, not elapsed time or source statements. A slice lets other
+        tasks run. With jillclimb, the host can resume a call even after it spends its entire budget.
+        The engine meters live memory separately, including scratch space.</p>
+      <p><strong>Guest Wasm</strong> means JS can run WebAssembly. <strong>Engine as Wasm</strong>
+        means the JS engine itself compiles to WebAssembly. Third-party ports may use a different
+        release. A dash means we found no documented support or the feature doesn’t apply.</p>
+      <p><strong>Versions.</strong> The jillclimb commit identifies the checkout used to build this demo.
+        The other versions are references for the dated review. The WebKit commit identifies the
+        JavaScriptCore source we inspected, not the exact Safari build.</p>
+      <p><strong>In this REPL.</strong> Click Climb, rewind one step and click Descend.
+        The checkpoint restores the component and its state without replaying setup.
+        The demo tracks guest fuel and memory without capping either. Use Stop to interrupt a run.
+        Storage limits still apply. This host doesn’t enable guest Wasm.</p>
+    </section>
+    <section class="report-scroll" id="compare-embedding" aria-labelledby="embedding-view" tabindex="0" hidden>
+      <p><strong>jillclimb</strong> starts without a clock, randomness, string compilation or dynamic imports.
+        The host grants each separately. It can also move a paused task to another thread without
+        giving two threads access to the realm at once.</p>
+      <table aria-labelledby="engines-title embedding-view">
+        <thead>
+          <tr>
+            <th scope="col">Engine / host API</th>
+            <th scope="col">Dependencies</th>
+            <th scope="col">Clock &amp; randomness</th>
+            <th scope="col">Eval &amp; imports</th>
+            <th scope="col">Compilation limits</th>
+            <th scope="col">Scheduling</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">jillclimb<small>Async Rust</small></th>
+            <td><code>no_std</code><small>Only <code>core</code> and first-party crates</small></td>
+            <td>Host supplies both<small>Opt-in</small></td>
+            <td>Separate grants<small>Host loader</small></td>
+            <td>Separate budgets<small>Parse, lower, verify</small></td>
+            <td>Async <code>Send</code> futures<small>Resume on another thread</small></td>
+          </tr>
+          <tr>
+            <th scope="row">djs<small>Rust, JS via Wasm</small></th>
+            <td><code>no_std</code> + <code>alloc</code><small><a href="https://github.com/earendil-works/djs/blob/v0.3.1/crates/djs-libm/Cargo.toml" target="_blank" rel="noopener">Bundled libm</a></small></td>
+            <td><a href="https://earendil-works.github.io/djs/determinism.html" target="_blank" rel="noopener">Virtual clock and seed</a></td>
+            <td><a href="https://earendil-works.github.io/djs/language.html" target="_blank" rel="noopener">No direct eval</a><small>Host modules</small></td>
+            <td><a href="https://earendil-works.github.io/djs/limits.html" target="_blank" rel="noopener">Nesting limit</a><small>Module compilation uses heap, not fuel</small></td>
+            <td><a href="https://earendil-works.github.io/djs/rust-api.html" target="_blank" rel="noopener">Host steps the VM</a><small>Movable between steps</small></td>
+          </tr>
+          <tr>
+            <th scope="row">Boa<small>Rust</small></th>
+            <td><a href="https://docs.rs/crate/boa_engine/0.22.0" target="_blank" rel="noopener"><code>std</code> and external crates</a></td>
+            <td><a href="https://docs.rs/boa_engine/0.22.0/boa_engine/context/struct.ContextBuilder.html" target="_blank" rel="noopener">Host clock</a><small><a href="https://github.com/boa-dev/boa/blob/v0.22/core/engine/src/builtins/math/mod.rs#L784-L787" target="_blank" rel="noopener">Rust RNG</a></small></td>
+            <td><a href="https://docs.rs/boa_engine/0.22.0/boa_engine/context/trait.HostHooks.html#method.ensure_can_compile_strings" target="_blank" rel="noopener">Eval policy</a><small>Host loader</small></td>
+            <td><a href="https://docs.rs/boa_engine/0.22.0/src/boa_engine/script.rs.html#203-232" target="_blank" rel="noopener">Outside VM budget</a></td>
+            <td>Async evaluation<small><a href="https://docs.rs/boa_engine/0.22.0/boa_engine/context/struct.Context.html" target="_blank" rel="noopener">Thread-bound context</a></small></td>
+          </tr>
+          <tr>
+            <th scope="row">QuickJS<small>C</small></th>
+            <td><a href="https://bellard.org/quickjs/quickjs.html" target="_blank" rel="noopener">No third-party libraries</a></td>
+            <td>Optional Date<small><a href="https://github.com/bellard/quickjs/blob/3d5e064e9dd67c70f7962836505a7fa067bf0a4e/quickjs.c#L47146-L47154" target="_blank" rel="noopener">Time-based seed</a></small></td>
+            <td><a href="https://github.com/bellard/quickjs/blob/3d5e064e9dd67c70f7962836505a7fa067bf0a4e/quickjs.h#L399-L405" target="_blank" rel="noopener">Optional eval</a><small>Host loader</small></td>
+            <td><a href="https://github.com/bellard/quickjs/blob/3d5e064e9dd67c70f7962836505a7fa067bf0a4e/quickjs.h#L372-L375" target="_blank" rel="noopener">Shared memory and stack limits</a></td>
+            <td>One thread at a time<small><a href="https://github.com/bellard/quickjs/blob/3d5e064e9dd67c70f7962836505a7fa067bf0a4e/quickjs.h#L956-L977" target="_blank" rel="noopener">Host runs jobs</a></small></td>
+          </tr>
+          <tr>
+            <th scope="row">Moddable XS<small>C</small></th>
+            <td>Platform layer</td>
+            <td><a href="https://github.com/Moddable-OpenSource/moddable/blob/10.5.0/xs/sources/xsLockdown.c#L121-L139" target="_blank" rel="noopener">Lockdown restricts both</a></td>
+            <td><a href="https://github.com/Moddable-OpenSource/moddable/blob/10.5.0/documentation/xs/mods.md" target="_blank" rel="noopener">Can strip eval</a><small>Compartment imports</small></td>
+            <td><a href="https://github.com/Moddable-OpenSource/moddable/blob/10.5.0/xs/sources/xsCode.c#L389-L396" target="_blank" rel="noopener">Code generation shares work meter</a></td>
+            <td><a href="https://github.com/Moddable-OpenSource/moddable/blob/10.5.0/documentation/xs/XS%20in%20C.md#machine" target="_blank" rel="noopener">One machine per thread</a></td>
+          </tr>
+          <tr>
+            <th scope="row">V8<small>C++</small></th>
+            <td><a href="https://github.com/v8/v8/blob/15.9.128.73/DEPS" target="_blank" rel="noopener">Abseil, ICU for Intl</a></td>
+            <td><a href="https://github.com/v8/v8/blob/15.9.128.73/include/v8-platform.h" target="_blank" rel="noopener">Platform clock</a><small><a href="https://github.com/v8/v8/blob/15.9.128.73/include/v8-initialization.h" target="_blank" rel="noopener">Global entropy hook</a></small></td>
+            <td><a href="https://github.com/v8/v8/blob/15.9.128.73/include/v8-context.h" target="_blank" rel="noopener">Eval policy</a><small><a href="https://github.com/v8/v8/blob/15.9.128.73/include/v8-isolate.h" target="_blank" rel="noopener">Import callback</a></small></td>
+            <td><a href="https://github.com/v8/v8/blob/15.9.128.73/src/parsing/parse-info.cc" target="_blank" rel="noopener">Parser stack guard</a></td>
+            <td><a href="https://github.com/v8/v8/blob/15.9.128.73/include/v8-locker.h" target="_blank" rel="noopener">One thread at a time per isolate</a></td>
+          </tr>
+          <tr>
+            <th scope="row">JavaScriptCore (JSC)<small>C, Swift, Obj-C</small></th>
+            <td><a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/CMakeLists.txt" target="_blank" rel="noopener">WTF, bmalloc</a>, ICU</td>
+            <td><a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/WTF/wtf/DateMath.h" target="_blank" rel="noopener">Wall clock</a><small><a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/runtime/JSGlobalObject.cpp" target="_blank" rel="noopener">Seed option</a></small></td>
+            <td>Private APIs<small><a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/API/JSContextRefPrivate.h" target="_blank" rel="noopener">Eval</a> and <a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/API/JSContextPrivate.h" target="_blank" rel="noopener">modules</a></small></td>
+            <td><a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/parser/Parser.cpp" target="_blank" rel="noopener">Parser stack checks</a></td>
+            <td><a href="https://github.com/WebKit/WebKit/blob/9b9c1454d4f7199c4f29bfcfcc1e5e49a567b599/Source/JavaScriptCore/API/JSVirtualMachine.h" target="_blank" rel="noopener">Serialized per VM</a><small>Run loop for deferred tasks</small></td>
+          </tr>
+          <tr>
+            <th scope="row">SpiderMonkey<small>C++, Rust</small></th>
+            <td><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/src/build/moz.build" target="_blank" rel="noopener">fdlibm, NSPR, ICU for Intl</a></td>
+            <td><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/public/Date.h" target="_blank" rel="noopener">Timer precision</a><small><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/public/Realm.h" target="_blank" rel="noopener">Reseed RNG</a></small></td>
+            <td><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/public/Principals.h" target="_blank" rel="noopener">Eval policy</a><small><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/public/Modules.h" target="_blank" rel="noopener">Module hook</a></small></td>
+            <td><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/public/experimental/CompileScript.h" target="_blank" rel="noopener">Frontend stack quota</a><small>Experimental cancellation</small></td>
+            <td><a href="https://github.com/mozilla-firefox/firefox/blob/FIREFOX_162_0_1_RELEASE/js/public/Context.h" target="_blank" rel="noopener">Thread-bound context</a><small>Host schedules jobs</small></td>
+          </tr>
+          <tr>
+            <th scope="row">GraalJS<small>Java</small></th>
+            <td><a href="https://github.com/oracle/graaljs/blob/graal-25.6.5.1/graal-js/mx.graal-js/suite.py#L514-L535" target="_blank" rel="noopener">Truffle, ICU4J</a></td>
+            <td>Timer precision<small><a href="https://github.com/oracle/graaljs/blob/graal-25.6.5.1/graal-js/src/com.oracle.truffle.js/src/com/oracle/truffle/js/builtins/math/RandomNode.java#L55-L56" target="_blank" rel="noopener">Per-realm RNG</a></small></td>
+            <td><a href="https://www.graalvm.org/javascript/docs/" target="_blank" rel="noopener">Eval switch</a><small>Module filesystem</small></td>
+            <td><a href="https://www.graalvm.org/jdk25.6/security-guide/sandboxing/#ast-depth-limit" target="_blank" rel="noopener">Expression depth</a><small>Per function in the sandbox</small></td>
+            <td><a href="https://www.graalvm.org/latest/reference-manual/js/Multithreading/" target="_blank" rel="noopener">One thread at a time per context</a></td>
+          </tr>
+        </tbody>
+      </table>
+      <p><strong>Dependencies</strong> are examples, not a full inventory.</p>
+      <p><strong>Compilation.</strong> A depth limit bounds nesting, not total work. jillclimb counts
+        parsing, bytecode generation and verification separately. Guest-initiated compilations draw
+        from the same three budgets across turns.</p>
+    </section>
+  </dialog>
+
+  <dialog class="report" id="scores" aria-labelledby="scores-title">
+    <form method="dialog">
+      <h2 id="scores-title">Conformance</h2>
+      <button autofocus>Close</button>
+    </form>
+    <p role="status"></p>
+    <div id="scores-text" hidden>
+      <div class="score-summary">
+        <strong id="strict-count"></strong>
+        <span id="tested-revision"></span>
+      </div>
+      <div class="report-scroll" role="region" aria-label="Conformance results" tabindex="0">
+        <div id="case-counts">
+          <span><strong id="conflicts"></strong> conflicting requirements</span>
+          <span><strong id="gaps"></strong> accepted gaps</span>
+          <span><strong id="todos"></strong> known bugs</span>
+          <span><strong id="invalid-tests"></strong> excluded as invalid</span>
+        </div>
+        <table>
+          <thead>
+            <tr><th>Profile</th><th>Passed / required</th><th>Raw rate</th><th>Strict</th></tr>
+          </thead>
+          <tbody id="profiles"></tbody>
+        </table>
+      </div>
+      <footer>
+        <p>Conflicts and accepted gaps in required cases lower the raw rate. Strict grading accepts both and fails on known bugs.</p>
+        <a href="./conformance.json?v=BUILD" download>Download JSON</a>
+      </footer>
+    </div>
+  </dialog>
+
+  <dialog class="report" id="notices" aria-labelledby="notices-title">
+    <form method="dialog">
+      <h2 id="notices-title">Open source licenses</h2>
+      <button autofocus>Close</button>
+    </form>
+    <p role="status"></p>
+    <div id="notices-text" class="report-scroll" role="region" aria-label="License text" tabindex="0" hidden></div>
+    <footer>
+      <a href="./NOTICES.txt?v=BUILD" download>Download all notices (.txt)</a>
+      <a href="./NOTICES.txt?v=BUILD" target="_blank" rel="noopener">Open plain text in a new tab</a>
+    </footer>
+  </dialog>
+
+  <template id="example">
+    <code>// Blank workspace</code>
+    <code>var altitude = 0;
+function Climb({
+  label = "Altitude",
+  panorama = "ascent.webp",
+  climber = "climber.webp",
+}) {
+  const [height, set] = React.useState(altitude);
+  function move(by) {
+    altitude = Math.max(0, Math.min(100, altitude + by));
+    set(altitude);
+  }
+  return &lt;row&gt;
+    &lt;trail value={height} data-panorama={panorama} data-climber={climber} /&gt;
+    &lt;row className="climb-controls"&gt;
+      &lt;row&gt;
+        &lt;button disabled={!height} onClick={() =&gt; move(-10)}&gt;Descend −10&lt;/button&gt;
+        &lt;button className="primary" disabled={height === 100} onClick={() =&gt; move(10)}&gt;Climb +10&lt;/button&gt;
+      &lt;/row&gt;
+      &lt;title&gt;{height === 100 ? "Summit" : label} · {height}%&lt;/title&gt;
+    &lt;/row&gt;
+  &lt;/row&gt;;
+}
+ui.render(&lt;Climb /&gt;);</code>
+  </template>
+</body>
+</html>

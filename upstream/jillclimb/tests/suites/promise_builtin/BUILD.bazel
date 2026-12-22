@@ -1,0 +1,53 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "promise_builtin_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/promise_aggregate",
+        "//jillclimb/runtime/builtins/promise_builtin",
+        "//jillclimb/runtime/builtins/promise_elements",
+        "//jillclimb/runtime/builtins/promise_iterate",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/promise_objects",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)
+
+host_test(
+    name = "guest_test",
+    src = "guest_test.rs",
+    compile_data = glob([
+        "guest_cases/*.js",
+        "guest_cases/*.js.in",
+    ]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "registration_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/promise_aggregate",
+        "//jillclimb/runtime/builtins/promise_builtin",
+        "//jillclimb/runtime/builtins/promise_elements",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/value",
+    ],
+)

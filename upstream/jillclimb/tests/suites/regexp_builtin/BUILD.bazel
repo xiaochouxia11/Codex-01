@@ -1,0 +1,56 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "regexp_builtin_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/regexp/regexp_host",
+        "//jillclimb/runtime/builtins/regexp/regexp_instance",
+        "//jillclimb/runtime/builtins/regexp_builtin",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+    ],
+)
+
+host_test(
+    name = "script_test",
+    size = "small",
+    src = "script.rs",
+    compile_data = glob(["script_cases/*.js"]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "proxy_test",
+    size = "small",
+    src = "proxy.rs",
+    compile_data = glob(["proxy_cases/*.js"]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "provider_test",
+    src = "provider.rs",
+    compile_data = glob([
+        "provider_cases/*.js",
+        "provider_cases/*.js.in",
+    ]),
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/builtins/regexp/regexp_host",
+        "//jillclimb/runtime/bytecode",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)

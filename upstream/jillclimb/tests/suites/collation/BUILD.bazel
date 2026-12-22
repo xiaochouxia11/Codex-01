@@ -1,0 +1,38 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "collation_test",
+    src = "test.rs",
+    data = [
+        "@cldr_collation//:common/collation/ja.xml",
+        "@cldr_collation//:common/collation/ko.xml",
+        "@cldr_collation//:common/collation/zh.xml",
+        "@cldr_collation//:common/uca/CollationTest_CLDR_NON_IGNORABLE.txt",
+        "@cldr_collation//:common/uca/CollationTest_CLDR_SHIFTED.txt",
+        "@cldr_collation//:common/uca/FractionalUCA.txt",
+    ],
+    env = {
+        "JAPANESE": "$(rootpath @cldr_collation//:common/collation/ja.xml)",
+        "KOREAN": "$(rootpath @cldr_collation//:common/collation/ko.xml)",
+        "CHINESE": "$(rootpath @cldr_collation//:common/collation/zh.xml)",
+        "FRACTIONAL": "$(rootpath @cldr_collation//:common/uca/FractionalUCA.txt)",
+        "NON_IGNORABLE": "$(rootpath @cldr_collation//:common/uca/CollationTest_CLDR_NON_IGNORABLE.txt)",
+        "SHIFTED": "$(rootpath @cldr_collation//:common/uca/CollationTest_CLDR_SHIFTED.txt)",
+    },
+    deps = [
+        "//jillclimb/runtime/builtins/collation",
+        "//jillclimb/runtime/builtins/collator_style",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/utf16",
+    ],
+)
+
+compile_fail_test(
+    name = "clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/collation",
+        "//jillclimb/runtime/policy",
+    ],
+)

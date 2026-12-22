@@ -1,0 +1,27 @@
+load("//tests/conformance:exceptions.bzl", "exception")
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "mjsunit",
+    src = "test.rs",
+    compile_data = [
+        "audit.js",
+        "controls.js",
+    ] + glob(["cases/*.js"]),
+    count = 22,
+    exceptions = {
+        "es6/iterator-prototype": exception(
+            kind = "CONFLICT",
+            observation = '"Fixture threw. Verified 16 iterator names vs 14, 28 assertions."',
+            reason = "This V8 test expects 14 own properties on Iterator.prototype. jillclimb has 16 because it also implements chunks and windows, which Test262 built-ins/Iterator/prototype and LibJS cover.",
+        ),
+    },
+    fixtures = "@additional_mjsunit",
+    # These assertThrows calls require V8's error text.
+    implementation_details = [
+        "es6/iteration-semantics",
+        "es6/regress-for-of-async-property",
+        "es6/regress-yield-expression-scope",
+    ],
+    title = "V8 mjsunit",
+)

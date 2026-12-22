@@ -1,0 +1,27 @@
+load("//build:inventory.bzl", "interpreter_tree")
+load("//build:rust.bzl", "interpreter_library")
+load("//build/panic_check:defs.bzl", "panic_validation")
+
+interpreter_tree(
+    export_namespace = True,
+    deps = ["//lib:rust_tree"],
+)
+
+interpreter_library(
+    name = "willclimb",
+    src = "lib.rs",
+    crate_name = "willclimb",
+    validations = panic_validation("//build/panic_check/wasm_probe"),
+    visibility = ["//visibility:public"],
+    deps = [
+        "//lib/runtime/credit",
+        "//lib/runtime/fuel_pump",
+        "//willclimb/cache",
+        "//willclimb/module",
+        "//willclimb/runtime/engine",
+        "//willclimb/runtime/snapshot",
+        "//willclimb/runtime/task",
+        "//willclimb/runtime/value",
+        "//willclimb/storage",
+    ],
+)

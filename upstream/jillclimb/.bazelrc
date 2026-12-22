@@ -1,0 +1,86 @@
+common --lockfile_mode=error
+common --check_direct_dependencies=error
+common --experimental_strict_repo_env
+common --incompatible_repo_env_ignores_action_env
+common --repo_env=PATH=/usr/bin:/bin
+common --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
+
+build --incompatible_strict_action_env
+build --action_env=PATH=/usr/bin:/bin
+build --host_action_env=PATH=/usr/bin:/bin
+build --shell_executable=/bin/bash
+build --nostamp
+build --guard_against_concurrent_changes=full
+
+# Use the native sandbox when available, otherwise processwrapper-sandbox.
+build --spawn_strategy=sandboxed
+build --nosandbox_default_allow_network
+build --modify_execution_info=.*=-requires-network
+build --nosandbox_enable_loopback_device
+
+# Keep the supervisor warm, not the guest realm. All other actions still
+# default to sandboxed. Hermetic builds require the native Linux sandbox.
+build --strategy=Test262Case=worker,sandboxed
+build --worker_sandboxing
+
+# Require namespaces and separate these outputs from the portable build.
+build:hermetic --spawn_strategy=linux-sandbox
+build:hermetic --strategy=Test262Case=linux-sandbox
+build:hermetic --experimental_use_hermetic_linux_sandbox
+build:hermetic --extra_execution_platforms=@sandbox//:linux
+build:hermetic --platform_suffix=hermetic
+build:hermetic --sandbox_fake_hostname
+build:hermetic --sandbox_fake_username
+
+# Bazel 9.3.3 resolves mount sources relative to the action's
+# <output_base>/sandbox/linux-sandbox/<id>/execroot/_main.
+# All sources below are inside the SHA-256-pinned repository.
+build:hermetic --sandbox_add_mount_pair=../../../../../external/+sandbox_root+sandbox/usr:/usr
+build:hermetic --sandbox_add_mount_pair=../../../../../external/+sandbox_root+sandbox/usr/bin:/bin
+build:hermetic --sandbox_add_mount_pair=../../../../../external/+sandbox_root+sandbox/usr/lib:/lib
+build:hermetic --sandbox_add_mount_pair=../../../../../external/+sandbox_root+sandbox/usr/lib64:/lib64
+
+build --@rules_rust//rust/settings:rustfmt.toml=//:rustfmt.toml
+test --test_env=USER=sandbox
+test --test_output=errors
+# Stamp the report and its packaging check, not the individual shards.
+build --workspace_status_command="/bin/bash build/workspace_status.sh"
+
+# Reserve one worker by default for reports. This is scheduler admission,
+# not an OOM guard: leave room for Bazel and the OS, even on small hosts.
+# Use --config=conformance --local_resources=memory=8192 for two workers.
+build:conformance --local_resources=memory=4096
+test:strict --config=conformance
+# Reserve eternal for upstream inventories. A shard may run many long
+# requests with independent wall deadlines. Keep the other three defaults.
+test --test_timeout=-1,-1,-1,172800
+test:strict --test_env=JILLCLIMB_STRICT=1
+
+# Preserve fresh samples and avoid competing local benchmark processes.
+test:benchmark-common --compilation_mode=opt
+test:benchmark-common --nocache_test_results
+test:benchmark-common --local_test_jobs=1
+test:benchmark --config=benchmark-common
+# WSL compiles its standard library and runs all 285 tests in one realm.
+test:benchmark --test_timeout=-1,-1,-1,14400
+
+# Count optimized machine instructions in a separate process per workload.
+test:callgrind --config=benchmark-common
+test:callgrind --define=jillclimb_callgrind=true
+test:callgrind --platform_suffix=callgrind
+test:callgrind --strip=never
+test:callgrind --@rules_rust//rust/settings:extra_rustc_flag=-Cdebuginfo=line-tables-only
+test:callgrind --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=none
+test:callgrind --test_timeout=-1,-1,604800,604800
+test:callgrind-cache --config=callgrind
+test:callgrind-cache --test_env=JILLCLIMB_SIMULATE=1
+
+# Source instrumentation is independent of the uninstrumented grading profiles.
+build:source_coverage --features=jillclimb_source_coverage
+test:source_coverage --run_under=//build/coverage:launch
+
+# Branch coverage is opt-in. Its test launcher and action policy are shared.
+build:branch_coverage --config=source_coverage
+build:branch_coverage --features=jillclimb_branch_coverage
+build:branch_coverage --host_features=jillclimb_branch_coverage
+build:branch_coverage --@rules_rust//rust/toolchain/channel=nightly

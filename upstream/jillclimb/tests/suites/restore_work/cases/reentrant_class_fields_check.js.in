@@ -1,0 +1,1 @@
+classes.length === {n} + 1 && classes.every((C, i) => new C().second === i + 1);

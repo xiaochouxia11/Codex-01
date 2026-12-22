@@ -1,0 +1,14 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "cldr",
+    src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
+    count = 5489,
+    fixtures = "@additional_cldr",
+    known_failures = [],
+    title = "CLDR locale identifiers",
+)

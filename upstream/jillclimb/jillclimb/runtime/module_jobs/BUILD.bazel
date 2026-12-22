@@ -1,0 +1,28 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "module_jobs",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/runtime/vm:__pkg__",
+        "//tests/suites/heap:__pkg__",
+        "//tests/suites/import_permission:__pkg__",
+        "//tests/suites/module_import:__pkg__",
+        "//tests/suites/module_jobs:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/json",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/error_object",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/import_permission",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/module_graph",
+        "//jillclimb/runtime/module_state",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/value",
+    ],
+)

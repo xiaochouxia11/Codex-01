@@ -1,0 +1,41 @@
+load("//build:rust.bzl", "interpreter_library")
+
+genrule(
+    name = "tables",
+    srcs = [
+        "@unicodetools//:DerivedCoreProperties.txt",
+        "@unicodetools//:emoji-data.txt",
+        "@unicodetools//:GraphemeBreakProperty.txt",
+        "@unicodetools//:PropList.txt",
+        "@unicodetools//:Scripts.txt",
+        "@unicodetools//:SentenceBreakProperty.txt",
+        "@unicodetools//:WordBreakProperty.txt",
+    ],
+    outs = ["tables.in"],
+    cmd = """
+        $(location //build/generators/segment:generate) \\
+            $(location @unicodetools//:GraphemeBreakProperty.txt) \\
+            $(location @unicodetools//:WordBreakProperty.txt) \\
+            $(location @unicodetools//:SentenceBreakProperty.txt) \\
+            $(location @unicodetools//:DerivedCoreProperties.txt) \\
+            $(location @unicodetools//:emoji-data.txt) \\
+            $(location @unicodetools//:Scripts.txt) \\
+            $(location @unicodetools//:PropList.txt) > $@
+    """,
+    package_metadata = ["//build/generators/ucd:unicode_license"],
+    tools = ["//build/generators/segment:generate"],
+)
+
+interpreter_library(
+    name = "segment",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/segment:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/segment_locale",
+        "//jillclimb/runtime/utf16",
+    ],
+)

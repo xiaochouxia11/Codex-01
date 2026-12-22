@@ -1,0 +1,24 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "boa",
+    size = "medium",
+    src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
+    count = 39,
+    fixtures = "@additional_boa",
+    # Native error assertions compare rendered diagnostics or the thrown message.
+    implementation_details = [
+        "boa/map/get_or_insert_computed_requires_callable",
+        "boa/map/get_or_insert_computed_this_not_map",
+        "boa/map/not_a_function",
+        "boa/regexp/escape",
+        "boa/regexp/no_panic_on_parse_fail",
+        "boa/regexp/search",
+    ],
+    known_failures = [],
+    title = "Boa",
+)

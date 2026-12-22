@@ -1,0 +1,30 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "intl_option_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/intl_option",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "intl_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/intl_option",
+        "//jillclimb/runtime/builtins/intl_render",
+        "//jillclimb/runtime/builtins/number_options",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+    ],
+)

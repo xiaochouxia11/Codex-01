@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "lower_resource",
+    src = "lib.rs",
+    visibility = ["//jillclimb/compiler/lower_try:__pkg__"],
+    deps = [
+        "//jillclimb/compiler/lower_core",
+        "//jillclimb/compiler/syntax",
+        "//jillclimb/runtime/policy",
+    ],
+)

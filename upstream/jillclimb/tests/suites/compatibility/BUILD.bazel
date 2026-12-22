@@ -1,0 +1,72 @@
+load("//build:rust.bzl", "host_binary", "host_library", "host_test")
+
+_DEPS = [
+    "//jillclimb",
+    "//jillclimb/runtime/snapshot",
+    "//tests/conformance/host",
+    "//tests/suites/compatibility/fixture_text",
+]
+
+host_binary(
+    name = "record",
+    testonly = True,
+    src = "record.rs",
+    deps = [":compatibility"],
+)
+
+host_library(
+    name = "compatibility",
+    testonly = True,
+    src = "lib.rs",
+    compile_data = [
+        "cases/check_jobs.js",
+        "cases/check_trace.js",
+        "cases/owned_roots.js",
+        "cases/string_root.js",
+        "cases/symbol_root.js",
+        "cases/zero_root.js",
+        "fixtures/protected/realm-29-24.textproto",
+        "resume.js",
+        "setup.raw.js",
+    ] + glob([
+        "corpus/*.js",
+        "corpus/*.mjs",
+        "corpus/cases/*.js",
+    ]),
+    visibility = ["//tests/suites/module_jobs:__pkg__"],
+    deps = _DEPS + [
+        "//tests/suites/compatibility/imports",
+        "//tests/suites/compatibility/shared",
+    ],
+)
+
+host_test(
+    name = "compatibility_test",
+    src = "test.rs",
+    compile_data = [
+        "cases/class_after_yield.js",
+        "cases/empty_realm.js",
+        "cases/private_generator.raw.js",
+        "cases/private_generator_resume.js",
+        "cases/private_generator_suspend.js",
+        "cases/programless_buffer.js",
+    ],
+    data = glob(
+        ["fixtures/**/*.textproto"],
+        allow_empty = True,
+    ),
+    visibility = ["//build/coverage:__pkg__"],
+    deps = [
+        ":compatibility",
+        "//jillclimb/runtime/bytecode/records",
+        "//jillclimb/runtime/programs",
+        "//tests/suites/compatibility/shared",
+        "//tests/suites/snapshot_examples",
+        "//tests/suites/wasm_js_snapshot/paired_realms",
+    ] + _DEPS,
+)
+
+exports_files(
+    ["restore.txt"],
+    visibility = ["//build/coverage:__pkg__"],
+)

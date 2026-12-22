@@ -1,0 +1,58 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "construct_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/typed_create",
+        "//jillclimb/runtime/builtins/typed_species",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/length",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/view_access",
+        "//tests/suites/heap_test_host",
+    ],
+)
+
+host_test(
+    name = "resume_test",
+    size = "small",
+    src = "resume.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/typed_create",
+        "//jillclimb/runtime/builtins/typed_index",
+        "//jillclimb/runtime/builtins/typed_slice",
+        "//jillclimb/runtime/builtins/typed_species",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/length",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/view_access",
+        "//tests/suites/heap_test_host",
+    ],
+)
+
+compile_fail_test(
+    name = "allocation",
+    src = "allocation.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/typed_create",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/view_access",
+        "//tests/suites/heap_test_host",
+    ],
+)

@@ -1,0 +1,39 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "embedding_test",
+    src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "snapshot_test",
+    src = "snapshot.rs",
+    compile_data = glob(["snapshot_cases/*.js"]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "storage_test",
+    src = "storage.rs",
+    compile_data = glob([
+        "storage_cases/*.js",
+        "storage_cases/*.js.in",
+    ]),
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/gc",
+        "//jillclimb/runtime/host_roots",
+        "//jillclimb/runtime/snapshot",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)

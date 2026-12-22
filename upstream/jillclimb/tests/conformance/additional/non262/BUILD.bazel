@@ -1,0 +1,11 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "non262",
+    src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
+    count = 4,
+    fixtures = "@additional_non262",
+    known_failures = [],
+    title = "SpiderMonkey non262",
+)

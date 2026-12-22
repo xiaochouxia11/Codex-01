@@ -1,0 +1,8 @@
+load("//tests/benchmarks:defs.bzl", "script_suite")
+
+script_suite(
+    name = "jetstream3",
+    size = "enormous",
+    inputs = "//tests/benchmarks/jetstream3/jetstream_cases",
+    shard_count = 37,
+)

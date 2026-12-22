@@ -1,0 +1,25 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "jobs_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/gc",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/module_owner",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)
+
+compile_fail_test(
+    name = "disposal_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/gc",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/promise_objects",
+    ],
+)

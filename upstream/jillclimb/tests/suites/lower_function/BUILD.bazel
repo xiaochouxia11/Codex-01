@@ -1,0 +1,30 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "lower_function_test",
+    size = "small",
+    src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/bytecode",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "execute_test",
+    size = "small",
+    src = "execute_test.rs",
+    compile_data = glob([
+        "execute_cases/*.js",
+        "execute_cases/*.js.in",
+    ]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)

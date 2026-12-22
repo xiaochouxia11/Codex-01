@@ -1,0 +1,23 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "subject_test",
+    src = "test.rs",
+    compile_data = glob([
+        "cases/*.js",
+        "cases/*.js.in",
+    ]),
+    data = ["//tests/conformance/host:behavior.js"],
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/additional/subject",
+        "//tests/conformance/host",
+    ],
+)
+
+compile_fail_test(
+    name = "checkpoint_clients_test",
+    src = "checkpoint_clients.rs",
+    deps = ["//jillclimb/runtime/module_state"],
+)

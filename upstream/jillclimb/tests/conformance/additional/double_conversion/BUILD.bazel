@@ -1,0 +1,13 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "double_conversion",
+    src = "test.rs",
+    compile_data = glob(["cases/*.js"]),
+    count = 300000,
+    fixtures = "@additional_double_conversion",
+    known_failures = [],
+    shards = 12,
+    title = "Google double-conversion",
+    deps = ["//tests/conformance/additional/decimal_spelling"],
+)

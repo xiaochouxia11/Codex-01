@@ -1,0 +1,70 @@
+[tools]
+bazel = "{{ read_file(path=config_root ~ '/.bazelversion') | trim }}"
+buildifier = "8.5.1"
+dprint = "0.67.1"
+
+[tasks.web]
+description = "Build the time-travel REPL in bazel-bin/bin/web/site"
+dir = "{{config_root}}"
+run = "bazel build //bin/web:site"
+
+[tasks.web-with-conformance]
+description = "Build the demo with strict results in bazel-bin/bin/web/site_with_conformance"
+dir = "{{config_root}}"
+run = "bazel build --config=conformance //bin/web:site_with_conformance"
+
+[tasks.web-test]
+description = "Test the packaged REPL in Chrome Headless Shell"
+dir = "{{config_root}}"
+run = "bazel test --sandbox_enable_loopback_device //bin/web:browser_test //bin/web:site_test //bin/web:web_test"
+
+[tasks.snapshot-coverage]
+description = "Report JavaScript snapshot coverage or check valid restores with --branches"
+usage = 'flag "--branches" help="Check restore line and branch exclusions (x86-64 Linux)"'
+dir = "{{config_root}}"
+shell = "bash -euo pipefail -c"
+run = '''
+if [[ ${usage_branches:-false} == true ]]; then
+  exec bazel test --config=branch_coverage --nobuild_tests_only //build/coverage:snapshots //build/coverage_report:all //tests/suites/coverage_report:all
+fi
+exec bazel build --config=source_coverage //build/coverage:snapshots
+'''
+
+[tasks.format]
+description = "Format Rust, Bazel, Markdown, JavaScript and WebAssembly text"
+dir = "{{config_root}}"
+shell = "bash -euo pipefail -c"
+run = '''
+sources() {
+    git ls-files -z --cached --others --exclude-standard -- "$@" |
+    while IFS= read -r -d '' path; do
+        if [[ -f "$path" && ! -L "$path" ]]; then
+            printf './%s\0' "$path"
+        fi
+    done
+}
+sources '*.bazel' '*.bzl' '*.star' ':(glob)**/BUILD' ':(glob)**/WORKSPACE' |
+    xargs -0 -r buildifier -mode=fix
+# Column-sensitive compiler pairs must keep matching source outside the edit.
+sources '*.rs' ':(exclude,glob)tests/suites/**/*_cases/*.pass.rs' ':(exclude,glob)tests/suites/**/*_cases/*.fail.rs' |
+    xargs -0 -r bazel run @rules_rust//tools/upstream_wrapper:rustfmt -- --config-path rustfmt.toml --config skip_children=true
+sources '*.md' '*.js' '*.wat' |
+    xargs -0 -r dprint fmt --allow-no-files
+'''
+
+[tasks.repin-crates]
+description = "Refresh Cargo and Bazel locks after editing the Starlark crate pins"
+dir = "{{config_root}}"
+shell = "bash -euo pipefail -c"
+run = '''
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+base=$(bazel info output_base)
+manifest=$(bazel cquery -c opt --output=files @crate_inputs//:Cargo.toml)
+cp "$base/$manifest" build/Cargo.lock "$tmp/"
+mkdir "$tmp/src"
+touch "$tmp/src/lib.rs"
+bazel run -c opt @rules_rust//tools/upstream_wrapper:cargo -- update --workspace --manifest-path "$tmp/Cargo.toml"
+cp "$tmp/Cargo.lock" build/Cargo.lock
+bazel fetch --lockfile_mode=update --repo=@crates
+'''

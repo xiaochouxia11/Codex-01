@@ -1,0 +1,63 @@
+load("//build:rust.bzl", "host_library", "host_test")
+
+host_library(
+    name = "snapshot_examples",
+    testonly = True,
+    src = "lib.rs",
+    visibility = [
+        "//tests/conformance:__subpackages__",
+        "//tests/oracles:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+    deps = ["//bin/snapshot_codec"],
+)
+
+host_test(
+    name = "rebind",
+    src = "rebind.rs",
+    compile_data = glob([
+        "rebind_cases/*.js",
+        "rebind_cases/*.js.in",
+    ]),
+    deps = [
+        ":snapshot_examples",
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "round_trip",
+    src = "round_trip.rs",
+    compile_data = glob([
+        "round_trip_cases/*.js",
+        "round_trip_cases/*.js.in",
+    ]),
+    deps = [
+        ":snapshot_examples",
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "regexp",
+    src = "regexp.rs",
+    compile_data = glob(["regexp_cases/*.js"]),
+    deps = [
+        ":snapshot_examples",
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "handles",
+    src = "handles.rs",
+    compile_data = glob(["handles_cases/*.js"]),
+    deps = [
+        ":snapshot_examples",
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)

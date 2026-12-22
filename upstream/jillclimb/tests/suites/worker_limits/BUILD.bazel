@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "host_binary", "host_test")
+
+host_binary(
+    name = "probe",
+    testonly = True,
+    src = "probe.rs",
+    deps = ["//tests/conformance/worker_limits"],
+)
+
+host_test(
+    name = "worker_limits_test",
+    size = "small",
+    src = "test.rs",
+    data = [":probe"],
+    env = {
+        "JILLCLIMB_TEST_PROGRAM": "WORKER_PROBE",
+        "WORKER_PROBE": "$(rootpath :probe)",
+    },
+    deps = ["//tests/conformance/worker_limits"],
+)
