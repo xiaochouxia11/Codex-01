@@ -1,8 +1,8 @@
 # openai/openai-agents-js 同步记录
 
 - 上游：https://github.com/openai/openai-agents-js
-- 上游提交：d0a1dfd30b3be752620b035ebcdce6fe21414951
-- 上游 tree：84318322cbe96f46d7533e85706f046fe9e82ad4
+- 上游提交：441e7e54e82995e2ec7142159fb285172c55f5f3
+- 上游 tree：686678c26cca0e99e15f2b784384b8c002f402c6
 - 目录：upstream/openai-agents-js/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
