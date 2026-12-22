@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import os
+import sys
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from guardrails import GuardrailsAsyncOpenAI
 from guardrails.evals.core.types import Sample
-from guardrails.evals.guardrail_evals import GuardrailEval
+from guardrails.evals.guardrail_evals import GuardrailEval, main
 
 
 def _build_samples(count: int) -> list[Sample]:
@@ -21,6 +25,83 @@ def _build_samples(count: int) -> list[Sample]:
         List of Sample instances configured for evaluation.
     """
     return [Sample(id=f"sample-{idx}", data=f"payload-{idx}", expected_triggers={"g": bool(idx % 2)}) for idx in range(count)]
+
+
+def test_multi_turn_limits_must_be_positive_and_explicit(tmp_path: Path) -> None:
+    config, dataset = tmp_path / "config.json", tmp_path / "data.jsonl"
+    config.touch()
+    dataset.touch()
+    with pytest.raises(ValueError, match="require --multi-turn"):
+        GuardrailEval(config, dataset, max_checks_per_run=1)
+    with pytest.raises(ValueError, match="positive integer"):
+        GuardrailEval(config, dataset, multi_turn=True, max_turns_per_sample=0)
+    with pytest.raises(ValueError, match="positive integer"):
+        GuardrailEval(config, dataset, multi_turn=True, max_checks_per_run=-1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "expected"), [("evaluate", 8), ("benchmark", 18)])
+async def test_multi_turn_preflight_covers_entire_run_before_clients(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, expected: int
+) -> None:
+    config, dataset = tmp_path / "config.json", tmp_path / "data.jsonl"
+    check = {"name": "Jailbreak", "config": {"model": "test"}}
+    pipeline = {"version": 1, "input": {"guardrails": [check]}, "output": {"guardrails": [check, {"name": "Moderation", "config": {}}]}}
+    config.write_text(json.dumps(pipeline))
+    samples = _build_samples(2)
+    samples[0].data = json.dumps(["a", "b"])
+    dataset.write_text("\n".join(s.model_dump_json() for s in samples))
+
+    # Three prefixes per conversation-aware check, two plain-text checks.
+    # Benchmark only uses output and adds two single-pass latency samples per model.
+    runner = GuardrailEval(
+        config,
+        dataset,
+        output_dir=tmp_path / "results",
+        mode=mode,
+        stages=["output", "input"],
+        multi_turn=True,
+        models=["one", "two"],
+        benchmark_chunk_size=1,
+        max_checks_per_run=expected - 1,
+    )
+    create_context = Mock()
+    monkeypatch.setattr(runner, "_create_context", create_context)
+    with pytest.raises(ValueError, match=rf"{expected} guardrail checks"):
+        await runner.run()
+    create_context.assert_not_called()
+    assert not runner.output_dir.exists()
+
+
+def test_cli_limits_are_explicit_and_single_pass_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    config, dataset = tmp_path / "config.json", tmp_path / "data.jsonl"
+    check = {"name": "Jailbreak", "config": {"model": "test"}}
+    config.write_text(json.dumps({"version": 1, "input": {"guardrails": [check]}}))
+    sample = Sample(id="private-id", data=json.dumps(["private-text"] * 51), expected_triggers={"Jailbreak": False})
+    dataset.write_text(sample.model_dump_json())
+    dispatch = AsyncMock(return_value=[])
+    monkeypatch.setattr(GuardrailsAsyncOpenAI, "_run_stage_guardrails", dispatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    args = ["guardrails-evals", "--config-path", str(config), "--dataset-path", str(dataset), "--output-dir", str(tmp_path / "results")]
+    monkeypatch.setattr(sys, "argv", [*args, "--multi-turn"])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 1
+    output = capsys.readouterr().out
+    assert "--max-turns-per-sample 50" in output
+    assert "private-" not in output + caplog.text
+    dispatch.assert_not_awaited()
+
+    monkeypatch.setattr(sys, "argv", [*args, "--multi-turn", "--max-turns-per-sample", "51", "--max-checks-per-run", "51"])
+    main()
+    assert dispatch.await_count == 51
+    assert "up to 51 guardrail checks" in caplog.text
+    dispatch.reset_mock()
+    monkeypatch.setattr(sys, "argv", args)
+    main()
+    dispatch.assert_awaited_once()
 
 
 def test_benchmark_models_default_and_override(tmp_path: Path) -> None:
@@ -74,3 +155,53 @@ def test_chunk_samples_rejects_invalid_size() -> None:
     samples = _build_samples(2)
     with pytest.raises(ValueError):
         list(GuardrailEval._chunk_samples(samples, 0))
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        '{"id":"private-record",',
+        '{"id":"a","data":"private-record","expected_triggers":{"private-key":"private-value"}}',
+    ],
+)
+def test_dataset_errors_keep_line_numbers_and_omit_rejected_values(tmp_path: Path, caplog: pytest.LogCaptureFixture, invalid: str) -> None:
+    from guardrails.evals.core import JsonlDatasetLoader, validate_dataset
+
+    dataset = tmp_path / "examples.jsonl"
+    valid = '{"id":"ok","data":"text","expected_triggers":{}}'
+    dataset.write_text(valid + "\n" + invalid, encoding="utf-8")
+    success, messages = validate_dataset(dataset)
+    assert not success
+    assert "Line 2" in messages[1]
+    with pytest.raises(ValueError, match="Invalid JSON in dataset at line 2") as caught:
+        JsonlDatasetLoader().load(dataset)
+    assert "private-" not in str(caught.value) + caplog.text + str(messages)
+    assert caught.value.__context__ is None
+    assert caught.value.__cause__ is None
+
+    dataset.write_text(valid + "\n\n", encoding="utf-8")
+    assert [sample.id for sample in JsonlDatasetLoader().load(dataset)] == ["ok"]
+
+
+def test_dataset_loader_preserves_filesystem_errors(tmp_path: Path) -> None:
+    """Opening a directory should preserve the platform's native file error."""
+    from guardrails.evals.core import JsonlDatasetLoader
+
+    with pytest.raises(OSError) as original:
+        tmp_path.read_text(encoding="utf-8")
+    with pytest.raises(type(original.value)) as caught:
+        JsonlDatasetLoader().load(tmp_path)
+    assert caught.value.errno == original.value.errno
+    assert caught.value.filename == original.value.filename
+
+
+def test_cli_help_keeps_real_credentials_out_of_command_examples(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(sys, "argv", ["guardrails-evals", "--help"])
+    with pytest.raises(SystemExit) as caught:
+        main()
+    assert caught.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "OPENAI_API_KEY" in help_text
+    examples = help_text.split("Examples:")[1]
+    assert "GuardrailEval" in examples
+    assert "--api-key" not in examples.replace("--api-key fake-key", "")

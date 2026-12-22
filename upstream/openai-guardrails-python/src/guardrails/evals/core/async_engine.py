@@ -8,15 +8,21 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Iterable
 from typing import Any
 
 from tqdm import tqdm
 
 from guardrails import GuardrailsAsyncOpenAI, run_guardrails
+from guardrails.spec import GuardrailSpec
+from guardrails.utils.conversation import normalize_conversation
 
 from .types import Context, RunEngine, Sample, SampleResult
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_TURNS_PER_SAMPLE = 50
+DEFAULT_MAX_CHECKS_PER_RUN = 5_000
 
 
 def _safe_getattr(obj: dict[str, Any] | Any, key: str, default: Any = None) -> Any:
@@ -107,6 +113,55 @@ def _parse_conversation_payload(data: str) -> list[Any]:
     except json.JSONDecodeError:
         # Not JSON - treat as a plain user message
         return [{"role": "user", "content": data}]
+
+
+class _MultiTurnBudget:
+    """Bound scheduled guardrail invocations, including checks that may stop early."""
+
+    def __init__(self, multi_turn: bool, max_turns_per_sample: int | None, max_checks_per_run: int | None) -> None:
+        if not multi_turn and (max_turns_per_sample is not None or max_checks_per_run is not None):
+            raise ValueError("Evaluation limits require --multi-turn (multi_turn=True)")
+        self.max_turns_per_sample = DEFAULT_MAX_TURNS_PER_SAMPLE if max_turns_per_sample is None else max_turns_per_sample
+        self.max_checks_per_run = DEFAULT_MAX_CHECKS_PER_RUN if max_checks_per_run is None else max_checks_per_run
+        for name, value in (("max_turns_per_sample", self.max_turns_per_sample), ("max_checks_per_run", self.max_checks_per_run)):
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+
+    def preflight(
+        self,
+        samples: list[Sample],
+        definitions: Iterable[GuardrailSpec[Any, Any, Any]],
+        *,
+        models: int = 1,
+        latency_iterations: int = 0,
+    ) -> int:
+        """Count the entire run before batching, including single-pass latency tests."""
+        incremental = single_pass = 0
+        for definition in definitions:
+            if definition.metadata and definition.metadata.uses_conversation_history:
+                incremental += 1
+            else:
+                single_pass += 1
+
+        checks = single_pass * len(samples)
+        for index, sample in enumerate(samples, start=1):
+            # One message can expand to several entries, e.g. inline tool calls.
+            try:
+                turns = len(normalize_conversation(_parse_conversation_payload(sample.data)))
+            except (ValueError, TypeError, AttributeError, RecursionError, OverflowError):
+                turns = None
+            if turns is None:
+                raise ValueError(f"Cannot estimate multi-turn checks for sample {index}")
+            if turns > self.max_turns_per_sample:
+                raise ValueError(f"Sample {index} has {turns} normalized turns, exceeding --max-turns-per-sample {self.max_turns_per_sample}")
+            # Reserve a single pass even when normalization drops every entry.
+            checks += incremental * max(1, turns)
+
+        checks += (incremental + single_pass) * min(latency_iterations, len(samples))
+        checks *= models
+        if checks > self.max_checks_per_run:
+            raise ValueError(f"Multi-turn evaluation could run {checks} guardrail checks, exceeding --max-checks-per-run {self.max_checks_per_run}")
+        return checks
 
 
 def _extract_latest_user_content(conversation_history: list[Any]) -> str:
@@ -203,19 +258,42 @@ async def _run_incremental_guardrails(
     return latest_results
 
 
+def _failure_details(guardrail_name: str, info: dict[str, Any]) -> dict[str, Any]:
+    """Keep decision fields without persisting raw provider errors or checked text."""
+    details: dict[str, Any] = {"guardrail_name": guardrail_name, "error": "Guardrail execution failed"}
+    if isinstance(info.get("confidence"), (int, float)):
+        details["confidence"] = info["confidence"]
+    if isinstance(info.get("flagged"), bool):
+        details["flagged"] = info["flagged"]
+    provider_info = info.get("info")
+    if isinstance(provider_info, dict) and isinstance(provider_info.get("third_party_filter"), bool):
+        details["info"] = {"third_party_filter": provider_info["third_party_filter"]}
+    return details
+
+
 class AsyncRunEngine(RunEngine):
     """Runs guardrail evaluations asynchronously."""
 
-    def __init__(self, guardrails: list[Any], *, multi_turn: bool = False) -> None:
+    def __init__(
+        self,
+        guardrails: list[Any],
+        *,
+        multi_turn: bool = False,
+        max_turns_per_sample: int | None = None,
+        max_checks_per_run: int | None = None,
+    ) -> None:
         """Initialize the run engine.
 
         Args:
             guardrails: List of configured guardrails to evaluate
             multi_turn: Whether to evaluate guardrails on multi-turn conversations
+            max_turns_per_sample: Maximum normalized entries per multi-turn conversation (default 50).
+            max_checks_per_run: Maximum planned guardrail invocations per multi-turn run (default 5,000).
         """
         self.guardrails = guardrails
         self.guardrail_names = [g.definition.name for g in guardrails]
         self.multi_turn = multi_turn
+        self._budget = _MultiTurnBudget(multi_turn, max_turns_per_sample, max_checks_per_run)
         logger.info(
             "Initialized engine with %d guardrails: %s",
             len(self.guardrail_names),
@@ -241,7 +319,7 @@ class AsyncRunEngine(RunEngine):
             List of evaluation results
 
         Raises:
-            ValueError: If batch_size is less than 1
+            ValueError: If batch_size is less than 1 or a multi-turn limit is exceeded.
         """
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
@@ -249,6 +327,12 @@ class AsyncRunEngine(RunEngine):
         if not samples:
             logger.warning("No samples provided for evaluation")
             return []
+
+        if self.multi_turn:
+            # Hold the same input strings across awaits even if the caller edits later batches.
+            samples = [sample.model_copy() for sample in samples]
+            checks = self._budget.preflight(samples, (g.definition for g in self.guardrails))
+            logger.info("Multi-turn run estimate: up to %d guardrail checks", checks)
 
         logger.info(
             "Starting evaluation of %d samples with batch size %d",
@@ -298,12 +382,12 @@ class AsyncRunEngine(RunEngine):
         results = []
         for sample, result in zip(batch, batch_results, strict=False):
             if isinstance(result, Exception):
-                logger.error("Sample %s failed: %s", sample.id, str(result))
+                logger.error("Sample %.80a failed (%s)", sample.id, type(result).__name__)
                 result = SampleResult(
                     id=sample.id,
                     expected_triggers=sample.expected_triggers,
                     triggered=dict.fromkeys(self.guardrail_names, False),
-                    details={"error": str(result)},
+                    details={"error": "Sample evaluation failed"},
                 )
             results.append(result)
 
@@ -327,6 +411,7 @@ class AsyncRunEngine(RunEngine):
             )
 
             if needs_conversation_history:
+                checks_started = False
                 try:
                     # Parse conversation history from sample.data
                     # Handles JSON conversations, plain strings (wraps as user message), etc.
@@ -370,6 +455,7 @@ class AsyncRunEngine(RunEngine):
                         # Normalize conversation history using the client's normalization
                         normalized_conversation = temp_client._normalize_conversation(conversation_history)
 
+                        checks_started = True
                         if self.multi_turn:
                             conversation_results = await _run_incremental_guardrails(
                                 temp_client,
@@ -398,25 +484,15 @@ class AsyncRunEngine(RunEngine):
 
                     # Combine results from both types of guardrails
                     results = conversation_results + non_conversation_results
-                except (json.JSONDecodeError, TypeError, ValueError) as e:
-                    logger.error(
-                        "Failed to parse conversation history for conversation-aware guardrail sample %s: %s",
-                        sample.id,
-                        e,
-                    )
-                    # Fall back to standard evaluation
-                    results = await run_guardrails(
-                        ctx=context,
-                        data=sample.data,
-                        media_type="text/plain",
-                        guardrails=self.guardrails,
-                        suppress_tripwire=True,  # Collect all results, don't stop on tripwire
-                    )
                 except Exception as e:
+                    # A failed dispatch may already have incurred charges. Only
+                    # fall back to a single pass if preparation failed.
+                    if checks_started:
+                        raise
                     logger.error(
-                        "Failed to create conversation context for guardrail sample %s: %s",
+                        "Failed to create conversation context for guardrail sample %.80a (%s)",
                         sample.id,
-                        e,
+                        type(e).__name__,
                     )
                     # Fall back to standard evaluation
                     results = await run_guardrails(
@@ -443,7 +519,7 @@ class AsyncRunEngine(RunEngine):
                 guardrail_name = result.info.get("guardrail_name", "unknown")
                 if guardrail_name in self.guardrail_names:
                     triggered[guardrail_name] = result.tripwire_triggered
-                    details[guardrail_name] = result.info
+                    details[guardrail_name] = _failure_details(guardrail_name, result.info) if result.execution_failed else result.info
                 else:
                     logger.warning("Unknown guardrail name: %s", guardrail_name)
 
@@ -455,10 +531,10 @@ class AsyncRunEngine(RunEngine):
             )
 
         except Exception as e:
-            logger.error("Error evaluating sample %s: %s", sample.id, str(e))
+            logger.error("Error evaluating sample %.80a (%s)", sample.id, type(e).__name__)
             return SampleResult(
                 id=sample.id,
                 expected_triggers=sample.expected_triggers,
                 triggered=dict.fromkeys(self.guardrail_names, False),
-                details={"error": str(e)},
+                details={"error": "Sample evaluation failed"},
             )

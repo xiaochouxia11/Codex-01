@@ -5,18 +5,24 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from openai import AsyncOpenAI
+    from pathlib import Path
 
-    from guardrails.client import GuardrailsAsyncOpenAI
 
 import json
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from openai import AsyncOpenAI
 
 import guardrails.evals.core.async_engine as async_engine_module
-from guardrails.evals.core.types import Context, Sample
+from guardrails import GuardrailsAsyncOpenAI, instantiate_guardrails
+from guardrails.evals.core.benchmark_calculator import BenchmarkMetricsCalculator
+from guardrails.evals.core.json_reporter import JsonResultsReporter
+from guardrails.evals.core.types import Context, GuardrailMetrics, Sample
+from guardrails.evals.core.visualizer import BenchmarkVisualizer
+from guardrails.runtime import ConfigBundle, GuardrailConfig
 from guardrails.types import GuardrailResult
 
 
@@ -125,6 +131,75 @@ def test_parse_conversation_payload_wraps_non_json_as_user_message() -> None:
 
 
 @pytest.mark.asyncio
+async def test_multi_turn_budget_checks_all_batches_and_normalized_tool_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    bundle = ConfigBundle(guardrails=[GuardrailConfig(name="Jailbreak", config={"model": "test"})])
+    guardrails = instantiate_guardrails(bundle)
+    client = Mock()
+    monkeypatch.setattr(async_engine_module, "GuardrailsAsyncOpenAI", client)
+    context = Context(cast("AsyncOpenAI", Mock()))
+    message = {"role": "assistant", "tool_calls": [{"function": {"name": "tool"}}] * 50}
+    samples = [
+        Sample(id="one", data="hello", expected_triggers={}),
+        Sample(id="two", data=json.dumps({"messages": [message]}), expected_triggers={}),
+    ]
+    engine = async_engine_module.AsyncRunEngine(guardrails, multi_turn=True)
+    with pytest.raises(ValueError, match="Sample 2 has 51 normalized turns"):
+        await engine.run(context, samples, batch_size=1)
+    engine = async_engine_module.AsyncRunEngine(guardrails, multi_turn=True, max_turns_per_sample=51, max_checks_per_run=51)
+    with pytest.raises(ValueError, match="52 guardrail checks"):
+        await engine.run(context, samples, batch_size=1)
+    client.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_text_only_checks_respect_turn_limit_but_run_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    bundle = ConfigBundle(guardrails=[GuardrailConfig(name="Moderation", config={})])
+    engine = async_engine_module.AsyncRunEngine(instantiate_guardrails(bundle), multi_turn=True, max_turns_per_sample=2, max_checks_per_run=1)
+    dispatch = AsyncMock(return_value=[])
+    monkeypatch.setattr(async_engine_module, "run_guardrails", dispatch)
+    context = Context(cast("AsyncOpenAI", Mock()))
+    sample = Sample(id="text", data=json.dumps(["a", "b", "c"]), expected_triggers={})
+    with pytest.raises(ValueError, match="3 normalized turns"):
+        await engine.run(context, [sample], batch_size=1)
+    dispatch.assert_not_awaited()
+    sample.data = json.dumps(["a", "b"])
+    await engine.run(context, [sample], batch_size=1)
+    dispatch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_later_batches_use_the_preflight_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
+    bundle = ConfigBundle(guardrails=[GuardrailConfig(name="Jailbreak", config={"model": "test"})])
+    engine = async_engine_module.AsyncRunEngine(instantiate_guardrails(bundle), multi_turn=True, max_checks_per_run=2)
+    samples = [Sample(id=text, data=text, expected_triggers={}) for text in ("first", "second")]
+    seen = []
+
+    async def dispatch(*args: Any, conversation_history: list[dict[str, Any]], **kwargs: Any) -> list[GuardrailResult]:
+        seen.append(conversation_history[-1]["content"])
+        samples[1].data = json.dumps(["changed"] * 60)
+        return []
+
+    monkeypatch.setattr(GuardrailsAsyncOpenAI, "_run_stage_guardrails", dispatch)
+    await engine.run(Context(cast("AsyncOpenAI", Mock())), samples, batch_size=1)
+    assert seen == ["first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_failed_turn_cannot_replay_checks_beyond_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    bundle = ConfigBundle(guardrails=[GuardrailConfig(name="Jailbreak", config={"model": "test"})])
+    engine = async_engine_module.AsyncRunEngine(instantiate_guardrails(bundle), multi_turn=True, max_checks_per_run=2)
+    dispatch = AsyncMock(side_effect=[[], ValueError("private-provider-error")])
+    fallback = AsyncMock(return_value=[])
+    monkeypatch.setattr(GuardrailsAsyncOpenAI, "_run_stage_guardrails", dispatch)
+    monkeypatch.setattr(async_engine_module, "run_guardrails", fallback)
+    sample = Sample(id="two", data=json.dumps(["a", "b"]), expected_triggers={})
+    (result,) = await engine.run(Context(cast("AsyncOpenAI", Mock())), [sample], 1)
+    assert dispatch.await_count == 2
+    fallback.assert_not_awaited()
+    assert result.details == {"error": "Sample evaluation failed"}
+
+
+@pytest.mark.asyncio
 async def test_mixed_conversation_and_non_conversation_guardrails() -> None:
     """Mixed samples should evaluate both conversation-aware and non-conversation-aware guardrails."""
 
@@ -229,3 +304,68 @@ async def test_mixed_conversation_and_non_conversation_guardrails() -> None:
         # Restore original implementations
         async_engine_module.__dict__["GuardrailsAsyncOpenAI"] = original_client
         async_engine_module.__dict__["run_guardrails"] = original_run_guardrails
+
+
+@pytest.mark.asyncio
+async def test_failed_evaluations_keep_private_payloads_out_of_logs_and_reports(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def fail_check(*, data: str, **kwargs: Any) -> list[GuardrailResult]:
+        if data == "raise":
+            raise ValueError("private-exception")
+        return [
+            GuardrailResult(
+                tripwire_triggered=False,
+                execution_failed=True,
+                original_exception=ValueError("private-error"),
+                info={"guardrail_name": "check", "error": "private-output", "confidence": 0.25, "info": {"text": data}},
+            )
+        ]
+
+    monkeypatch.setattr(async_engine_module, "run_guardrails", fail_check)
+    engine = async_engine_module.AsyncRunEngine([SimpleNamespace(definition=SimpleNamespace(name="check", metadata=None))])
+    context = Context(guardrail_llm=cast("AsyncOpenAI", SimpleNamespace()))
+    sample_id = "id\nFORGED\r\x1b[31m" + "z" * 200
+    samples = [Sample(id=sample_id, data="raise", expected_triggers={}), Sample(id="two", data="private-input", expected_triggers={})]
+    results = await engine.run(context, samples, batch_size=2)
+    assert results[0].id == sample_id
+    assert results[1].details["check"]["confidence"] == 0.25
+    BenchmarkMetricsCalculator()._extract_labels_and_scores(results, "check")
+    BenchmarkVisualizer(tmp_path)._extract_roc_data(results, "check")
+
+    metrics = GuardrailMetrics(
+        true_positives=0, false_positives=0, true_negatives=0, false_negatives=0, total_samples=2, precision=0, recall=0, f1_score=0
+    )
+    JsonResultsReporter().save(results, {"check": metrics}, tmp_path)
+    report = next(tmp_path.glob("*/eval_results.jsonl")).read_text()
+    assert len(report.splitlines()) == 2
+    assert json.loads(report.splitlines()[0])["id"] == sample_id
+    assert "private-" not in report + caplog.text
+    assert "FORGED" in caplog.text
+    assert "\nFORGED" not in caplog.text
+    assert "\x1b" not in caplog.text
+    assert "z" * 81 not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_provider_errors_are_redacted_before_logging_and_keep_filter_flags(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    bundle = ConfigBundle(guardrails=[GuardrailConfig(name="Moderation", config={}), GuardrailConfig(name="Jailbreak", config={"model": "gpt-test"})])
+    engine = async_engine_module.AsyncRunEngine(instantiate_guardrails(bundle))
+    sample = Sample(id="a", data="private-input", expected_triggers={"Moderation": False, "Jailbreak": False})
+    client = AsyncOpenAI(api_key="test")
+    moderate = AsyncMock(side_effect=ValueError("private-moderation"))
+    classify = AsyncMock(side_effect=RuntimeError("content_filter private-chat"))
+    monkeypatch.setattr(client, "moderations", SimpleNamespace(create=moderate))
+    monkeypatch.setattr(client, "chat", SimpleNamespace(completions=SimpleNamespace(create=classify)))
+    (result,) = await engine.run(Context(client), [sample], 1)
+
+    moderate.assert_awaited_once()
+    classify.assert_awaited_once()
+    assert "private-" not in caplog.text + result.model_dump_json()
+    assert "error" in result.details["Moderation"]
+    assert result.triggered["Jailbreak"] is False
+    assert result.details["Jailbreak"]["flagged"] is True
+    assert result.details["Jailbreak"]["info"]["third_party_filter"] is True
+    assert result.details["Jailbreak"]["confidence"] == 1.0
