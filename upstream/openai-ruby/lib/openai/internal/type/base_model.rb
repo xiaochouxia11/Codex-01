@@ -8,7 +8,19 @@ module OpenAI
         extend OpenAI::Internal::Type::Converter
         extend OpenAI::Internal::Util::SorbetRuntimeSupport
 
+        MCP_SECRET_FIELDS = {authorization: true, headers: true, server_url: true}.freeze
+        MCP_STDIO_SECRET_FIELDS = {env: true}.freeze
+        MCP_TOOL_SECRETS = MCP_SECRET_FIELDS
+          .merge(transport: MCP_SECRET_FIELDS.merge(MCP_STDIO_SECRET_FIELDS).freeze)
+          .freeze
         DOMAIN_SECRET_FIELDS = {value: true}.freeze
+
+        # These endpoints send only the wrapped value. Cover the wire fields in
+        # extra_body while keeping the original wrapper protected there too.
+        private_class_method def self.wrapped_body_secrets(field, body)
+          override = body.merge(field => body).freeze
+          {field => body, :request_options => {extra_body: override}.freeze}.freeze
+        end
 
         # The generated models own the wire fields. This SDK policy governs only
         # diagnostics, including the raw nested hash returned before coercion.
@@ -29,16 +41,54 @@ module OpenAI
           end
           .freeze
 
+        # Cover both raw request hashes and nested models inspected on their own.
+        AGENT_ENVIRONMENT_SECRETS = begin
+          command = {command: true}.freeze
+          file = {data: true}.freeze
+          capability = {source: file}.freeze
+          hosted = {env: true, setup_commands: command, files: file, plugins: capability, skills: capability}.freeze
+          agent = {default_environment: hosted}.freeze
+          target = {environment: hosted}.freeze
+          schedule = {target: target}.freeze
+          beta = "OpenAI::Models::Beta"
+          agents = "#{beta}::Agents"
+          session = "#{agents}::SessionCreateParams"
+          {
+            "#{beta}::AgentCreateParams" => agent,
+            "#{beta}::AgentUpdateParams" => agent,
+            "#{session}::Agent" => agent,
+            session => {agent: agent, environment: hosted}.freeze,
+            "#{beta}::AgentCreateParams::DefaultEnvironment::OpenAIHosted" => hosted,
+            "#{beta}::AgentUpdateParams::DefaultEnvironment::OpenAIHosted" => hosted,
+            "#{session}::Agent::DefaultEnvironment::OpenAIHosted" => hosted,
+            "#{beta}::EnvironmentParam::OpenAIHosted" => hosted,
+            "#{agents}::EnvironmentCreateParams" => target,
+            "#{agents}::EnvironmentCreateParams::Environment" => hosted,
+            "#{agents}::Environments::TemplateCreateParams" => hosted,
+            "#{agents}::Environments::TemplateUpdateParams" => hosted,
+            "#{agents}::Environments::FileCreateParams" => wrapped_body_secrets(:hosted_environment_file_param, file),
+            "#{agents}::AutomationCreateParams" => wrapped_body_secrets(:create_automation_params, schedule),
+            "#{agents}::AutomationUpdateParams" => schedule,
+            "#{agents}::AutomationScheduleParam::Once" => schedule,
+            "#{agents}::AutomationScheduleParam::Periodic" => schedule,
+            "#{agents}::AutomationTargetParam::NewSession" => target,
+            "#{beta}::SetupCommandParam" => command,
+            "#{beta}::HostedEnvironmentFileParam::Inline" => file,
+            "#{beta}::InlineCapabilitySourceParam" => file,
+            "#{beta}::HostedPluginParam" => capability,
+            "#{beta}::HostedSkillParam::Inline" => capability
+          }.freeze
+        end
+
         # Input and output items can still be raw hashes when diagnostics are rendered.
         TOOL_UPDATE_SECRETS = begin
-          mcp = {authorization: true, headers: true, server_url: true}.freeze
           mask = {image_url: true}.freeze
           image = {input_image_mask: mask}.freeze
           source = {data: true}.freeze
           skill = {source: source}.freeze
           container = {skills: skill}.freeze
           shell = {environment: container}.freeze
-          entry = {definition: mcp.merge(image, shell).freeze}.freeze
+          entry = {definition: MCP_SECRET_FIELDS.merge(image, shell).freeze}.freeze
           changes = {add: entry, replace: entry}.freeze
           update = {tools: changes}.freeze
           request = {input: update}.freeze
@@ -66,7 +116,9 @@ module OpenAI
             fields["#{prefix}ContainerAuto"] = container
             fields["#{prefix}InlineSkill"] = skill
             fields["#{prefix}InlineSkillSource"] = source
-            fields["#{prefix}Tool::Mcp"] = mcp
+            fields["#{prefix}Tool::Mcp"] = MCP_SECRET_FIELDS
+            fields["#{prefix}ToolDefinition::Mcp"] = MCP_SECRET_FIELDS
+            fields["#{prefix}ResponseToolSearchOutputItemParam::Tool::Mcp"] = MCP_SECRET_FIELDS
             fields["#{prefix}Tool::ImageGeneration"] = image
             fields["#{prefix}Tool::ImageGeneration::InputImageMask"] = mask
             fields["#{prefix}ToolDefinitionEntry"] = entry
@@ -81,7 +133,17 @@ module OpenAI
 
         DIAGNOSTIC_SECRETS = {
           **VAULT_SECRETS,
+          **AGENT_ENVIRONMENT_SECRETS,
           **TOOL_UPDATE_SECRETS,
+          "OpenAI::Models::Live::McpTool" => MCP_SECRET_FIELDS,
+          "OpenAI::Models::Beta::AgentTool::Mcp" => MCP_TOOL_SECRETS,
+          "OpenAI::Models::Beta::AgentToolParam::Mcp" => MCP_TOOL_SECRETS,
+          "OpenAI::Models::Beta::McpTransportParam::HTTP" => MCP_SECRET_FIELDS,
+          "OpenAI::Models::Beta::McpTransportParam::Stdio" => MCP_STDIO_SECRET_FIELDS,
+          "OpenAI::Models::Beta::McpTransport::HTTP" => MCP_SECRET_FIELDS,
+          "OpenAI::Models::Realtime::RealtimeResponseCreateMcpTool" => MCP_SECRET_FIELDS,
+          "OpenAI::Models::Realtime::RealtimeToolsConfigUnion::Mcp" => MCP_SECRET_FIELDS,
+          "OpenAI::Models::Realtime::RealtimeSessionCreateResponse::Tool::McpTool" => MCP_SECRET_FIELDS,
           "OpenAI::Models::Admin::Organization::AdminAPIKeyCreateResponse" => {value: true}.freeze,
           # Receiver URLs can contain credentials in the path or query.
           "OpenAI::Models::Admin::Organization::OrganizationWebhookEndpoint" => {url: true}.freeze,
@@ -110,7 +172,7 @@ module OpenAI
           "OpenAI::Models::Audio::TranscriptionCreateParams" => {file: true}.freeze,
           "OpenAI::Models::Audio::TranslationCreateParams" => {file: true}.freeze,
           "OpenAI::Models::Audio::VoiceConsentCreateParams" => {recording: true}.freeze,
-          "OpenAI::Models::Audio::VoiceCreateParams" => {body: {audio_sample: true}.freeze}.freeze,
+          "OpenAI::Models::Audio::VoiceCreateParams" => wrapped_body_secrets(:body, {audio_sample: true}.freeze),
           "OpenAI::Models::Audio::VoiceCreateParams::Body::AudioSample" => {audio_sample: true}.freeze,
           "OpenAI::Models::SkillCreateParams" => {files: true}.freeze,
           "OpenAI::Models::Skills::VersionCreateParams" => {files: true}.freeze,
@@ -118,7 +180,16 @@ module OpenAI
           "OpenAI::Models::Beta::BetaContainerNetworkPolicyDomainSecret" => DOMAIN_SECRET_FIELDS
         }.freeze
 
-        private_constant :VAULT_SECRETS, :TOOL_UPDATE_SECRETS, :DOMAIN_SECRET_FIELDS, :DIAGNOSTIC_SECRETS
+        private_constant(
+          :VAULT_SECRETS,
+          :MCP_SECRET_FIELDS,
+          :MCP_TOOL_SECRETS,
+          :MCP_STDIO_SECRET_FIELDS,
+          :AGENT_ENVIRONMENT_SECRETS,
+          :TOOL_UPDATE_SECRETS,
+          :DOMAIN_SECRET_FIELDS,
+          :DIAGNOSTIC_SECRETS
+        )
 
         class << self
           # @api private
@@ -563,9 +634,9 @@ module OpenAI
 
               result = case x
               in OpenAI::Internal::Type::BaseModel
-                if redact_signing_secrets && secrets.nil?
+                if redact_signing_secrets
                   owner = x.class.ancestors.find { DIAGNOSTIC_SECRETS.key?(_1.name) }
-                  secrets = DIAGNOSTIC_SECRETS[owner.name] if owner
+                  secrets = merge_diagnostic_secrets(secrets, DIAGNOSTIC_SECRETS.fetch(owner.name)) if owner
                 end
 
                 if convert
@@ -587,10 +658,17 @@ module OpenAI
 
               in Hash
                 # A raw update can be nested in any event, before model coercion.
-                if redact_signing_secrets && secrets.nil? && (x.key?(:tools) || x.key?("tools"))
+                if redact_signing_secrets
                   type = x.fetch(:type, nil) || x.fetch("type", nil)
-                  if type == :configuration_update || type == "configuration_update"
-                    secrets = TOOL_UPDATE_SECRETS.fetch("OpenAI::Models::Responses::ResponseConfigurationUpdateItem")
+                  case type
+                  when :configuration_update, "configuration_update"
+                    if x.key?(:tools) || x.key?("tools")
+                      update = TOOL_UPDATE_SECRETS.fetch("OpenAI::Models::Responses::ResponseConfigurationUpdateItem")
+                      secrets = merge_diagnostic_secrets(secrets, update)
+                    end
+
+                  when :mcp, "mcp"
+                    secrets = merge_diagnostic_secrets(secrets, MCP_TOOL_SECRETS)
                   end
                 end
 
@@ -656,10 +734,22 @@ module OpenAI
             result
           end
 
+          # A nested model can add redactions without weakening the enclosing policy.
+          private def merge_diagnostic_secrets(outer, inner)
+            return inner if outer.nil? || outer.equal?(inner)
+            return true if outer == true || inner == true
+
+            outer.merge(inner) { |_, left, right| merge_diagnostic_secrets(left, right) }
+          end
+
           private def diagnostic_secret(secrets, key)
             # A containing model can still hold the unconverted array of JSON hashes.
             return DOMAIN_SECRET_FIELDS if key == :domain_secrets || key == "domain_secrets"
             return if secrets.nil?
+
+            if key == :request_options || key == "request_options"
+              return secrets.fetch(:request_options) { {extra_body: secrets} }
+            end
 
             secrets[key] || secrets.find { |name, _| name.to_s == key }&.last
           end

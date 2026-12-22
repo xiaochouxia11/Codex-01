@@ -6,17 +6,130 @@ class OpenAI::Test::ResponseMediaAliasTest < Minitest::Test
   include OpenAI::Test::ResponsesWebSocketConnectionTestSupport
 
   class Capture < OpenAI::HTTPClient
-    attr_reader :input
-    attr_writer :output
+    attr_reader :input, :tools
+    attr_writer :output, :response_tools
 
     def execute(request)
-      @input = JSON.parse(request.body).fetch("input")
+      body = JSON.parse(request.body)
+      @input = body.fetch("input")
+      @tools = body["tools"]
       OpenAI::HTTPClient::Response.new(
         status: 200,
         headers: {"content-type" => "application/json"},
-        body: [JSON.generate(id: "resp_test", output: @output || [])]
+        body: [JSON.generate(id: "resp_test", output: @output || [], tools: @response_tools || [])]
       )
     end
+  end
+
+  def test_response_preview_tools_are_filtered_on_replay_only
+    transport = Capture.new
+    returned_tools = %w[web_search_preview web_search_preview_2025_03_11 web_search].map do |type|
+      {type: type, search_content_types: ["text"]}
+    end
+
+    transport.response_tools = returned_tools
+    api = client(http_client: transport)
+
+    [api.responses, api.beta.responses].each do |responses|
+      result = responses.create(model: "test", input: "Search")
+      previews = result.tools.first(2)
+      assert_equal([[:text], [:text]], previews.map(&:search_content_types))
+
+      responses.create(model: "test", input: "Continue", tools: result.tools)
+      assert_equal(returned_tools.map { _1.fetch(:type) }, transport.tools.map { _1.fetch("type") })
+      transport.tools.first(2).each { refute(_1.key?("search_content_types")) }
+      assert_equal(["text"], transport.tools.last.fetch("search_content_types"))
+      previews.each { assert_equal(["text"], JSON.parse(_1.to_json).fetch("search_content_types")) }
+    end
+  end
+
+  def test_response_preview_tools_are_filtered_in_nested_replay_items
+    transport = Capture.new
+    transport.response_tools = %w[web_search_preview web_search_preview_2025_03_11 web_search].map do |type|
+      {type: type, search_content_types: ["text"]}
+    end
+    api = client(http_client: transport)
+
+    [api.responses, api.beta.responses].each do |responses|
+      result = responses.create(model: "test", input: "Search")
+      input = [
+        {type: :additional_tools, role: :developer, tools: result.tools},
+        {type: :tool_search_output, tools: result.tools}
+      ]
+      responses.create(model: "test", input: input)
+
+      assert_equal(%w[additional_tools tool_search_output], transport.input.map { _1.fetch("type") })
+      transport.input.each do |item|
+        tools = item.fetch("tools")
+        tools.first(2).each { refute(_1.key?("search_content_types")) }
+        assert_equal(["text"], tools.last.fetch("search_content_types"))
+      end
+
+      result.tools.first(2).each { assert_equal(["text"], JSON.parse(_1.to_json).fetch("search_content_types")) }
+    end
+  end
+
+  def test_response_preview_tools_are_filtered_in_eval_sampling_params
+    preview = OpenAI::Responses::WebSearchPreviewTool.new(type: :web_search_preview, search_content_types: [:text])
+    regular = OpenAI::Responses::WebSearchTool.new(type: :web_search, search_content_types: [:text])
+    params, = OpenAI::Evals::RunCreateParams.dump_request(
+      data_source: {
+        type: :responses,
+        source: {type: :file_id, id: "file_test"},
+        sampling_params: {tools: [preview, regular]}
+      }
+    )
+
+    tools = params.fetch(:data_source).fetch(:sampling_params).fetch(:tools)
+    refute(tools.first.key?(:search_content_types))
+    assert_equal([:text], tools.last.fetch(:search_content_types))
+    assert_equal(["text"], JSON.parse(preview.to_json).fetch("search_content_types"))
+  end
+
+  def test_response_preview_tools_are_filtered_in_inline_tool_updates
+    transport = Capture.new
+    api = client(http_client: transport)
+    update = {
+      type: :configuration_update,
+      tools: {
+        add: [
+          {definition: {type: :web_search_preview, search_content_types: [:text]}},
+          {definition: {type: :web_search, search_content_types: [:text]}}
+        ]
+      }
+    }
+
+    [api.responses, api.beta.responses].each do |responses|
+      responses.create(model: "test", input: [update])
+      entries = transport.input.first.fetch("tools").fetch("add")
+      refute(entries.first.fetch("definition").key?("search_content_types"))
+      assert_equal(["text"], entries.last.fetch("definition").fetch("search_content_types"))
+    end
+  end
+
+  def test_response_preview_tools_are_filtered_on_websocket_requests
+    socket = FakeSocket.new
+    preview = {type: :web_search_preview, search_content_types: [:text]}
+    regular = {type: :web_search, search_content_types: [:text]}
+    client.responses.connect(transport: FakeTransport.new(socket)) do |connection|
+      connection.response.create(model: "test", tools: [preview, regular])
+      connection.send_event(
+        "type" => "response.create",
+        "tools" => [
+          {"type" => "web_search_preview_2025_03_11", "search_content_types" => ["text"]},
+          {"type" => "web_search", "search_content_types" => ["text"]}
+        ]
+      )
+    end
+
+    assert_equal(2, socket.writes.length)
+    socket.writes.each do |payload|
+      tools = JSON.parse(payload).fetch("tools")
+      refute(tools.first.key?("search_content_types"))
+      assert_equal(["text"], tools.last.fetch("search_content_types"))
+    end
+
+    assert_equal([:text], preview.fetch(:search_content_types))
   end
 
   def test_only_responses_accepts_timing_and_configuration_history
@@ -498,6 +611,22 @@ class OpenAI::Test::ResponseMediaAliasTest < Minitest::Test
     end
   end
 
+  def test_tool_output_dispatch_does_not_stringify_nested_discriminators
+    transport = Capture.new
+    api = client(http_client: transport)
+    nested = 80.times.reduce("unknown") { |value, _| [value] }
+    def nested.to_s = raise "unexpected discriminator conversion"
+
+    input = %i[function_call_output custom_tool_call_output].map do |type|
+      {type: type, call_id: "call_#{type}", output: [{type: nested}, {"type" => nested}]}
+    end
+
+    [api.responses, api.beta.responses].each do |responses|
+      responses.create(model: "test", input: input)
+      assert_equal(JSON.parse(JSON.generate(input)), transport.input)
+    end
+  end
+
   def test_tool_audio_uses_wire_format_without_rewriting_its_siblings
     transport = Capture.new
     api = client(http_client: transport)
@@ -631,6 +760,55 @@ class OpenAI::Test::ResponseMediaAliasTest < Minitest::Test
         assert_nil(transport.input)
       end
     end
+  end
+
+  def test_tool_results_reject_duplicate_caller_keys_before_sending
+    transport = Capture.new
+    api = client(http_client: transport)
+    direct = {type: "direct"}
+    program = {type: "program", caller_id: "prog_other"}
+    audio = {"type" => "input_audio", "file_id" => "file-audio"}
+    conflicts = [
+      {"caller" => direct, "caller_" => program},
+      {caller_: program, caller: direct},
+      {:caller => direct, "caller_" => program},
+      {"caller" => direct, :caller => program}
+    ]
+    [api.responses, api.beta.responses].each do |responses|
+      %w[function_call_output custom_tool_call_output].product(conflicts).each do |type, conflict|
+        item = {"type" => type, "call_id" => "call_1", "output" => [audio]}.merge(conflict).freeze
+        assert_raises(ArgumentError) { responses.create(model: "test", input: [item]) }
+        assert_raises(ArgumentError) { responses.compact(model: "test", input: [item]) }
+        assert_raises(ArgumentError) { responses.input_tokens.count(model: "test", input: [item]) }
+        assert_nil(transport.input)
+      end
+    end
+  end
+
+  def test_tool_output_checks_only_stored_caller_keys_on_the_result
+    transport = Capture.new
+    api = client(http_client: transport)
+    audio = {type: :input_audio, file_id: "file-audio"}
+    item = IndifferentHash[
+      "type" => "custom_tool_call_output",
+      "call_id" => "call_1",
+      "output" => [audio],
+      "caller" => {type: "direct"},
+      "future" => {caller_: "keep"}
+    ]
+      .freeze
+    [api.responses, api.beta.responses].each do |responses|
+      responses.create(model: "test", input: [item])
+      assert_equal(JSON.parse(JSON.generate([item])), transport.input)
+    end
+
+    result = OpenAI::Responses::ResponseFunctionToolCallOutputItem.new(
+      call_id: "call_1",
+      output: [audio],
+      caller: {type: "direct"},
+      caller_: nil
+    )
+    assert_raises(ArgumentError) { api.responses.create(model: "test", input: [result]) }
   end
 
   def test_typed_tool_audio_preserves_caller_alias_on_result_hashes
