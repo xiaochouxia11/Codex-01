@@ -24,8 +24,7 @@ import {
   normalizeConversation,
 } from './utils/conversation';
 import { getGuardrailFailure } from './utils/guardrail-failure';
-
-const ZERO_WIDTH_CHARACTERS = /(?:\u200B|\u200C|\u200D|\u2060|\uFEFF)/g;
+import { foldedPii, maskFoldedParts, maskPii, normalizePii, piiMatcher } from './utils/pii';
 
 type UnknownFunction = (...args: unknown[]) => unknown;
 
@@ -205,10 +204,12 @@ export abstract class GuardrailsBaseClient {
     }
 
     const piiMappings: Record<string, string> = {};
+    const folded: Record<string, string> = {};
     let maskedTextOverride: string | undefined;
     for (const result of preflightResults) {
       if (result.info && 'detected_entities' in result.info) {
         const detected = result.info.detected_entities as Record<string, string[]>;
+        Object.assign(folded, foldedPii.get(detected));
         for (const [entityType, entities] of Object.entries(detected)) {
           for (const entity of entities) {
             piiMappings[entity] = `<${entityType}>`;
@@ -224,35 +225,17 @@ export abstract class GuardrailsBaseClient {
       return data;
     }
 
-    const normalizeForMasking = (text: string): string =>
-      text.normalize('NFKC').replace(ZERO_WIDTH_CHARACTERS, '');
-
     const originalStringData = typeof data === 'string' ? data : undefined;
+    const findMatches = piiMatcher(piiMappings);
 
     const maskText = (text: string): string => {
       if (typeof text !== 'string') {
         return text as unknown as string;
       }
 
-      const hasMappings = Object.keys(piiMappings).length > 0;
-      const normalizedOriginal = normalizeForMasking(text);
-      let maskedText = normalizedOriginal;
-      const sortedPii = Object.entries(piiMappings).sort((a, b) => b[0].length - a[0].length);
-
-      if (hasMappings) {
-        for (const [originalPii, maskedToken] of sortedPii) {
-          const normalizedKey = normalizeForMasking(originalPii);
-          if (normalizedKey && maskedText.includes(normalizedKey)) {
-            maskedText = maskedText.split(normalizedKey).join(maskedToken);
-          }
-        }
-      }
-
-      const replacementsApplied = hasMappings && maskedText !== normalizedOriginal;
-
-      if (replacementsApplied) {
-        return maskedText;
-      }
+      const normalized = normalizePii(text);
+      const spans = findMatches(normalized, text);
+      if (spans.length) return maskPii(text, normalized, spans);
 
       if (maskedTextOverride && originalStringData !== undefined && text === originalStringData) {
         return maskedTextOverride;
@@ -277,10 +260,21 @@ export abstract class GuardrailsBaseClient {
     if (typeof currentContent === 'string') {
       modifiedContent = maskText(currentContent);
     } else if (Array.isArray(currentContent)) {
+      const masks = Object.keys(folded).length
+        ? maskFoldedParts(
+            currentContent
+              .filter(ContentUtils.isText)
+              .map((part) => (part as TextContentPart).text ?? ''),
+            folded,
+            findMatches
+          )
+        : undefined;
+      let index = 0;
       modifiedContent = currentContent.map((part) => {
         if (ContentUtils.isText(part)) {
           const textPart = part as TextContentPart;
-          return { ...textPart, text: maskText(textPart.text) };
+          const text = masks ? masks[index++] : maskText(textPart.text);
+          return { ...textPart, text };
         }
         return part;
       });
