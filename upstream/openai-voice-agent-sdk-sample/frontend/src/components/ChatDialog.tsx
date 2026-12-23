@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef } from "react";
 
 import ChatLoadingDots from "@/components/ChatLoadingDots";
 import { MessageBubble } from "@/components/MessageBubble";
-import { Message, ToolCall } from "@/lib/types";
+import type { Message, ToolCall } from "@/lib/types";
 
 interface ChatDialogProps {
   messages: Message[];
@@ -16,7 +16,7 @@ export function ChatHistory({ messages, isLoading }: ChatDialogProps) {
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    // Scrolls the dummy element into view when messages change.
+    if (!messages.length) return;
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
@@ -48,14 +48,9 @@ export function ChatHistory({ messages, isLoading }: ChatDialogProps) {
       )}
     >
       <div className="flex flex-col gap-2 relative py-8 px-5 pb-12">
-        {mergedMessages.map((message) => (
+        {mergedMessages.map((message, index) => (
           <MessageBubble
-            key={
-              Object.hasOwn(message, "id")
-                ? // @ts-expect-error - id is not always present
-                  message.id
-                : JSON.stringify(message)
-            }
+            key={("id" in message && message.id) || index}
             message={message}
           />
         ))}

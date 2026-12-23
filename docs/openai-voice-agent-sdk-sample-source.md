@@ -1,8 +1,8 @@
 # openai/openai-voice-agent-sdk-sample 同步记录
 
 - 上游：https://github.com/openai/openai-voice-agent-sdk-sample
-- 上游提交：6cead90cee279646642a244b54554a596ebb88c3
-- 上游 tree：fdf203ff4f01f4fc8c427699c192db22fce302f4
+- 上游提交：f93faac08bc51d2cc0a02657d03d2466930bf245
+- 上游 tree：f715e3c1ad33dc2d88f725ba163bde7994337d75
 - 目录：upstream/openai-voice-agent-sdk-sample/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
