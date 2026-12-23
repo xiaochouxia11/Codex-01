@@ -56,7 +56,7 @@ from .._tool_invocation import (
     tool_invocation_identity_and_scope,
     tool_output_identity,
 )
-from ..agent import Agent, ToolsToFinalOutputResult
+from ..agent import Agent, AgentBase, ToolsToFinalOutputResult
 from ..agent_output import AgentOutputSchemaBase
 from ..agent_tool_state import (
     _interruptions_for_checkpoint,
@@ -96,6 +96,7 @@ from ..items import (
     MCPListToolsItem,
     MessageOutputItem,
     ModelResponse,
+    ProviderItem,
     ReasoningItem,
     RunItem,
     ToolApprovalItem,
@@ -109,10 +110,11 @@ from ..items import (
 )
 from ..lifecycle import RunHooks
 from ..logger import log_tool_action_error, logger
+from ..models import _persistent_reasoning
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
-from ..run_state import RunState, _NestedApprovalOwner
+from ..run_state import RunState, _NestedApprovalOwner, _tool_results_may_end_run
 from ..tool import (
     ApplyPatchTool,
     CodeInterpreterTool,
@@ -151,7 +153,7 @@ from .error_handlers import (
     resolve_run_error_handler_result,
     validate_handler_final_output,
 )
-from .guardrails import input_guardrail_rejection
+from .guardrails import input_guardrail_rejection, validate_provider_item, validate_provider_output
 from .items import (
     REJECTION_MESSAGE,
     NestedHistoryOwnedItem,
@@ -209,6 +211,7 @@ from .tool_execution import (
     process_hosted_mcp_approvals,
     resolve_approval_rejection_message,
     should_keep_hosted_mcp_item,
+    validate_tool_settings,
 )
 from .tool_planning import (
     _append_mcp_callback_results,
@@ -404,6 +407,7 @@ async def execute_final_output_step(
     pre_step_items: list[RunItem],
     new_step_items: list[RunItem],
     final_output: Any,
+    accepts_followup: bool = False,
     hooks: RunHooks[Any],
     context_wrapper: RunContextWrapper[Any],
     tool_input_guardrail_results: list[ToolInputGuardrailResult],
@@ -426,7 +430,7 @@ async def execute_final_output_step(
         model_response=new_response,
         pre_step_items=pre_step_items,
         new_step_items=new_step_items,
-        next_step=NextStepFinalOutput(final_output),
+        next_step=NextStepFinalOutput(final_output, accepts_followup=accepts_followup),
         tool_input_guardrail_results=tool_input_guardrail_results,
         tool_output_guardrail_results=tool_output_guardrail_results,
         output_guardrail_results=[],
@@ -441,6 +445,7 @@ async def execute_final_output(
     pre_step_items: list[RunItem],
     new_step_items: list[RunItem],
     final_output: Any,
+    accepts_followup: bool = False,
     hooks: RunHooks[Any],
     context_wrapper: RunContextWrapper[Any],
     tool_input_guardrail_results: list[ToolInputGuardrailResult],
@@ -458,6 +463,7 @@ async def execute_final_output(
         pre_step_items=pre_step_items,
         new_step_items=new_step_items,
         final_output=final_output,
+        accepts_followup=accepts_followup,
         hooks=hooks,
         context_wrapper=context_wrapper,
         tool_input_guardrail_results=tool_input_guardrail_results,
@@ -572,6 +578,17 @@ def _mark_handoff_guardrails_pending(
         state._handoff_guardrails_pending = True
 
 
+def _check_selected_handoff(
+    handoffs: Sequence[ToolRunHandoff], run_config: RunConfig
+) -> AgentBase[Any] | None:
+    """Check a known destination before sibling actions and again before transfer."""
+    ref = handoffs[0].handoff._agent_ref if handoffs else None
+    target = ref() if ref is not None else None
+    if isinstance(target, Agent):
+        validate_tool_settings(target, run_config)
+    return target
+
+
 async def execute_handoffs(
     *,
     public_agent: Agent[TContext],
@@ -628,10 +645,9 @@ async def execute_handoffs(
     actual_handoff = run_handoffs[0]
     with handoff_span(from_agent=public_agent.name) as span_handoff:
         handoff = actual_handoff.handoff
-        if handoff._agent_ref is not None:
-            target_agent = handoff._agent_ref()
-            if target_agent is not None:
-                register_agent_tool_configuration(target_agent)
+        target_agent = _check_selected_handoff(run_handoffs, run_config)
+        if target_agent is not None:
+            register_agent_tool_configuration(target_agent)
         with context_wrapper._mark_tool_invocation_executed(
             actual_handoff.tool_call,
             invocation_role="handoff",
@@ -666,6 +682,8 @@ async def execute_handoffs(
                     tool_input_guardrail_results=list(tool_input_guardrail_results or []),
                     tool_output_guardrail_results=list(tool_output_guardrail_results or []),
                 )
+        # The callback can select a destination or change its settings.
+        validate_tool_settings(new_agent, run_config)
         register_agent_tool_configuration(new_agent)
         span_handoff.span_data.to_agent = new_agent.name
         if multiple_handoffs:
@@ -1089,6 +1107,8 @@ def _completed_tool_step_items(
             reasoning.append(item)
             continue
         if (
+            isinstance(item, ProviderItem) and _persistent_reasoning.is_timing_record(item.raw_item)
+        ) or (
             isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem))
             and get_mapping_or_attr(item.raw_item, "execution") == "server"
             and get_mapping_or_attr(item.raw_item, "status") == "completed"
@@ -1185,6 +1205,10 @@ async def execute_tools_and_side_effects(
     )
     approval_items_by_call_id = index_approval_items_by_call_id(pre_step_items)
 
+    # Response hooks can change a child's settings before approval policies run.
+    if processed_response.has_tools_or_approvals_to_run():
+        validate_tool_settings(public_agent, run_config, bindings.model_settings_overrides)
+    _check_selected_handoff(processed_response.handoffs, run_config)
     plan = _build_plan_for_fresh_turn(
         processed_response=processed_response,
         agent=public_agent,
@@ -1353,6 +1377,9 @@ async def execute_tools_and_side_effects(
             requests=plan.mcp_requests_with_callback,
             context_wrapper=context_wrapper,
             append_item=append_answer,
+            validate_settings=lambda: validate_tool_settings(
+                public_agent, run_config, bindings.model_settings_overrides
+            ),
         )
         _register_tool_call_items(context_wrapper, new_step_items)
 
@@ -1402,7 +1429,11 @@ async def execute_tools_and_side_effects(
             ItemHelpers.extract_text(message_items[-1].raw_item) if message_items else None
         )
 
-        if not processed_response.has_tools_or_approvals_to_run():
+        # A provider can request another model turn even after a text message.
+        # Refusals and explicit tool stopping policies still take priority.
+        if not processed_response.has_tools_or_approvals_to_run() and (
+            new_response.end_turn is not False or refusal
+        ):
             has_tool_activity_without_message = not message_items and bool(
                 processed_response.tools_used or skipped_raw_item_ids
             )
@@ -1446,10 +1477,12 @@ async def execute_tools_and_side_effects(
                 if output_schema is not None:
                     _raise_if_stopped()
                 if output_schema is not None and not output_schema.is_plain_text():
+                    accepts_followup = False
                     if potential_final_output_text:
                         validation_error: ModelBehaviorError | None = None
                         try:
                             final_output = output_schema.validate_json(potential_final_output_text)
+                            accepts_followup = True
                         except ModelBehaviorError as error:
                             if _is_error_data_redacted(error):
                                 validation_error = error
@@ -1510,31 +1543,22 @@ async def execute_tools_and_side_effects(
                         if message_item is not None:
                             new_step_items.append(message_item)
 
-                    return await execute_final_output_call(
-                        public_agent=public_agent,
-                        original_input=original_input,
-                        new_response=new_response,
-                        pre_step_items=pre_step_items,
-                        new_step_items=new_step_items,
-                        final_output=final_output,
-                        hooks=hooks,
-                        context_wrapper=context_wrapper,
-                        tool_input_guardrail_results=tool_input_guardrail_results,
-                        tool_output_guardrail_results=tool_output_guardrail_results,
-                    )
-                if output_schema is None or output_schema.is_plain_text():
-                    return await execute_final_output_call(
-                        public_agent=public_agent,
-                        original_input=original_input,
-                        new_response=new_response,
-                        pre_step_items=pre_step_items,
-                        new_step_items=new_step_items,
-                        final_output=potential_final_output_text or "",
-                        hooks=hooks,
-                        context_wrapper=context_wrapper,
-                        tool_input_guardrail_results=tool_input_guardrail_results,
-                        tool_output_guardrail_results=tool_output_guardrail_results,
-                    )
+                else:
+                    final_output = potential_final_output_text or ""
+                    accepts_followup = True
+                return await execute_final_output_call(
+                    public_agent=public_agent,
+                    original_input=original_input,
+                    new_response=new_response,
+                    pre_step_items=pre_step_items,
+                    new_step_items=new_step_items,
+                    final_output=final_output,
+                    accepts_followup=accepts_followup,
+                    hooks=hooks,
+                    context_wrapper=context_wrapper,
+                    tool_input_guardrail_results=tool_input_guardrail_results,
+                    tool_output_guardrail_results=tool_output_guardrail_results,
+                )
 
     except Exception:
         _publish_completed_tools()
@@ -1584,6 +1608,27 @@ def _collect_program_parent_state(
     return program_call_ids, completed_program_call_ids
 
 
+def _checkpoint_step(
+    original_input: str | list[TResponseInputItem],
+    pre_step_items: list[RunItem],
+    response: ModelResponse,
+    processed: ProcessedResponse,
+) -> SingleStepResult:
+    """Keep a provider pause distinct from final text, including after a failed callback."""
+    if processed.has_tools_or_approvals_to_run() or processed.has_interruptions():
+        raise ModelBehaviorError("Cannot checkpoint a response with pending actions")
+    return SingleStepResult(
+        original_input=original_input,
+        model_response=response,
+        pre_step_items=list(pre_step_items),
+        new_step_items=list(processed.new_items),
+        next_step=NextStepRunAgain(checkpoint_reason=response.checkpoint_reason),
+        tool_input_guardrail_results=[],
+        tool_output_guardrail_results=[],
+        processed_response=processed,
+    )
+
+
 class _ResponseHistory:
     """The facts from preceding items needed to classify one response."""
 
@@ -1618,13 +1663,48 @@ async def resolve_interrupted_turn(
     agent_span: Span[AgentSpanData] | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
 ) -> SingleStepResult:
-    """Continue a turn that was previously interrupted waiting for tool approval."""
+    """Continue an approval or finish processing a response accepted by the server."""
+    # A saved approval can resume without reclassifying the original response.
+    for index, item in enumerate(processed_response.new_items):
+        if isinstance(item, ProviderItem):
+            validate_provider_item(
+                cast(TResponseInputItem, item.raw_item),
+                processed_response.new_items[index - 1].raw_item if index else None,
+                new_response._updated_effort,
+            )
+
     public_agent = bindings.public_agent
     execution_agent = bindings.execution_agent
     output_index = _build_tool_output_index(original_pre_step_items)
     response_boundary = _current_response_boundary((), processed_response, run_state)
     generated_output_start = response_boundary.generated_output_start
     session_output_start = response_boundary.session_output_start
+
+    current_step = run_state._current_step if run_state is not None else None
+    if (
+        isinstance(current_step, NextStepInterruption)
+        and current_step.response_accepted
+        and generated_output_start is None
+        and run_state is not None
+    ):
+        # A later turn may have no newly staged input. Match only the trailing outputs
+        # committed for this accepted response before a callback failed.
+        calls = {
+            key
+            for item in processed_response.new_items
+            if (key := tool_invocation_call_id(item.raw_item)) is not None
+        }
+        start = len(original_pre_step_items)
+        while start:
+            previous = original_pre_step_items[start - 1]
+            if (
+                not isinstance(previous, ToolCallOutputItem)
+                or tool_output_identity(previous.raw_item) not in calls
+            ):
+                break
+            start -= 1
+        generated_output_start = start
+        session_output_start = len(run_state._session_items)
 
     recovered_items = (
         response_boundary.pending_items(
@@ -1633,6 +1713,27 @@ async def resolve_interrupted_turn(
         if run_state is not None and session_output_start is not None
         else []
     )
+
+    # Accepted outputs can outlive a failing callback without having reached public
+    # history. Recover only this response's locally appended outputs, not provider
+    # items in its immutable prefix or history omitted by an earlier input filter.
+    if (
+        not response_boundary.proven
+        and run_state is not None
+        and generated_output_start is not None
+        and session_output_start is not None
+    ):
+        public_outputs = {
+            tool_output_identity(item.raw_item)
+            for item in run_state._session_items[session_output_start:]
+            if isinstance(item, ToolCallOutputItem)
+        }
+        recovered_items = [
+            item
+            for item in original_pre_step_items[generated_output_start:]
+            if isinstance(item, ToolCallOutputItem)
+            and tool_output_identity(item.raw_item) not in public_outputs
+        ]
 
     if (transfer := processed_response._prepared_transfer) is not None:
         _mark_handoff_guardrails_pending(run_state, run_config, transfer.target_agent)
@@ -1654,7 +1755,6 @@ async def resolve_interrupted_turn(
             tool_output_guardrail_results=[],
         )
 
-    current_step = run_state._current_step if run_state is not None else None
     if (
         isinstance(current_step, NextStepInterruption)
         and current_step.response_accepted
@@ -1670,16 +1770,22 @@ async def resolve_interrupted_turn(
             hooks.on_llm_end(context_wrapper, public_agent, new_response),
         )
 
+    if new_response.checkpoint_reason:
+        return _checkpoint_step(
+            original_input, original_pre_step_items, new_response, processed_response
+        )
+
     if (
         isinstance(current_step, NextStepInterruption)
         and current_step.response_accepted
+        and not recovered_items
         and not any(
             get_mapping_or_attr(output, "type") == "custom_tool_call"
             and (
                 (call_id := extract_tool_call_id(output)) is None
                 or ("custom_tool_call_output", call_id) not in output_index
             )
-            for output in new_response.output
+            for output in new_response._ordered_output()
         )
         and not processed_response.has_tools_or_approvals_to_run()
     ):
@@ -2158,18 +2264,7 @@ async def resolve_interrupted_turn(
         )
 
     queued_call_id_counts: dict[str, int] = {}
-    queued_call_items = [
-        *(run.tool_call for run in processed_response.functions),
-        *(run.tool_call for run in processed_response.handoffs),
-        *(run.tool_call for run in processed_response.computer_actions),
-        *(run.tool_call for run in processed_response.custom_tool_calls),
-        *(run.tool_call for run in processed_response.local_shell_calls),
-        *(run.tool_call for run in processed_response.shell_calls),
-        *(run.tool_call for run in processed_response.apply_patch_calls),
-        *(run.request_item for run in processed_response.mcp_approval_requests),
-        *(run.tool_call for run in processed_response.function_tools_not_found),
-    ]
-    for queued_call_item in queued_call_items:
+    for queued_call_item in processed_response._queued_calls():
         queued_call_id = extract_tool_call_id(queued_call_item)
         if queued_call_id is not None:
             queued_call_id_counts[queued_call_id] = queued_call_id_counts.get(queued_call_id, 0) + 1
@@ -2220,14 +2315,14 @@ async def resolve_interrupted_turn(
     ]
     response_function_calls = [
         output.model_copy(deep=True)
-        for output in new_response.output
+        for output in new_response._ordered_output()
         if isinstance(output, ResponseFunctionToolCall)
     ]
     authoritative_response_function_calls = [
         call for call in response_function_calls if call.call_id not in non_function_owned_call_ids
     ]
     response_call_positions: dict[str, int] = {}
-    for index, output in enumerate(new_response.output):
+    for index, output in enumerate(new_response._ordered_output()):
         output_call_id = extract_tool_call_id(output)
         if output_call_id is not None:
             response_call_positions.setdefault(output_call_id, index)
@@ -2417,7 +2512,7 @@ async def resolve_interrupted_turn(
 
     classifier_context_items = [
         deepcopy(output)
-        for output in new_response.output
+        for output in new_response._ordered_output()
         if get_mapping_or_attr(output, "type") in ("program", "program_output")
     ]
     # Capture parent IDs and MCP metadata before discovery can change the history.
@@ -2507,7 +2602,7 @@ async def resolve_interrupted_turn(
                 return
         custom_calls_to_reconcile.append(call)
 
-    for output in new_response.output:
+    for output in new_response._ordered_output():
         _append_custom_reconciliation_call(output)
     for custom_run in processed_response.custom_tool_calls:
         _append_custom_reconciliation_call(custom_run.tool_call)
@@ -2515,9 +2610,13 @@ async def resolve_interrupted_turn(
         if _approval_matches_agent(approval_item):
             _append_custom_reconciliation_call(approval_item.raw_item)
 
+    # Approved work can run before the next model request. Check the current
+    # settings before and after tool discovery, which can change them.
+    validate_tool_settings(public_agent, run_config, bindings.model_settings_overrides)
     available_handoffs = await get_handoffs(execution_agent, context_wrapper)
     with execution_agent._use_mcp_handoff_snapshot(available_handoffs):
         current_tool_inventory = await get_all_tools(execution_agent, context_wrapper)
+    validate_tool_settings(public_agent, run_config, bindings.model_settings_overrides)
     resolved_tools, resolved_handoffs = resolve_tool_name_collisions(
         current_tool_inventory,
         available_handoffs,
@@ -2672,7 +2771,7 @@ async def resolve_interrupted_turn(
     current_handoffs = {run.tool_call.call_id: run for run in classified.handoffs}
     current_missing = {run.tool_call.call_id: run for run in classified.function_tools_not_found}
     call_positions = dict(response_call_positions)
-    next_call_position = len(new_response.output)
+    next_call_position = len(new_response._ordered_output())
     for call in calls_to_reconcile:
         if call.call_id not in call_positions:
             call_positions[call.call_id] = next_call_position
@@ -3063,6 +3162,30 @@ async def resolve_interrupted_turn(
             invocation_role="handoff",
         )
     _validate_unresolved_function_calls(context_wrapper, missing_function_tools)
+
+    pending_handoffs = [
+        handoff
+        for handoff in reconciled_handoffs
+        if not handoff.tool_call.call_id
+        or handoff.tool_call.call_id not in executed_handoff_call_ids
+    ]
+    _check_selected_handoff(pending_handoffs, run_config)
+
+    # Older checkpoints can lose a handoff during live tool resolution without an
+    # invocation binding error. Protect staged input before executing a terminal tool.
+    if (
+        run_state is not None
+        and run_state._pending_input
+        and not pending_handoffs
+        and selectable_function_runs
+        and any(isinstance(item, HandoffCallItem) for item in processed_response.new_items)
+        and _tool_results_may_end_run(public_agent, selectable_function_runs)
+    ):
+        raise UserError(
+            "Cannot resume with pending input because the handoff is no longer available "
+            "and a tool result may end the run. Restore the handoff or clear the pending input."
+        )
+
     function_tool_runs = await _select_function_tool_runs_for_resume(
         selectable_function_runs,
         approval_items_by_call_id=function_approval_items_by_call_id,
@@ -3265,6 +3388,19 @@ async def resolve_interrupted_turn(
         item for item in original_pre_step_items if id(item) not in recovered_ids
     ]
     new_items, append_if_new = _make_unique_item_appender(original_pre_step_items)
+    if (
+        isinstance(current_step, NextStepInterruption)
+        and current_step.response_accepted
+        and not response_boundary.unpublished_prefix
+    ):
+        # The model's calls were accepted before the callback failed. Publish
+        # them alongside their outcomes without repeating an older saved call.
+        for item in _dedupe_tool_call_items(
+            existing_items=original_pre_step_items,
+            new_items=processed_response.new_items,
+            skipped_raw_item_ids=set(),
+        ):
+            append_if_new(item)
     for item in recovered_items:
         append_if_new(item)
 
@@ -3378,6 +3514,9 @@ async def resolve_interrupted_turn(
         requests=requests,
         context_wrapper=context_wrapper,
         append_item=append_if_new,
+        validate_settings=lambda: validate_tool_settings(
+            public_agent, run_config, bindings.model_settings_overrides
+        ),
     )
     _checkpoint_new_items()
     (
@@ -3425,13 +3564,6 @@ async def resolve_interrupted_turn(
                 )
             )
         ]
-
-    pending_handoffs = [
-        handoff
-        for handoff in processed_response.handoffs
-        if not handoff.tool_call.call_id
-        or handoff.tool_call.call_id not in executed_handoff_call_ids
-    ]
 
     if pending_handoffs:
         _bind_handoff_search_occurrences(
@@ -3605,20 +3737,7 @@ def _classify_model_response(
     completed_program_call_ids = history.completed_program_ids
     _, response_completed_program_call_ids = _collect_program_parent_state(response.output)
 
-    def _dump_output_item(raw_item: Any) -> dict[str, Any]:
-        if isinstance(raw_item, dict):
-            return dict(raw_item)
-        if hasattr(raw_item, "model_dump"):
-            dumped = cast(Any, raw_item).model_dump(exclude_unset=True)
-            if isinstance(dumped, Mapping):
-                return dict(dumped)
-            return {"type": get_mapping_or_attr(raw_item, "type")}
-        return {
-            "type": get_mapping_or_attr(raw_item, "type"),
-            "id": get_mapping_or_attr(raw_item, "id"),
-        }
-
-    for output_index, output in enumerate(response.output):
+    for output_index, output in enumerate(response._ordered_output()):
         output_type = get_mapping_or_attr(output, "type")
         logger.debug(
             "Processing output item type=%s class=%s",
@@ -3933,6 +4052,9 @@ def _classify_model_response(
             )
             items.append(ToolCallItem(raw_item=output, agent=agent))
             tools_used.append("web_search")
+        elif _persistent_reasoning.is_replay_output(output):
+            replay_item = output.model_dump(exclude_unset=True, by_alias=True)
+            items.append(ProviderItem(agent=agent, raw_item=replay_item))
         elif isinstance(output, ResponseReasoningItem):
             items.append(ReasoningItem(raw_item=output, agent=agent))
         elif isinstance(output, ResponseComputerToolCall):
@@ -4430,6 +4552,8 @@ async def get_single_step_result_from_response(
     on_tool_error_selected: Callable[[], None] | None = None,
 ) -> SingleStepResult:
     item_agent = bindings.public_agent
+    # Even a classification error can invoke a response hook.
+    validate_provider_output(new_response)
     try:
         processed_response = process_model_response(
             agent=item_agent,
@@ -4478,6 +4602,11 @@ async def get_single_step_result_from_response(
             pass
         raise
 
+    checkpoint = (
+        _checkpoint_step(original_input, pre_step_items, new_response, processed_response)
+        if new_response.checkpoint_reason
+        else None
+    )
     if after_invocation_validation is not None:
         await after_invocation_validation(processed_response, skipped_raw_item_ids)
 
@@ -4485,6 +4614,9 @@ async def get_single_step_result_from_response(
         await before_side_effects()
 
     tool_use_tracker.record_processed_response(item_agent, processed_response)
+
+    if checkpoint is not None:
+        return checkpoint
 
     return await execute_tools_and_side_effects(
         bindings=bindings,

@@ -19,6 +19,7 @@ from .exceptions import (
     InputGuardrailTripwireTriggered,
     MaxTurnsExceeded,
     RunErrorDetails,
+    UserError,
     _await_data_redacted_error_boundary,
     _detach_data_redacted_error_traceback,
     _is_error_data_redacted,
@@ -38,6 +39,7 @@ from .run_context import RunContextWrapper
 from .run_internal.items import (
     NestedHistoryOwnedItemRef,
     digest_input_item,
+    drop_orphan_function_calls,
     filter_nested_history_owned_item_refs_for_input,
     rebase_nested_history_owned_item_refs,
     resolve_nested_history_owned_item_indexes,
@@ -49,7 +51,7 @@ from .run_internal.run_steps import (
     QueueCompleteSentinel,
 )
 from .run_state import RunState, _PendingSessionWrite, _validate_nested_checkpoint
-from .stream_events import StreamEvent
+from .stream_events import RawResponsesStreamEvent, StreamEvent
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from .tracing import Trace
 from .tracing.traces import TraceState
@@ -59,7 +61,7 @@ from .util._pretty_print import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Callable
 
     from .agent_tool_state import _IssuedApproval
     from .run_internal.resume_progress import _StreamResponse
@@ -69,6 +71,13 @@ if TYPE_CHECKING:
 
 T = TypeVar("T")
 _FailureStage = Literal["model", "input_guardrail", "output_guardrail"]
+
+
+@dataclass(kw_only=True)
+class _BufferedModelEvent(RawResponsesStreamEvent):
+    """Raw output that the consumer may still need to skip after a steer."""
+
+    superseded: Callable[[], bool]
 
 
 @dataclass(frozen=True)
@@ -167,6 +176,18 @@ def _populate_state_from_result(
             # normal resume write. Keep the checkpoint's publication boundary so
             # recovery does not mistake those outputs for already persisted work.
             state._session_items = list(source_state._session_items)
+            if source_state._current_step.response_accepted:
+                # Resume accepted work without publishing its completed tool outputs.
+                state._generated_items = list(source_state._generated_items)
+                state._tool_input_guardrail_results = list(
+                    source_state._tool_input_guardrail_results
+                )
+                state._tool_output_guardrail_results = list(
+                    source_state._tool_output_guardrail_results
+                )
+                state._last_processed_response = source_state._last_processed_response
+                state._previous_response_id = source_state._previous_response_id
+                state._current_turn = source_state._current_turn
         # A streamed result exists before its terminal append does, so a checkpoint taken from a
         # failed stream has to keep the fail-closed marker or it would look resumable.
         state._terminal_unrecoverable = (
@@ -188,6 +209,21 @@ def _populate_state_from_result(
     interruptions = list(getattr(result, "interruptions", []))
     if interruptions:
         state._current_step = NextStepInterruption(interruptions=interruptions)
+
+    withheld = result._withheld_original
+    if withheld and state.has_remaining_turns and result.final_output is None:
+        # Stored chains treat original input as delivered after restore. Transfer
+        # only known withheld occurrences to the existing pending input batch.
+        initial = ItemHelpers.input_to_new_input_list(state._original_input)
+        if any(index >= len(initial) or initial[index] != item for index, item in withheld.items()):
+            raise UserError("Cannot recover the withheld task after the original input changed.")
+        pending = [item for index, item in enumerate(initial) if index in withheld]
+        if any(item.get("type") == "mcp_approval_response" for item in pending):
+            raise UserError("Cannot recover a task containing a hosted approval. Review it again.")
+        state._pending_input[:0] = pending
+        state._original_input = [
+            item for index, item in enumerate(initial) if index not in withheld
+        ]
 
     trace_state = getattr(result, "_trace_state", None)
     if trace_state is None:
@@ -363,9 +399,11 @@ def _input_items_for_result(
                     or tool_output_identity(item.raw_item) in legacy_public_outputs
                 ]
 
-    # When the runner marks a divergence, generated_items already reflect the continuation input
-    # chosen for the next local run after applying handoff/input filtering.
-    return run_items_to_input_items(model_input_items, reasoning_item_id_policy)
+    # Handoff filters can keep calls without their outputs. Apply the same pruning as the
+    # next model turn before these generated items become caller input on replay.
+    return drop_orphan_function_calls(
+        run_items_to_input_items(model_input_items, reasoning_item_id_policy)
+    )
 
 
 def _starting_agent_for_state(result: RunResultBase) -> Agent[Any]:
@@ -398,7 +436,7 @@ class RunResultBase(abc.ABC):
     """The raw LLM responses generated by the model during the agent run."""
 
     final_output: Any
-    """The output of the last agent."""
+    """The output of the last agent, or None while the run is paused."""
 
     input_guardrail_results: list[InputGuardrailResult]
     """Guardrail results for the input messages."""
@@ -415,6 +453,7 @@ class RunResultBase(abc.ABC):
     context_wrapper: RunContextWrapper[Any]
     """The context wrapper for the agent run."""
 
+    _checkpoint_reason: str | None = field(default=None, kw_only=True, repr=False)
     _trace_state: TraceState | None = field(default=None, init=False, repr=False)
     """Serialized trace metadata captured during the run."""
     _replay_from_model_input_items: bool = field(default=False, init=False, repr=False)
@@ -437,6 +476,9 @@ class RunResultBase(abc.ABC):
     """Root agent graph used when converting the result back into RunState."""
     _generated_prompt_cache_key: str | None = field(default=None, init=False, repr=False)
     """SDK-generated prompt cache key captured during the run."""
+    _withheld_original: dict[int, TResponseInputItem] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _pending_input_for_state: list[TResponseInputItem] = field(
         default_factory=list, init=False, repr=False
     )
@@ -463,6 +505,15 @@ class RunResultBase(abc.ABC):
         # RunResult objects are runtime values; schema generation should treat them as instances
         # instead of recursively traversing internal dataclass annotations.
         return core_schema.is_instance_schema(cls)
+
+    @property
+    def checkpoint_reason(self) -> str | None:
+        """Why the provider paused the run, or ``None`` if it did not pause.
+
+        At a checkpoint, ``final_output`` is ``None`` and ``interruptions`` is empty.
+        Save the run with ``to_state()``. No tool approval is needed.
+        """
+        return self._checkpoint_reason
 
     @property
     @abc.abstractmethod
@@ -629,28 +680,27 @@ class RunResult(RunResultBase):
         self.__dict__["_last_agent"] = None
 
     def to_state(self) -> RunState[Any]:
-        """Create a RunState from this result to resume execution.
+        """Return a RunState that keeps the original turn count and limit.
 
-        This is useful when the run was interrupted (e.g., for tool approval). You can
-        approve or reject the tool calls on the returned state, then pass it back to
-        `Runner.run()` to continue execution.
+        If ``checkpoint_reason`` is set, the model paused. No approval is needed.
+        If ``interruptions`` lists tool calls, review each one and call
+        ``state.approve(item)`` or ``state.reject(item)`` before resuming.
 
-        Returns:
-            A RunState that can be used to resume the run.
+        To renew an expired Responses deadline once, use the same agent on both workers.
 
-        Example:
-            ```python
-            # Run agent until it needs approval
-            result = await Runner.run(agent, "Use the delete_file tool")
+        ```python
+        from agents import OpenAIResponsesModel, Runner, RunState
 
-            if result.interruptions:
-                # Approve the tool call
-                state = result.to_state()
-                state.approve(result.interruptions[0])
+        result = await Runner.run(agent, "Check the report", max_turns=12)
+        if result.checkpoint_reason == "reasoning_deadline_exceeded":
+            saved = result.to_state().to_string()
 
-                # Resume the run
+            # On the next worker, load saved from trusted storage.
+            state = await RunState.from_string(agent, saved)
+            if state.has_remaining_turns:
+                state.add_input([OpenAIResponsesModel.persistent_reasoning_update()])
                 result = await Runner.run(agent, state)
-            ```
+        ```
         """
         # Create a RunState from the current result
         original_input_for_state = getattr(self, "_original_input", None)
@@ -709,7 +759,10 @@ class RunResultStreaming(RunResultBase):
     trace: Trace | None = field(repr=False)
 
     is_complete: bool = False
-    """Whether the agent has finished running."""
+    """Whether the stream has ended, including at a checkpoint or tool approval.
+    Drain ``stream_events()``, then check ``checkpoint_reason`` and ``interruptions``
+    before using ``final_output``.
+    """
 
     _current_agent_ref: weakref.ReferenceType[Agent[Any]] | None = field(
         init=False,
@@ -734,6 +787,7 @@ class RunResultStreaming(RunResultBase):
     _initial_input_guardrails_pending: bool = field(default=False, init=False, repr=False)
     _triggered_input_guardrail_result: InputGuardrailResult | None = field(default=None, repr=False)
     _output_guardrails_task: asyncio.Task[Any] | None = field(default=None, repr=False)
+    _live_output_unverified: bool = field(default=False, init=False, repr=False)
     _stored_exception: BaseException | None = field(default=None, repr=False)
     _tool_error_selected: bool = field(default=False, init=False, repr=False)
     """A selected tool error owns failure reporting while its input verdict settles."""
@@ -1222,6 +1276,10 @@ class RunResultStreaming(RunResultBase):
 
                 item_acknowledgement_pending = True
                 try:
+                    if isinstance(item, _BufferedModelEvent):
+                        if item.superseded():
+                            continue
+                        item = RawResponsesStreamEvent(data=item.data)
                     yield item
                 finally:
                     acknowledge_item()
@@ -1419,32 +1477,15 @@ class RunResultStreaming(RunResultBase):
                 break
 
     def to_state(self) -> RunState[Any]:
-        """Create a RunState from this streaming result to resume execution.
+        """Return a RunState after you finish reading ``stream_events()``.
 
-        This is useful when the run was interrupted (e.g., for tool approval). You can
-        approve or reject the tool calls on the returned state, then pass it back to
-        `Runner.run_streamed()` to continue execution.
+        A completed stream can be paused. Check ``checkpoint_reason`` and
+        ``interruptions`` before using ``final_output``. Save a model checkpoint
+        without approving tools. For tool interruptions, review each call and
+        use ``state.approve(item)`` or ``state.reject(item)``.
 
-        Returns:
-            A RunState that can be used to resume the run.
-
-        Example:
-            ```python
-            # Run agent until it needs approval
-            result = Runner.run_streamed(agent, "Use the delete_file tool")
-            async for event in result.stream_events():
-                pass
-
-            if result.interruptions:
-                # Approve the tool call
-                state = result.to_state()
-                state.approve(result.interruptions[0])
-
-                # Resume the run
-                result = Runner.run_streamed(agent, state)
-                async for event in result.stream_events():
-                    pass
-            ```
+        The state keeps the original turn budget. See ``RunResult.to_state()``
+        for an example that renews an expired Responses deadline.
         """
         # Create a RunState from the current result
         # Use _original_input (updated on handoffs/resume when input history changes).
@@ -1470,6 +1511,15 @@ class RunResultStreaming(RunResultBase):
         if self._initial_input_guardrails_pending:
             # Resume skips the original input checks. Only close this detached snapshot.
             state._terminal_unrecoverable = True
+        if self._live_output_unverified and self._state is not None:
+            # The stream can expose a candidate before its guardrails finish. A detached
+            # snapshot resumes from the admitted input, not the unverified answer.
+            state._generated_items = list(self._state._generated_items)
+            state._session_items = list(self._state._session_items)
+            state._model_responses = list(self._state._model_responses)
+            state._output_guardrail_results = list(self._state._output_guardrail_results)
+            state._last_processed_response = self._state._last_processed_response
+            state._mark_generated_items_merged_with_last_processed()
         if (
             isinstance(self._state, RunState)
             and self._last_processed_response is not None
