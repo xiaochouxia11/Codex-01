@@ -1,7 +1,6 @@
-import type React from "react";
 import type { Metadata } from "next";
 import { Inter } from "next/font/google";
-import Script from "next/script";
+import type React from "react";
 import "./globals.css";
 
 const inter = Inter({ subsets: ["latin"] });
@@ -19,15 +18,10 @@ export default function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  // Browser extensions can add attributes to <html> before React hydrates it.
   return (
-    <html lang="en">
-      <body className={inter.className}>
-        <Script
-          src="https://cdn.platform.openai.com/deployments/chatkit/chatkit.js"
-          strategy="beforeInteractive"
-        />
-        {children}
-      </body>
+    <html lang="en" suppressHydrationWarning>
+      <body className={inter.className}>{children}</body>
     </html>
   );
 }

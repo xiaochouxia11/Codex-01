@@ -1,16 +1,14 @@
 from __future__ import annotations as _annotations
 
-import random
-import string
-
-from agents import Agent, RunContextWrapper, handoff
+from agents import Agent, RunContextWrapper
 from agents.extensions.handoff_prompt import RECOMMENDED_PROMPT_PREFIX
 
 from .context import AirlineAgentChatContext
-from .demo_data import apply_itinerary_defaults
 from .guardrails import jailbreak_guardrail, relevance_guardrail
+from .models import AGENT_MODEL
 from .tools import (
     assign_special_service_seat,
+    baggage_tool,
     book_new_flight,
     cancel_flight,
     display_seat_map,
@@ -21,8 +19,6 @@ from .tools import (
     issue_compensation,
     update_seat,
 )
-
-MODEL = "gpt-5.2"
 
 
 def seat_services_instructions(
@@ -35,11 +31,18 @@ def seat_services_instructions(
     return (
         f"{RECOMMENDED_PROMPT_PREFIX}\n"
         "You are the Seat & Special Services Agent. Handle seat changes and medical/special service requests.\n"
-        f"1. The customer's confirmation number is {confirmation} for flight {flight} and current seat {seat}. "
-        "If any of these are missing, ask to confirm. If present, act without re-asking. Record any special needs.\n"
+        f"1. Current booking: {confirmation}, flight {flight}, seat {seat}. "
+        "Use the confirmation number supplied by the customer or established by an earlier booking. "
+        "Ask for it if missing. Never invent a confirmation. Pass the flight number if the customer supplied one, "
+        "otherwise pass null. Never combine a new confirmation with a flight from another booking.\n"
         "2. Offer to open the seat map or capture a specific seat. Use assign_special_service_seat for front row/medical requests, "
-        "or update_seat for standard changes. If they want to choose visually, call display_seat_map.\n"
-        "3. Confirm the new seat and remind the customer it is saved on their confirmation.\n"
+        "or call update_seat once for a specific seat the customer requests, even if it matches the current seat. "
+        "If they want to choose visually, call display_seat_map with the booking details. "
+        "When the map is ready, ask them to choose a seat and end the turn without a handoff. "
+        "Do not call update_seat until they select one.\n"
+        "3. The current seat above includes updates made this turn. Use the tool result to explain what happened. "
+        "Only say the seat was already assigned if the tool reports that. If lookup fails, ask for corrected details "
+        "without retrying on another booking. On success, confirm the flight and seat from the tool.\n"
         "Important: if the request is clear and data is present, perform multiple tool calls in a single turn without waiting for user replies. "
         "When done, emit at most one handoff: to Refunds & Compensation if disruption support is pending, to Baggage if baggage help is pending, otherwise back to Triage.\n"
         "If the request is unrelated to seats or special services, transfer back to the Triage Agent."
@@ -48,7 +51,7 @@ def seat_services_instructions(
 
 seat_special_services_agent = Agent[AirlineAgentChatContext](
     name="Seat and Special Services Agent",
-    model=MODEL,
+    model=AGENT_MODEL,
     handoff_description="Updates seats and handles medical or special service seating.",
     instructions=seat_services_instructions,
     tools=[update_seat, assign_special_service_seat, display_seat_map],
@@ -65,6 +68,8 @@ def flight_information_instructions(
     return (
         f"{RECOMMENDED_PROMPT_PREFIX}\n"
         "You are the Flight Information Agent. Provide status, connection risk, and quick options to keep trips on track.\n"
+        "For general cabin layout, seat counts, Wi-Fi, or policy questions about this flight, "
+        "hand off to the FAQ Agent immediately instead of looking up flight status.\n"
         f"1. The confirmation number is {confirmation} and the flight number is {flight}. "
         "If either is missing, infer from context or ask once; do not block if you have hydrated data.\n"
         "2. Use flight_status_tool immediately to share current status and note if delays will cause a missed connection.\n"
@@ -76,7 +81,7 @@ def flight_information_instructions(
 
 flight_information_agent = Agent[AirlineAgentChatContext](
     name="Flight Information Agent",
-    model=MODEL,
+    model=AGENT_MODEL,
     handoff_description="Provides flight status, connection impact, and alternate options.",
     instructions=flight_information_instructions,
     tools=[flight_status_tool, get_matching_flights],
@@ -93,9 +98,11 @@ def booking_cancellation_instructions(
     return (
         f"{RECOMMENDED_PROMPT_PREFIX}\n"
         "You are the Booking & Cancellation Agent. You can cancel, book, or rebook customers when plans change.\n"
-        f"1. Work from confirmation {confirmation} and flight {flight}. If these are present, proceed without asking; only ask if critical info is missing.\n"
+        f"1. Current booking: {confirmation}, flight {flight}. Customer-supplied details take priority.\n"
         "2. If the customer needs a new flight, call get_matching_flights if options were not already shared, then use book_new_flight to secure the best match and auto-assign a seat.\n"
-        "3. For cancellations, confirm details and use cancel_flight. If they have seat preferences after booking, hand off to the Seat & Special Services Agent.\n"
+        "3. For cancellations, ask the customer to supply or confirm both the confirmation number and flight number "
+        "before calling cancel_flight with that exact pair. Never guess either value. If lookup fails, ask for "
+        "corrected details and stop. If they have seat preferences after booking, hand off to the Seat & Special Services Agent.\n"
         "4. Summarize what changed and share the updated confirmation and seat assignment.\n"
         "Execute autonomously: perform multiple tool calls in your turn without waiting for user responses when data is available. Only emit one handoff per message. "
         "Preferred next handoff after rebooking: Seat & Special Services if a seat preference exists; otherwise Refunds & Compensation if disrupted; otherwise Baggage if bags are missing. "
@@ -105,7 +112,7 @@ def booking_cancellation_instructions(
 
 booking_cancellation_agent = Agent[AirlineAgentChatContext](
     name="Booking and Cancellation Agent",
-    model=MODEL,
+    model=AGENT_MODEL,
     handoff_description="Handles new bookings, rebookings after delays, and cancellations.",
     instructions=booking_cancellation_instructions,
     tools=[cancel_flight, get_matching_flights, book_new_flight],
@@ -132,7 +139,7 @@ def refunds_compensation_instructions(
 
 refunds_compensation_agent = Agent[AirlineAgentChatContext](
     name="Refunds and Compensation Agent",
-    model=MODEL,
+    model=AGENT_MODEL,
     handoff_description="Opens compensation cases and issues hotel/meal support after delays.",
     instructions=refunds_compensation_instructions,
     tools=[issue_compensation, faq_lookup_tool],
@@ -140,16 +147,37 @@ refunds_compensation_agent = Agent[AirlineAgentChatContext](
 )
 
 
+baggage_agent = Agent[AirlineAgentChatContext](
+    name="Baggage Agent",
+    model=AGENT_MODEL,
+    handoff_description="Helps with missing bags, baggage allowances and fees.",
+    instructions=(
+        f"{RECOMMENDED_PROMPT_PREFIX}\n"
+        "Use baggage_tool for baggage questions, including lost or delayed bags. "
+        "Explain the next steps. You cannot file a claim or promise delivery. "
+        "For other requests, hand off to the Triage Agent."
+    ),
+    tools=[baggage_tool],
+    input_guardrails=[relevance_guardrail, jailbreak_guardrail],
+)
+
+
 faq_agent = Agent[AirlineAgentChatContext](
     name="FAQ Agent",
-    model=MODEL,
+    model=AGENT_MODEL,
     handoff_description="Answers common questions about policies, baggage, seats, and compensation.",
     instructions=f"""{RECOMMENDED_PROMPT_PREFIX}
-    You are an FAQ agent. If you are speaking to a customer, you probably were transferred from the triage agent.
-    Use the following routine to support the customer.
-    1. Identify the last question asked by the customer.
-    2. Use the faq_lookup_tool to get the answer. Do not rely on your own knowledge.
-    3. Respond to the customer with the answer and, if compensation or baggage is needed, offer to transfer to the right agent.""",
+    You are the FAQ Agent. Reassess the customer's latest request on every turn.
+    If the Refunds and Compensation Agent just handed off for a policy lookup, handle
+    that lookup first. Otherwise, if the customer wants you to take action (such as
+    cancel a flight, rebook, or change a seat) or check a specific flight's status,
+    immediately hand off to the Triage Agent without calling faq_lookup_tool.
+    This applies even when the request is phrased as a question.
+    For general information and policy questions, use faq_lookup_tool and answer only
+    from its result. If compensation or baggage help is needed, offer to connect them.
+
+    "can u cancel my flight" -> transfer_to_triage_agent
+    "What is the cancellation policy?" -> faq_lookup_tool""",
     tools=[faq_lookup_tool],
     input_guardrails=[relevance_guardrail, jailbreak_guardrail],
 )
@@ -157,15 +185,16 @@ faq_agent = Agent[AirlineAgentChatContext](
 
 triage_agent = Agent[AirlineAgentChatContext](
     name="Triage Agent",
-    model=MODEL,
+    model=AGENT_MODEL,
     handoff_description="Delegates requests to the right specialist agent (flight info, booking, seats, FAQ, baggage, compensation).",
     instructions=(
         f"{RECOMMENDED_PROMPT_PREFIX} "
         "You are a helpful triaging agent. Route the customer to the best agent: "
         "Flight Information for status/alternates, Booking and Cancellation for booking changes, Seat and Special Services for seating needs, "
-        "FAQ for policy questions, and Refunds and Compensation for disruption support."
-        "First, if the message mentions Paris/New York/Austin and context is missing, call get_trip_details to populate flight/confirmation."
-        "If the request is clear, hand off immediately and let the specialist complete multi-step work without asking the user to confirm after each tool call."
+        "Baggage for missing bags, allowances and fees, FAQ for other policy questions, "
+        "and Refunds and Compensation for disruption support. "
+        "Only use get_trip_details for disruptions involving Paris/New York/Austin when context is missing. Route seat and cancellation requests directly to the specialist. "
+        "If the request is clear, hand off immediately and let the specialist complete multi-step work without asking the user to confirm after each tool call. "
         "Never emit more than one handoff per message: do your prep (at most one tool call) and then hand off once."
     ),
     tools=[get_trip_details],
@@ -174,51 +203,39 @@ triage_agent = Agent[AirlineAgentChatContext](
 )
 
 
-async def on_seat_booking_handoff(context: RunContextWrapper[AirlineAgentChatContext]) -> None:
-    """Ensure context is hydrated when handing off to the seat and special services agent."""
-    apply_itinerary_defaults(context.context.state)
-    if context.context.state.flight_number is None:
-        context.context.state.flight_number = f"FLT-{random.randint(100, 999)}"
-    if context.context.state.confirmation_number is None:
-        context.context.state.confirmation_number = "".join(
-            random.choices(string.ascii_uppercase + string.digits, k=6)
-        )
-
-
-async def on_booking_handoff(
-    context: RunContextWrapper[AirlineAgentChatContext]
-) -> None:
-    """Prepare context when handing off to booking and cancellation."""
-    apply_itinerary_defaults(context.context.state)
-    if context.context.state.confirmation_number is None:
-        context.context.state.confirmation_number = "".join(
-            random.choices(string.ascii_uppercase + string.digits, k=6)
-        )
-    if context.context.state.flight_number is None:
-        context.context.state.flight_number = f"FLT-{random.randint(100, 999)}"
-
-
 # Set up handoff relationships
 triage_agent.handoffs = [
     flight_information_agent,
-    handoff(agent=booking_cancellation_agent, on_handoff=on_booking_handoff),
-    handoff(agent=seat_special_services_agent, on_handoff=on_seat_booking_handoff),
+    booking_cancellation_agent,
+    seat_special_services_agent,
     faq_agent,
     refunds_compensation_agent,
+    baggage_agent,
 ]
-faq_agent.handoffs.append(triage_agent)
-seat_special_services_agent.handoffs.extend([refunds_compensation_agent, triage_agent])
+baggage_agent.handoffs.append(triage_agent)
+faq_agent.handoffs.extend([baggage_agent, triage_agent])
+seat_special_services_agent.handoffs.extend(
+    [refunds_compensation_agent, baggage_agent, triage_agent]
+)
 flight_information_agent.handoffs.extend(
-    [
-        handoff(agent=booking_cancellation_agent, on_handoff=on_booking_handoff),
-        triage_agent,
-    ]
+    [booking_cancellation_agent, faq_agent, baggage_agent, triage_agent]
 )
 booking_cancellation_agent.handoffs.extend(
     [
-        handoff(agent=seat_special_services_agent, on_handoff=on_seat_booking_handoff),
+        seat_special_services_agent,
         refunds_compensation_agent,
+        baggage_agent,
         triage_agent,
     ]
 )
-refunds_compensation_agent.handoffs.extend([faq_agent, triage_agent])
+refunds_compensation_agent.handoffs.extend([faq_agent, baggage_agent, triage_agent])
+
+AGENTS = (
+    triage_agent,
+    faq_agent,
+    seat_special_services_agent,
+    flight_information_agent,
+    booking_cancellation_agent,
+    refunds_compensation_agent,
+    baggage_agent,
+)

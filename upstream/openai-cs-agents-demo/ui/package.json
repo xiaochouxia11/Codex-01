@@ -2,40 +2,48 @@
   "name": "openai-airline-agentsdk-demo",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
+  "engines": {
+    "node": "26.x"
+  },
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "26.x",
+      "onFail": "error"
+    }
+  },
   "scripts": {
-    "dev:next": "npx next dev",
-    "dev:server": "cd ../python-backend && .venv/bin/uvicorn main:app --reload --host 0.0.0.0 --port 8000",
-    "dev": "concurrently \"npm run dev:next\" \"npm run dev:server\"",
+    "dev:next": "node ./node_modules/next/dist/bin/next dev",
+    "dev:server": "uv run --directory ../python-backend --locked uvicorn main:app --reload --host 0.0.0.0 --port 8000",
+    "dev": "node dev.ts",
     "build": "next build",
+    "test": "node --test tests/*.test.ts",
     "start": "next start",
-    "lint": "next lint"
+    "format": "biome format --write .",
+    "format:check": "biome format .",
+    "lint": "biome lint --error-on-warnings .",
+    "typecheck": "node ./node_modules/next/dist/bin/next typegen && node ./node_modules/typescript/bin/tsc --noEmit",
+    "check": "biome check --error-on-warnings . && npm run typecheck",
+    "check:e2e": "biome check --error-on-warnings ../e2e && tsc --noEmit -p ../e2e"
   },
   "dependencies": {
-    "@openai/chatkit": "^1.1.0",
-    "@openai/chatkit-react": "^1.3.0",
-    "@radix-ui/react-scroll-area": "^1.2.9",
-    "@radix-ui/react-slot": "^1.1.2",
-    "class-variance-authority": "^0.7.1",
-    "clsx": "^2.1.1",
-    "lucide-react": "^0.484.0",
-    "motion": "^12.4.10",
-    "next": "^15.2.4",
-    "openai": "^4.87.3",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0",
-    "react-markdown": "^10.1.0",
-    "react-syntax-highlighter": "^15.6.1",
-    "tailwind-merge": "^3.0.2",
-    "tailwindcss-animate": "^1.0.7",
-    "wavtools": "^0.1.5"
+    "@openai/chatkit-react": "^1.6.1",
+    "lucide-react": "^1.92.0",
+    "next": "^16.5.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwind-merge": "^3.7.3"
   },
   "devDependencies": {
-    "@types/node": "^22",
-    "@types/react": "^18",
-    "@types/react-dom": "^18",
-    "concurrently": "^9.1.2",
-    "postcss": "^8",
-    "tailwindcss": "^3.4.17",
-    "typescript": "^5"
+    "@biomejs/biome": "2.6.11",
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "concurrently": "^10.1.0",
+    "postcss": "^8.5.35",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2"
   }
 }

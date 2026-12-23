@@ -1,8 +1,8 @@
 # openai/openai-cs-agents-demo 同步记录
 
 - 上游：https://github.com/openai/openai-cs-agents-demo
-- 上游提交：bd7bfca0f5abf50529370814c3e7c88542011925
-- 上游 tree：2a42aef137e25a239b5b5ed6ad90f21e81d057e7
+- 上游提交：7115e7e47a342d98364ff03141e4f1638c9568ef
+- 上游 tree：80dd0b565f44064c8a35932d8fdea3ae3c753891
 - 目录：upstream/openai-cs-agents-demo/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。

@@ -1,10 +1,23 @@
 from __future__ import annotations as _annotations
 
 from copy import deepcopy
+from typing import TypedDict
 
-from .context import AirlineAgentContext
+from .context import AirlineAgentContext, Booking
 
-MOCK_ITINERARIES = {
+
+class Itinerary(TypedDict):
+    name: str
+    passenger_name: str
+    confirmation_number: str
+    seat_number: str
+    baggage_tag: str
+    segments: list[dict[str, str]]
+    rebook_options: list[dict[str, str]]
+    vouchers: dict[str, str]
+
+
+MOCK_ITINERARIES: dict[str, Itinerary] = {
     "disrupted": {
         "name": "Paris to New York to Austin",
         "passenger_name": "Morgan Lee",
@@ -80,26 +93,53 @@ MOCK_ITINERARIES = {
 }
 
 
+def _booking(ctx: AirlineAgentContext, scenario: str) -> Booking:
+    data = MOCK_ITINERARIES[scenario]
+    confirmation = data["confirmation_number"]
+    current = ctx.booking_for(confirmation)
+    if current and current.scenario == scenario and current.itinerary:
+        return current
+    segments = deepcopy(data["segments"])
+    return Booking(
+        scenario=scenario,
+        passenger_name=data["passenger_name"],
+        confirmation_number=confirmation,
+        flight_number=segments[0]["flight_number"],
+        seat_number=current.seat_number
+        if current and not current.scenario
+        else data["seat_number"],
+        itinerary=segments,
+        origin=segments[0]["origin"],
+        destination=segments[-1]["destination"],
+    )
+
+
 def apply_itinerary_defaults(ctx: AirlineAgentContext, scenario_key: str | None = None) -> None:
-    """Populate the context with a demo itinerary if missing."""
-    target_key = scenario_key or ctx.scenario or "disrupted"
-    data = MOCK_ITINERARIES.get(target_key) or next(iter(MOCK_ITINERARIES.values()))
-    ctx.scenario = target_key
-    ctx.passenger_name = ctx.passenger_name or data.get("passenger_name")
-    ctx.confirmation_number = ctx.confirmation_number or data.get("confirmation_number")
-    segments = data.get("segments", [])
-    if ctx.flight_number is None and segments:
-        ctx.flight_number = segments[0].get("flight_number")
-    ctx.seat_number = ctx.seat_number or data.get("seat_number")
-    if ctx.itinerary is None:
-        ctx.itinerary = deepcopy(segments)
-    # Set trip endpoints for display without exposing the full itinerary
-    if segments:
-        ctx.origin = ctx.origin or segments[0].get("origin")
-        ctx.destination = ctx.destination or segments[-1].get("destination")
+    """Load a demo scenario for trip discovery or rebooking."""
+    ctx.activate(_booking(ctx, scenario_key or ctx.scenario or "disrupted"))
 
 
-def get_itinerary_for_flight(flight_number: str | None) -> tuple[str, dict] | None:
+def select_booking(
+    ctx: AirlineAgentContext, confirmation_number: str, flight_number: str | None
+) -> str | None:
+    """Validate against booked legs before changing the active trip. Return an error on failure."""
+    confirmation = confirmation_number.strip().upper()
+    for key, data in MOCK_ITINERARIES.items():
+        if data["confirmation_number"] == confirmation:
+            booking = _booking(ctx, key)
+            break
+    else:
+        return "No booking found for that confirmation. No change was made."
+
+    flight = flight_number.strip().upper() if flight_number is not None else booking.flight_number
+    if not flight or not booking.select_flight(flight):
+        return "That flight is not on this booking. No change was made."
+
+    ctx.activate(booking)
+    return None
+
+
+def get_itinerary_for_flight(flight_number: str | None) -> tuple[str, Itinerary] | None:
     """Return (scenario_key, itinerary) if the flight is present in a mock itinerary."""
     if not flight_number:
         return None
@@ -113,7 +153,7 @@ def get_itinerary_for_flight(flight_number: str | None) -> tuple[str, dict] | No
     return None
 
 
-def active_itinerary(ctx: AirlineAgentContext) -> tuple[str, dict]:
+def active_itinerary(ctx: AirlineAgentContext) -> tuple[str, Itinerary]:
     """Resolve the active itinerary for the current context."""
     if ctx.scenario and ctx.scenario in MOCK_ITINERARIES:
         return ctx.scenario, MOCK_ITINERARIES[ctx.scenario]
