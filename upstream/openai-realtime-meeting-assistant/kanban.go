@@ -85,6 +85,7 @@ type kanbanBoardApp struct {
 	updatedAt        time.Time
 	handledCalls     map[string]struct{}
 
+	callsURL   string
 	model      string
 	pc         *webrtc.PeerConnection
 	events     *webrtc.DataChannel
@@ -135,6 +136,7 @@ var initialKanbanBoardCards = []kanbanCard{
 func newKanbanBoardApp() *kanbanBoardApp {
 	return &kanbanBoardApp{
 		cards:            cloneKanbanCards(initialKanbanBoardCards),
+		callsURL:         realtimeCallsURL,
 		nextCreatedIndex: 1,
 		updatedAt:        time.Now().UTC(),
 		handledCalls:     map[string]struct{}{},
@@ -200,7 +202,11 @@ func (app *kanbanBoardApp) JoinConferenceRoom() error {
 	})
 	events.OnOpen(func() {
 		log.Infof("OpenAI Realtime event channel opened")
-		_ = app.SendEvent(app.sessionUpdateEvent())
+		if err := app.SendEvent(app.sessionUpdateEvent()); err != nil {
+			log.Errorf("Failed to configure Realtime session: %v", err)
+			broadcastKanbanEvent("status", "OpenAI Realtime unavailable")
+			return
+		}
 		broadcastKanbanEvent("status", "Kanban assistant is listening")
 	})
 	events.OnMessage(func(message webrtc.DataChannelMessage) {
@@ -210,7 +216,7 @@ func (app *kanbanBoardApp) JoinConferenceRoom() error {
 	go func() {
 		if err := app.connectRealtimePeer(apiKey, model); err != nil {
 			log.Errorf("Failed to connect OpenAI Realtime peer: %v", err)
-			broadcastKanbanEvent("status", "OpenAI Realtime disabled: "+err.Error())
+			broadcastKanbanEvent("status", "OpenAI Realtime unavailable")
 			_ = peerConnection.Close()
 			return
 		}
@@ -250,7 +256,7 @@ func (app *kanbanBoardApp) connectRealtimePeer(apiKey string, model string) erro
 	app.mu.Unlock()
 
 	if peerConnection == nil {
-		return fmt.Errorf("Realtime peer connection is unavailable")
+		return fmt.Errorf("the Realtime peer connection is unavailable")
 	}
 
 	offer, err := peerConnection.CreateOffer(nil)
@@ -266,7 +272,7 @@ func (app *kanbanBoardApp) connectRealtimePeer(apiKey string, model string) erro
 
 	localDescription := peerConnection.LocalDescription()
 	if localDescription == nil || strings.TrimSpace(localDescription.SDP) == "" {
-		return fmt.Errorf("Realtime peer connection did not produce a local description")
+		return fmt.Errorf("the Realtime peer connection did not produce a local description")
 	}
 
 	answerSDP, err := app.createRealtimeCall(apiKey, model, localDescription.SDP)
@@ -302,7 +308,7 @@ func (app *kanbanBoardApp) WriteMixedPCM(roomPCM []int16) error {
 	app.mu.Unlock()
 
 	if inputTrack == nil || inputEnc == nil {
-		return fmt.Errorf("Realtime mixed audio input is unavailable")
+		return fmt.Errorf("the Realtime mixed audio input is unavailable")
 	}
 
 	for offset := 0; offset < len(roomPCM); offset += roomAudioMixFrameSize {
@@ -339,7 +345,7 @@ func (app *kanbanBoardApp) createRealtimeCall(apiKey string, model string, offer
 		return "", err
 	}
 
-	request, err := http.NewRequest(http.MethodPost, realtimeCallsURL, bytes.NewReader(body))
+	request, err := http.NewRequest(http.MethodPost, app.callsURL, bytes.NewReader(body))
 	if err != nil {
 		return "", fmt.Errorf("create Realtime request: %w", err)
 	}
@@ -350,14 +356,14 @@ func (app *kanbanBoardApp) createRealtimeCall(apiKey string, model string, offer
 	if err != nil {
 		return "", fmt.Errorf("create Realtime session: %w", err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 
 	answerSDP, err := io.ReadAll(response.Body)
 	if err != nil {
 		return "", fmt.Errorf("read Realtime answer: %w", err)
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return "", fmt.Errorf("Realtime session failed: status=%s body=%s", response.Status, strings.TrimSpace(string(answerSDP)))
+		return "", fmt.Errorf("create Realtime session: status=%d", response.StatusCode)
 	}
 
 	return string(answerSDP), nil
@@ -394,7 +400,7 @@ func (app *kanbanBoardApp) SendEvent(payload any) error {
 	events := app.events
 	app.mu.Unlock()
 	if events == nil || events.ReadyState() != webrtc.DataChannelStateOpen {
-		return fmt.Errorf("Realtime event channel is unavailable")
+		return fmt.Errorf("the Realtime event channel is unavailable")
 	}
 
 	return events.SendText(string(raw))
@@ -475,6 +481,7 @@ func (app *kanbanBoardApp) sessionInstructions() string {
 		"If a user asks to block, mark blocked, or note a dependency for a ticket, move it to Blocked and preserve the blocker details in notes.",
 		"If a user asks to ship, finish, complete, close, or mark done, move it to Done.",
 		"If a user asks to park, punt, defer, or move something back, move it to Backlog.",
+		"Only when the user explicitly asks to clear a ticket's notes, call update_ticket with an empty notes string. Keep the ticket itself.",
 		"If a user asks to add a tag, call add_tags; do not replace existing tags.",
 		"If one transcript contains multiple status updates, call one tool for each board operation.",
 		"If the user asks for an operation or gives an implicit status update, call the relevant tool. Prefer tools over text replies.",
@@ -560,7 +567,7 @@ func (app *kanbanBoardApp) kanbanTools() []map[string]any {
 				"properties": map[string]any{
 					"card_id": map[string]any{"type": "string", "description": "Existing board card id."},
 					"title":   map[string]any{"type": "string", "description": "Replacement title, when the existing title should be made clearer."},
-					"notes":   map[string]any{"type": "string", "description": "Full replacement notes. Preserve useful existing notes while adding the new context."},
+					"notes":   map[string]any{"type": "string", "description": "Omit to keep existing notes. Send an empty string only to clear all notes on explicit request. Otherwise send the full replacement, preserving useful context."},
 				},
 				"required":             []string{"card_id"},
 				"additionalProperties": false,
@@ -605,14 +612,19 @@ func (app *kanbanBoardApp) handleRealtimeEvent(raw []byte) {
 	switch event.Type {
 	case "error":
 		if event.Error != nil {
-			log.Errorf("OpenAI Realtime error code=%s message=%s", event.Error.Code, event.Error.Message)
-			broadcastKanbanEvent("status", event.Error.Message)
+			log.Errorf("OpenAI Realtime error code=%s", event.Error.Code)
+			broadcastKanbanEvent("status", "OpenAI Realtime reported an error")
 		}
 	case "response.output_item.done":
 		if event.Item != nil && event.Item.Type == "function_call" {
 			app.handleToolCall(*event.Item)
 		}
 	case "response.function_call_arguments.done":
+		// Older events may omit the name. Let output_item.done or
+		// response.done supply the complete call before deduplicating it.
+		if strings.TrimSpace(event.Name) == "" {
+			return
+		}
 		app.handleToolCall(kanbanRealtimeOutputItem{
 			Type:      "function_call",
 			Name:      event.Name,
@@ -815,19 +827,25 @@ func (app *kanbanBoardApp) updateTicket(args map[string]any) (map[string]any, bo
 	if !ok {
 		return nil, false, fmt.Errorf("unknown card_id: %s", cardID)
 	}
-	if title != "" {
-		card.Title = title
+	if title == "" {
+		title = card.Title
 	}
-	if notes != "" {
-		card.Notes = notes
+	// asString also returns "" for omitted, non-string and whitespace-only values.
+	// Only a literal empty string requests clearing the notes.
+	if notes == "" && args["notes"] != "" {
+		notes = card.Notes
 	}
-	app.touchLocked()
+	changed := title != card.Title || notes != card.Notes
+	if changed {
+		card.Title, card.Notes = title, notes
+		app.touchLocked()
+	}
 
 	return map[string]any{
 		"ok":      true,
-		"updated": true,
+		"updated": changed,
 		"card_id": cardID,
-	}, true, nil
+	}, changed, nil
 }
 
 func (app *kanbanBoardApp) deleteTicket(args map[string]any) (map[string]any, bool, error) {
@@ -980,7 +998,7 @@ func mustMarshalJSON(value any) string {
 	return string(raw)
 }
 
-func sendKanbanEvent(websocket *threadSafeWriter, event string, data any) error {
+func sendKanbanEventLocked(websocket *threadSafeWriter, event string, data any) error {
 	raw, err := json.Marshal(map[string]any{
 		"event": event,
 		"data":  data,
@@ -989,7 +1007,7 @@ func sendKanbanEvent(websocket *threadSafeWriter, event string, data any) error 
 		return err
 	}
 
-	return websocket.WriteJSON(&websocketMessage{
+	return websocket.writeJSONLocked(&websocketMessage{
 		Event: "kanban",
 		Data:  string(raw),
 	})

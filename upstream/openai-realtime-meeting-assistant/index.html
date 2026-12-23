@@ -717,6 +717,7 @@
       let localStream
       let hasBoardSnapshot = false
       let commentPreviewTimer
+      let openCardDetail
       const remoteElements = new Map()
       const cardSnapshots = new Map()
 
@@ -736,15 +737,41 @@
 
       renderBoard()
 
+      async function createRoomPeer() {
+        // Fetch on each join so a deployment can issue short-lived TURN credentials.
+        const response = await fetch('/ice-servers', {
+          mode: 'same-origin',
+          redirect: 'error',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(5000)
+        })
+        if (!response.ok) {
+          throw new Error('ICE server request failed')
+        }
+        const iceServers = await response.json()
+        if (!Array.isArray(iceServers)) {
+          throw new Error('Invalid meeting network settings.')
+        }
+        return new RTCPeerConnection({ iceServers })
+      }
+
       async function joinRoom() {
         joinButton.disabled = true
-        setStatus('Requesting camera and microphone')
+        setStatus('Loading network settings')
 
         try {
+          pc = await createRoomPeer()
+        } catch {
+          setLog('Could not load the meeting network settings. Please try again.')
+          leaveRoom()
+          return
+        }
+
+        try {
+          setStatus('Requesting camera and microphone')
           localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true })
           localVideo.srcObject = localStream
 
-          pc = new RTCPeerConnection()
           pc.ontrack = addRemoteTrack
           pc.onicecandidate = event => {
             if (!event.candidate || ws?.readyState !== WebSocket.OPEN) {
@@ -759,7 +786,9 @@
             }
           }
 
-          localStream.getTracks().forEach(track => pc.addTrack(track, localStream))
+          for (const track of localStream.getTracks()) {
+            pc.addTrack(track, localStream)
+          }
 
           const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws'
           ws = new WebSocket(`${scheme}://${window.location.host}/websocket`)
@@ -767,7 +796,24 @@
             leaveButton.disabled = false
             setStatus('Connected')
           }
-          ws.onmessage = event => handleSignal(JSON.parse(event.data))
+          const socket = ws
+          const peer = pc
+          let signaling = Promise.resolve()
+          ws.onmessage = event => {
+            // Offers and ICE candidates must be applied in receive order.
+            signaling = signaling
+              .then(() => {
+                if (socket === ws) {
+                  return handleSignal(JSON.parse(event.data), peer, socket)
+                }
+              })
+              .catch(error => {
+                if (socket === ws) {
+                  setLog(error.message || String(error))
+                  leaveRoom()
+                }
+              })
+          }
           ws.onclose = () => leaveRoom()
           ws.onerror = () => setLog('WebSocket error')
         } catch (error) {
@@ -776,19 +822,19 @@
         }
       }
 
-      async function handleSignal(message) {
+      async function handleSignal(message, peer, socket) {
         switch (message.event) {
           case 'offer': {
             const offer = JSON.parse(message.data)
-            await pc.setRemoteDescription(offer)
-            const answer = await pc.createAnswer()
-            await pc.setLocalDescription(answer)
-            ws.send(JSON.stringify({ event: 'answer', data: JSON.stringify(answer) }))
+            await peer.setRemoteDescription(offer)
+            const answer = await peer.createAnswer()
+            await peer.setLocalDescription(answer)
+            socket.send(JSON.stringify({ event: 'answer', data: JSON.stringify(answer) }))
             break
           }
           case 'candidate': {
             const candidate = JSON.parse(message.data)
-            await pc.addIceCandidate(candidate)
+            await peer.addIceCandidate(candidate)
             break
           }
           case 'kanban':
@@ -804,6 +850,7 @@
             {
               const changes = cardChanges(cards)
               renderBoard(changes)
+              refreshCardOverlays()
               changes.messages.forEach(showToast)
               changes.commentPreviews.forEach(showCommentPreview)
             }
@@ -847,38 +894,38 @@
       }
 
       function renderBoard(changes = { moved: new Set(), completed: new Set(), messages: [], commentPreviews: [] }) {
-        boardEl.replaceChildren(...statuses.map(status => {
-          const columnCards = cards.filter(card => card.status === status)
-          const column = document.createElement('section')
-          column.className = 'column'
-          column.setAttribute('aria-label', `${status} cards`)
+        boardEl.replaceChildren(
+          ...statuses.map(status => {
+            const columnCards = cards.filter(card => card.status === status)
+            const column = document.createElement('section')
+            column.className = 'column'
+            column.setAttribute('aria-label', `${status} cards`)
 
-          const header = document.createElement('header')
-          const title = document.createElement('h2')
-          title.textContent = status
-          const count = document.createElement('span')
-          count.className = 'count'
-          count.textContent = String(columnCards.length)
-          header.append(title, count)
+            const header = document.createElement('header')
+            const title = document.createElement('h2')
+            title.textContent = status
+            const count = document.createElement('span')
+            count.className = 'count'
+            count.textContent = String(columnCards.length)
+            header.append(title, count)
 
-          const stack = document.createElement('div')
-          stack.className = 'stack'
-          if (columnCards.length === 0) {
-            const empty = document.createElement('div')
-            empty.className = 'empty'
-            empty.textContent = 'Empty'
-            stack.appendChild(empty)
-          } else {
-            stack.append(...columnCards.map(card => renderCard(
-              card,
-              changes.moved.has(card.id),
-              changes.completed.has(card.id)
-            )))
-          }
+            const stack = document.createElement('div')
+            stack.className = 'stack'
+            if (columnCards.length === 0) {
+              const empty = document.createElement('div')
+              empty.className = 'empty'
+              empty.textContent = 'Empty'
+              stack.appendChild(empty)
+            } else {
+              stack.append(
+                ...columnCards.map(card => renderCard(card, changes.moved.has(card.id), changes.completed.has(card.id)))
+              )
+            }
 
-          column.append(header, stack)
-          return column
-        }))
+            column.append(header, stack)
+            return column
+          })
+        )
       }
 
       function renderCard(card, moved = false, completed = false) {
@@ -916,14 +963,16 @@
           const tags = document.createElement('ul')
           tags.className = 'tags'
           tags.setAttribute('aria-label', `${card.title} tags`)
-          tags.append(...card.tags.map(tag => {
-            const item = document.createElement('li')
-            const colors = tagColors(tag)
-            item.style.setProperty('--tag-bg', colors.background)
-            item.style.setProperty('--tag-color', colors.color)
-            item.textContent = tag
-            return item
-          }))
+          tags.append(
+            ...card.tags.map(tag => {
+              const item = document.createElement('li')
+              const colors = tagColors(tag)
+              item.style.setProperty('--tag-bg', colors.background)
+              item.style.setProperty('--tag-color', colors.color)
+              item.textContent = tag
+              return item
+            })
+          )
           article.appendChild(tags)
         }
 
@@ -1026,7 +1075,6 @@
         panel.className = 'card-detail'
         panel.setAttribute('role', 'dialog')
         panel.setAttribute('aria-modal', 'true')
-        panel.setAttribute('aria-label', `Card details for ${card.title || 'untitled card'}`)
 
         const header = document.createElement('header')
         header.className = 'card-detail-header'
@@ -1034,7 +1082,6 @@
         const titleGroup = document.createElement('div')
         titleGroup.className = 'card-detail-title'
         const title = document.createElement('strong')
-        title.textContent = card.title || 'Untitled card'
         const ownerText = document.createElement('span')
         ownerText.className = 'card-detail-owner'
         ownerText.textContent = `Owner: ${owner.name}`
@@ -1051,19 +1098,48 @@
 
         const details = document.createElement('div')
         details.className = 'comment-preview-details'
-        details.appendChild(renderPreviewDetail('Status', card.status || 'Unassigned'))
-        details.appendChild(renderPreviewDetail('Card ID', card.id || 'No card id'))
-        details.appendChild(renderPreviewDetail('Owner', owner.name))
-        details.appendChild(renderPreviewDetail('Tags', card.tags?.length > 0 ? renderTagList(card) : 'No tags'))
-        details.appendChild(renderPreviewDetail('Notes', card.notes || 'No notes yet.'))
 
+        openCardDetail = { id: card.id, panel, title, details }
+        updateCardDetail(card)
         panel.append(header, details)
         cardDetailRegion.replaceChildren(panel)
         cardDetailRegion.classList.add('visible')
         closeButton.focus()
       }
 
+      function refreshCardOverlays() {
+        const preview = commentPreviewRegion.firstElementChild
+        if (preview && !cardSnapshots.get(preview.dataset.cardId)?.notes) {
+          window.clearTimeout(commentPreviewTimer)
+          preview.remove()
+        }
+
+        if (openCardDetail) {
+          const card = cardSnapshots.get(openCardDetail.id)
+          if (card) {
+            updateCardDetail(card)
+          } else {
+            closeCardDetail()
+          }
+        }
+      }
+
+      function updateCardDetail(card) {
+        // Keep the dialog and its focused close button in place as the board changes.
+        const { panel, title, details } = openCardDetail
+        panel.setAttribute('aria-label', `Card details for ${card.title || 'untitled card'}`)
+        title.textContent = card.title || 'Untitled card'
+        details.replaceChildren(
+          renderPreviewDetail('Status', card.status || 'Unassigned'),
+          renderPreviewDetail('Card ID', card.id || 'No card id'),
+          renderPreviewDetail('Owner', cardOwner(card).name),
+          renderPreviewDetail('Tags', card.tags?.length ? renderTagList(card) : 'No tags'),
+          renderPreviewDetail('Notes', card.notes || 'No notes yet.')
+        )
+      }
+
       function closeCardDetail() {
+        openCardDetail = undefined
         cardDetailRegion.classList.remove('visible')
         cardDetailRegion.replaceChildren()
       }
@@ -1072,14 +1148,16 @@
         const tags = document.createElement('ul')
         tags.className = 'tags'
         tags.setAttribute('aria-label', `${card.title || 'Card'} tags`)
-        tags.append(...(card.tags || []).map(tag => {
-          const item = document.createElement('li')
-          const colors = tagColors(tag)
-          item.style.setProperty('--tag-bg', colors.background)
-          item.style.setProperty('--tag-color', colors.color)
-          item.textContent = tag
-          return item
-        }))
+        tags.append(
+          ...(card.tags || []).map(tag => {
+            const item = document.createElement('li')
+            const colors = tagColors(tag)
+            item.style.setProperty('--tag-bg', colors.background)
+            item.style.setProperty('--tag-color', colors.color)
+            item.textContent = tag
+            return item
+          })
+        )
         return tags
       }
 
@@ -1175,7 +1253,12 @@
           return ''
         }
         if (previous && next.startsWith(previous)) {
-          return next.slice(previous.length).replace(/^[\s:;,.|-]+/, '').trim() || next
+          return (
+            next
+              .slice(previous.length)
+              .replace(/^[\s:;,.|-]+/, '')
+              .trim() || next
+          )
         }
         return next
       }
@@ -1205,6 +1288,7 @@
 
         const panel = document.createElement('article')
         panel.className = 'comment-preview'
+        panel.dataset.cardId = preview.card.id
         panel.setAttribute('aria-label', `Card details for ${preview.card.title}`)
 
         const meta = document.createElement('span')
@@ -1320,23 +1404,34 @@
         joinButton.disabled = false
         leaveButton.disabled = true
 
-        if (ws && ws.readyState !== WebSocket.CLOSED) {
+        if (ws) {
+          ws.onopen = null
+          ws.onmessage = null
+          ws.onclose = null
+          ws.onerror = null
           ws.close()
         }
         ws = undefined
 
         if (pc) {
+          pc.ontrack = null
+          pc.onicecandidate = null
+          pc.onconnectionstatechange = null
           pc.close()
         }
         pc = undefined
 
         if (localStream) {
-          localStream.getTracks().forEach(track => track.stop())
+          for (const track of localStream.getTracks()) {
+            track.stop()
+          }
         }
         localStream = undefined
         localVideo.srcObject = null
 
-        remoteElements.forEach(tile => tile.remove())
+        for (const tile of remoteElements.values()) {
+          tile.remove()
+        }
         remoteElements.clear()
         setStatus('Not connected')
       }
