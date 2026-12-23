@@ -35,6 +35,10 @@ static PAIR_UNLOCK: std::sync::Barrier = std::sync::Barrier::new(2);
 const WRITE_BUFFER: u32 = 10;
 const CANCEL_WRITE: u32 = 11;
 const CANCEL_MIRROR: u32 = 12;
+const TRANSIENT_MIRROR: u32 = 152;
+const TRANSIENT_BOUND_MIRROR: u32 = 153;
+const READ_MIRROR: u32 = 154;
+const WRITE_MIRROR: u32 = 155;
 const KEEP_REFUSE: u32 = 13;
 const KEEP_PENDING: u32 = 14;
 const KEEP_CANCEL: u32 = 15;
@@ -517,15 +521,72 @@ impl ExtensionHost for TestHost<'_> {
                     if let Ok(Some(bytes)) = call.prepare_write(0) {
                         bytes.into_mut().fill(42);
                     }
-                } else if let Ok(mirror) = call.mirror(0, false, 1) {
+                } else if let Ok(mirror) = call.mirror(0, None, 1) {
                     mirror.write(&[42]).unwrap();
+                }
+                Ok(Some(call.return_receiver()))
+            }
+            TRANSIENT_MIRROR | TRANSIENT_BOUND_MIRROR => {
+                let mut call = call;
+                host.cancel_on_lend.store(true, Relaxed);
+                let result = if id.index() == TRANSIENT_BOUND_MIRROR {
+                    call.bound_mirror(0, false, 1).map(drop)
+                } else {
+                    call.mirror(0, None, 1).map(drop)
+                };
+                assert!(matches!(result, Err(Fault::Cancelled)));
+                assert!(host.cancel.swap(false, Relaxed));
+                Ok(Some(call.return_receiver()))
+            }
+            READ_MIRROR | WRITE_MIRROR => {
+                let mut call = call;
+                let len = call.bytes(0).unwrap().unwrap().len();
+                let reopen = call.arguments()[1] == Value::Boolean(true);
+                let cancel = call.arguments()[2] == Value::Boolean(true);
+                let short = call.arguments()[3] == Value::Boolean(true);
+                let size = if short { 0 } else { len };
+                let previous = reopen.then(|| {
+                    call.mirror(0, None, len)
+                        .unwrap()
+                        .write(&[31][..len])
+                        .unwrap()
+                });
+                let mirror = call.mirror(0, previous, len).unwrap();
+                let mut target = [71];
+                host.cancel.store(cancel, Relaxed);
+                let result = if id.index() == READ_MIRROR {
+                    mirror.read(&mut target[..size])
+                } else {
+                    mirror.write(&[97][..size])
+                };
+                host.cancel.store(false, Relaxed);
+                if cancel {
+                    assert!(matches!(result, Err(Fault::Cancelled)));
+                } else if short {
+                    assert!(matches!(result, Err(Fault::Capacity)));
+                    // Refusal leaves the original authority intact.
+                    call.mirror(0, previous, len).unwrap();
+                } else {
+                    let key = result.unwrap();
+                    if let Some(previous) = previous {
+                        assert!(key == previous);
+                    }
+                }
+                if id.index() == READ_MIRROR && !cancel && size != 0 {
+                    assert_eq!(target, [if reopen { 31 } else { 0 }]);
+                } else {
+                    assert_eq!(target, [71]);
                 }
                 Ok(Some(call.return_receiver()))
             }
             KEEP_REFUSE | KEEP_PENDING | KEEP_CANCEL => {
                 let mut call = call;
                 let key = call.persist(Receiver).unwrap();
-                assert_eq!(call.resolve(key).unwrap(), call.receiver());
+                let actual = call.resolve(key).unwrap();
+                match (actual, call.receiver()) {
+                    (Value::Number(a), Value::Number(b)) => assert_eq!(a.to_bits(), b.to_bits()),
+                    (a, b) => assert_eq!(a, b),
+                }
                 match id.index() {
                     KEEP_REFUSE => Err(Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err()),
                     KEEP_CANCEL => {
@@ -1088,6 +1149,16 @@ fn foreign_service_roots_are_refused_before_dispatch() {
 /// A persisted root occupies storage even if the callback never returns a reply.
 #[test]
 fn interrupted_root_charge() {
+    interrupted_root(None);
+}
+
+/// Refused, pending and cancelled transfers retain the supplied NaN bits.
+#[test]
+fn number_root_interruption() {
+    interrupted_root(Some(f64::NAN.to_bits() | 3));
+}
+
+fn interrupted_root(bits: Option<u64>) {
     for index in [KEEP_REFUSE, KEEP_PENDING, KEEP_CANCEL] {
         let host = Services::default();
         let mut budget = Budget::new(&Policy::default());
@@ -1097,13 +1168,15 @@ fn interrupted_root_charge() {
         let mut buffers = Buffers::new();
         let mut integers = BigInts::new();
         let mut collections = Collections::<Services>::new();
+        let _prior = bits.map(|_| roots.own(&mut budget, Value::Number(f64::NAN)).unwrap());
+        let receiver = bits.map_or(Value::Object(callee), |n| Value::Number(f64::from_bits(n)));
         let before = budget.used(Resource::MemoryBytes);
         // Refusal and abandonment permit retry. Reusing the same root
         // must not pay for its row twice.
         for _ in 0..2 {
             {
                 let call = HostFrame {
-                    receiver: Value::Object(callee),
+                    receiver,
                     args: ArgumentSlots::borrow(&[]).unwrap(),
                     new_target: None,
                 };
@@ -2146,6 +2219,18 @@ fn cancelled_extension_cannot_acquire_mirror() {
     cancelled_write(CANCEL_MIRROR);
 }
 
+/// Handling a refused mirror loan cannot clear the active task's cancellation.
+#[test]
+fn transient_mirror_cancellation() {
+    cancelled_write(TRANSIENT_MIRROR);
+}
+
+/// A bound mirror must retain cancellation after the host signal clears.
+#[test]
+fn transient_bound_mirror_cancellation() {
+    cancelled_write(TRANSIENT_BOUND_MIRROR);
+}
+
 fn cancelled_write(service: u32) {
     let mut collections = Collections::<Services>::new();
     let host = Services::default();
@@ -2163,19 +2248,103 @@ fn cancelled_write(service: u32) {
         new_target: None,
     };
     let live = budget.used(Resource::MemoryBytes);
-    let result = ready(invoke(
-        &host,
-        &mut budget,
-        &mut heap,
-        stores(&mut BigInts::new(), &mut buffers, &mut collections),
-        Target::Start(callee),
-        call,
-    ));
-    assert!(matches!(result, Err(Fault::Cancelled)));
+    // A fresh dispatch must repeat the stop without reentering the service.
+    for _ in 0..2 {
+        let result = ready(invoke(
+            &host,
+            &mut budget,
+            &mut heap,
+            stores(&mut BigInts::new(), &mut buffers, &mut collections),
+            Target::Start(callee),
+            call,
+        ));
+        assert!(matches!(result, Err(Fault::Cancelled)));
+        assert_eq!(host.calls.load(Relaxed), 1);
+    }
     let id = buffers.id_at(0).unwrap();
     let (after, bytes) = buffers.get(id).unwrap();
     assert_eq!((after, bytes), (shape, [0].as_slice()));
     assert_eq!(budget.used(Resource::MemoryBytes), live);
+}
+
+/// Cancellation after lending must prevent a read, protection and key issuance.
+#[test]
+fn mirror_read_checks_cancellation_at_transfer() {
+    check_mirror_transfer(READ_MIRROR);
+}
+
+/// Cancellation after lending must prevent a write, protection and key issuance.
+#[test]
+fn mirror_write_checks_cancellation_at_transfer() {
+    check_mirror_transfer(WRITE_MIRROR);
+}
+
+fn check_mirror_transfer(service: u32) {
+    use jillclimb_extension::ExtensionOwners;
+    static OWNERS: ExtensionOwners = ExtensionOwners::new();
+
+    for cancel in [false, true] {
+        for (len, reopen, short) in [
+            (1, false, false),
+            (1, true, false),
+            (0, false, false),
+            (0, true, false),
+            (1, false, true),
+            (1, true, true),
+        ] {
+            let host = Services::default();
+            let mut budget = Budget::new(&Policy::permissive());
+            let mut heap = ready(initialize(&host, &mut budget)).unwrap();
+            heap.identify(&OWNERS).unwrap();
+            let mut buffers = Buffers::new();
+            let mut collections = Collections::<Services>::new();
+            let shape = jillclimb_typed_array::Buffer::new(len, None).unwrap();
+            let prepared = ready(buffers.prepare(&host, &mut budget, shape)).unwrap();
+            let object = ready(heap.publish_buffer(prepared.ready(), None, None)).unwrap();
+            let callee = install_service(&host, &mut budget, &mut heap, service);
+            let values = [
+                Value::Object(object),
+                Value::Boolean(reopen),
+                Value::Boolean(cancel),
+                Value::Boolean(short),
+            ];
+            let call = HostFrame {
+                receiver: Value::Undefined,
+                args: ArgumentSlots::borrow(&values).unwrap(),
+                new_target: None,
+            };
+            let live = budget.used(Resource::MemoryBytes);
+            let mut dispatch = || {
+                ready(invoke(
+                    &host,
+                    &mut budget,
+                    &mut heap,
+                    stores(&mut BigInts::new(), &mut buffers, &mut collections),
+                    Target::Start(callee),
+                    call,
+                ))
+            };
+            if cancel {
+                assert!(matches!(dispatch(), Err(Fault::Cancelled)));
+                // Clearing the signal in the callback cannot allow another dispatch.
+                assert!(matches!(dispatch(), Err(Fault::Cancelled)));
+            } else {
+                dispatch().unwrap();
+            }
+            assert_eq!(host.calls.load(Relaxed), 1);
+            assert_eq!(budget.used(Resource::MemoryBytes), live);
+            let (shape, bytes) = buffers.get(buffers.id_at(0).unwrap()).unwrap();
+            let complete = !cancel && !short;
+            assert_eq!(shape.is_protected(), reopen || complete);
+            let initial = if reopen { 31 } else { 0 };
+            let value = if service == WRITE_MIRROR && complete {
+                97
+            } else {
+                initial
+            };
+            assert_eq!(bytes, &[value][..len]);
+        }
+    }
 }
 
 // Input admission must bind both stores before charging for the receiver.
@@ -3041,4 +3210,101 @@ fn stop_on_refused_publication() {
     assert!(matches!(result, Err(Fault::Cancelled)));
     assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
     assert!(matches!(roots.claim(key), Err(Fault::InvalidState)));
+}
+
+/// Each numeric representation survives interning, transfer and release.
+#[test]
+fn number_root_identity() {
+    use jillclimb_host_roots::{Retain, persist};
+
+    let host = Services::default();
+    let mut budget = Budget::new(&Policy::default());
+    let roots = Roots::new(&host, &mut budget);
+    let nan = f64::NAN.to_bits();
+    let encodings = [
+        nan,
+        nan | 7,
+        (-f64::NAN).to_bits(),
+        f64::INFINITY.to_bits() | 1,
+        f64::INFINITY.to_bits(),
+        0,
+        (-0.0_f64).to_bits(),
+        1,
+        1.0_f64.to_bits(),
+    ];
+    let pending = encodings.map(|bits| {
+        let value = Value::Number(f64::from_bits(bits));
+        let held = roots.own(&mut budget, value).unwrap();
+        let duplicate = roots.own(&mut budget, value).unwrap();
+        assert_eq!(held, duplicate);
+        persist(held).unwrap()
+    });
+    for (key, expected) in pending.into_iter().zip(encodings).rev() {
+        let held = roots.claim(key).unwrap();
+        let Value::Number(value) = held.get().unwrap() else {
+            panic!("expected number");
+        };
+        assert_eq!(value.to_bits(), expected);
+        drop(held);
+        assert!(matches!(roots.resolve(key), Err(Fault::InvalidState)));
+    }
+}
+
+/// New transfers may reuse a saved number only if every bit agrees.
+#[test]
+fn restored_number_root_identity() {
+    use jillclimb_host_roots::persist;
+
+    const VERSION: u32 = 1;
+    let host = Services::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let roots = Roots::new(&host, &mut budget);
+    let seed = roots.own(&mut budget, Value::Number(f64::NAN)).unwrap();
+    persist(seed.try_clone().unwrap()).unwrap();
+    let second = f64::NAN.to_bits() | 9;
+    let peer = roots
+        .own(&mut budget, Value::Number(f64::from_bits(second)))
+        .unwrap();
+    persist(peer.try_clone().unwrap()).unwrap();
+    let mut stream = Stream::default();
+    let mut out = Encoder::new(&host, &mut stream, &budget, VERSION).unwrap();
+    roots.write(&mut out).unwrap();
+    let checkpoint = out.finish().unwrap();
+    let (mut input, mut paid) =
+        Decoder::new(&host, &mut stream, &checkpoint, &policy, VERSION).unwrap();
+    let restored = Roots::restore(&host, &mut input, &mut paid, |_| Ok(())).unwrap();
+    input.reconcile(&paid).unwrap();
+    input.finish().unwrap();
+    let same = restored.own(&mut paid, Value::Number(f64::NAN)).unwrap();
+    let bits = f64::NAN.to_bits() | 5;
+    let other = restored
+        .own(&mut paid, Value::Number(f64::from_bits(bits)))
+        .unwrap();
+    let saved = restored.claim_restored(seed.id()).unwrap();
+    let peer = restored.claim_restored(peer.id()).unwrap();
+    assert!(matches!(peer.get(), Ok(Value::Number(n)) if n.to_bits() == second));
+    assert!(matches!(saved.get(), Ok(Value::Number(n)) if n.to_bits() == f64::NAN.to_bits()));
+    assert_eq!(saved, same);
+    assert_ne!(saved, other);
+    assert!(matches!(other.get(), Ok(Value::Number(n)) if n.to_bits() == bits));
+}
+
+/// A finite lookup cannot reveal earlier signaling NaNs through CPU flags.
+#[test]
+fn number_root_lookup_status() {
+    use jillclimb_float_status::assert_status_preserved;
+
+    let host = Services::default();
+    let mut budget = Budget::new(&Policy::default());
+    let roots = Roots::new(&host, &mut budget);
+    let first = roots.own(&mut budget, Value::Number(3.0)).unwrap();
+    let signaling = f64::from_bits(f64::INFINITY.to_bits() | 1);
+    let _middle = roots.own(&mut budget, Value::Number(signaling)).unwrap();
+    let last = roots.own(&mut budget, Value::Number(4.0)).unwrap();
+    for held in [first, last] {
+        let value = held.get().unwrap();
+        let duplicate = assert_status_preserved(|| roots.own(&mut budget, value)).unwrap();
+        assert_eq!(duplicate, held);
+    }
 }

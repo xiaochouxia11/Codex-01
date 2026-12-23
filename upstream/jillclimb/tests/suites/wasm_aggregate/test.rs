@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 use jillclimb_wasm_host::{Damage, Local, run, wat};
 use willclimb::module::{Access, Immediate, Instruction, MemArg, opcode as op};
@@ -43,6 +43,14 @@ impl willclimb::Storage for Stop {
     }
 }
 impl willclimb::Host for Stop {}
+
+struct PeerStop<'a>(&'a AtomicBool);
+
+impl willclimb_engine::MirrorPayer for PeerStop<'_> {
+    fn stopped(&mut self) -> bool {
+        self.0.swap(false, SeqCst)
+    }
+}
 
 /// A stale operand depth cannot retire a live activation on a failed rewind.
 #[test]
@@ -1059,7 +1067,10 @@ fn private_memory() {
     let mut other = Store::new(&host, Policy::default());
     let b = run(other.instantiate(&private, |_, _, _| None)).unwrap();
     let m = first.memory_entry(a, "m").unwrap();
-    assert!(other.memory_entry(b, "m").is_none());
+    assert_eq!(
+        other.memory_entry(b, "m"),
+        Err(willclimb::ExportError::Missing)
+    );
     let resources = (other.spent(), other.live());
     assert_eq!(other.memory(m), Err(Error::Argument));
     assert_eq!(other.memory_mut(m), Err(Error::Argument));
@@ -3310,13 +3321,59 @@ fn bound_refresh_acknowledges_only_after_copy() {
     assert_eq!(bytes.read(len).unwrap()[0], 7);
 }
 
-/// A clean publication needs no writable native storage. A dirty retry
-/// must survive a refused loan and keep the original peer.
+/// A peer stop retires a pending refill before taking any offered grant.
 #[test]
-fn read_only_mirror_publication() {
+fn interrupted_mirror_refill() {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+    use willclimb::{Limit, Resource};
+
+    // A scheduler can move the pending refill with any peer payer.
+    fn refill(
+        task: &mut Task<'_, Local>,
+        peer: impl willclimb_engine::MirrorPayer,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        task.charge_paired(1, peer)
+    }
+
+    let host = Local::default();
+    let signal = AtomicBool::new(false);
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    let mut task = Task::new(&host, policy);
+    let mut cx = Context::from_waker(Waker::noop());
+    for grant in [false, true] {
+        {
+            let mut charge = pin!(refill(&mut task, PeerStop(&signal)));
+            assert!(charge.as_mut().poll(&mut cx).is_pending());
+            if grant {
+                host.pump.request().unwrap().grant_minimum().unwrap();
+            }
+            signal.store(true, SeqCst);
+            assert_eq!(charge.poll(&mut cx), Poll::Ready(Err(Error::Cancelled)));
+        }
+        assert!(host.pump.request().is_none());
+        assert_eq!(task.policy().limit(Resource::Fuel), Limit::Finite(0));
+        assert_eq!(task.spent(), 0);
+    }
+}
+
+/// Every interrupted copy can retry against the same binding and dirty range.
+#[test]
+fn interrupted_mirror_retry() {
     use climb_buffer_bytes::{Bytes, private_mirror};
     use willclimb::{MirrorId, SyncDirection};
-    use willclimb_engine::BridgeMemory;
+    use willclimb_engine::{BridgeMemory, MemoryId, MirrorPayer};
+
+    // Interrupt once, then let cleanup proceed with the signal clear.
+    struct Pulse(Option<usize>);
+    impl MirrorPayer for Pulse {
+        fn stopped(&mut self) -> bool {
+            let skip = self.0;
+            self.0 = skip.and_then(|n| n.checked_sub(1));
+            skip == Some(0)
+        }
+    }
 
     let host = Local::default();
     let source = wat(include_str!("cases/read_only_mirror_publication.wat"));
@@ -3328,11 +3385,70 @@ fn read_only_mirror_publication() {
     let id = MirrorId::new(0, 0).unwrap();
     let mut bytes = Bytes::new(id, Some(vec![0; len]));
     let mut peer = None;
+    let state = |bytes: &Bytes<Vec<u8>, _>, store: &Store<'_, Local>, peer: Option<MemoryId>| {
+        (
+            bytes.read(len).unwrap()[0],
+            store.memory(memory).unwrap()[0],
+            bytes.dirty(),
+            peer.map(MemoryId::address),
+        )
+    };
+    let mut retry = |store: &mut Store<'_, Local>, bytes: &mut Bytes<Vec<u8>, _>, direction| {
+        let before = state(bytes, store, peer);
+        for skip in 0.. {
+            let mut pulse = Pulse(Some(skip));
+            let loan = private_mirror(id, false, &mut peer, bytes.mirror(len).unwrap());
+            let result = BridgeMemory::new(store, memory)
+                .unwrap()
+                .sync_bound(loan.with_payer(&mut pulse), direction);
+            if pulse.0.is_some() {
+                assert_ne!(skip, 0);
+                result.unwrap();
+                break;
+            }
+            assert_eq!(result, Err(Error::Cancelled));
+            assert_eq!(state(bytes, store, peer), before);
+        }
+    };
+    retry(&mut store, &mut bytes, SyncDirection::Refresh);
+    assert_eq!(bytes.read(len).unwrap()[0], 42);
+    store.memory_mut(memory).unwrap()[0] = 3;
+    retry(&mut store, &mut bytes, SyncDirection::Refresh);
+    assert_eq!(bytes.read(len).unwrap()[0], 3);
+    retry(&mut store, &mut bytes, SyncDirection::Publish);
+    bytes.write(len).unwrap()[0] = 7;
+    retry(&mut store, &mut bytes, SyncDirection::Publish);
+    assert!(!bytes.dirty());
+    assert_eq!(store.memory(memory).unwrap()[0], 7);
+}
+
+/// A clean publication needs no writable native storage. A dirty retry
+/// must survive a refused loan and keep the original peer.
+#[test]
+fn read_only_mirror_publication() {
+    use climb_buffer_bytes::{Bytes, private_mirror};
+    use std::sync::Arc;
+    use willclimb::{MirrorId, SyncDirection};
+    use willclimb_engine::BridgeMemory;
+
+    const MEMORY_ROWS: usize = 1;
+
+    let host = Local::default();
+    let source = wat(include_str!("cases/read_only_mirror_publication.wat"));
+    let module = parse(&host, &source, Limits::default()).unwrap();
+    let mut store = Store::new(&host, Policy::default());
+    let instance = run(store.instantiate(&module, |_, _, _| None)).unwrap();
+    let memory = store.memory_entry(instance, "mem").unwrap();
+    let len = store.memory(memory).unwrap().len();
+    let id = MirrorId::new(0, 0).unwrap();
+    let mut bytes = Bytes::new(id, Some(vec![0; len]));
+    let mut peer = None;
+    let signal = Arc::new(AtomicBool::new(false));
     let mut sync = |bytes: &mut Bytes<Vec<u8>, _>, direction| {
         let loan = private_mirror(id, false, &mut peer, bytes.mirror(len).unwrap());
         BridgeMemory::new(&mut store, memory)
             .unwrap()
-            .sync_bound(loan, direction)
+            .sync_bound(loan.with_payer(PeerStop(&signal)), direction)
     };
     sync(&mut bytes, SyncDirection::Refresh).unwrap();
     host.faults().hide_last = Some(len);
@@ -3343,10 +3459,44 @@ fn read_only_mirror_publication() {
         sync(&mut bytes, SyncDirection::Publish),
         Err(Error::InvalidState)
     );
+
+    // A mutable directory loan would clear the peer's stop.
+
+    host.faults().cancel_read = Some((MEMORY_ROWS, 0, Arc::clone(&signal)));
+    host.faults().resume_write = Some(Arc::clone(&signal));
+    assert_eq!(
+        sync(&mut bytes, SyncDirection::Publish),
+        Err(Error::Cancelled)
+    );
+    assert!(host.faults().resume_write.take().is_some());
+
+    // Refusing the last row or byte must also retain the peer's stop.
+    for extent in [MEMORY_ROWS, len] {
+        host.faults().cancel_write = Some((extent, Arc::clone(&signal)));
+        host.faults().hide_last = Some(extent);
+        assert_eq!(
+            sync(&mut bytes, SyncDirection::Publish),
+            Err(Error::Cancelled)
+        );
+    }
     assert!(bytes.dirty());
     assert_eq!(sync(&mut bytes, SyncDirection::Publish), Ok(0..0));
     assert!(!bytes.dirty());
     assert_eq!(store.memory(memory).unwrap()[0], 7);
+
+    // A truncated native prefix cannot acknowledge a clean mirror.
+    let owner = peer.unwrap();
+    let loan = private_mirror(id, false, &mut peer, bytes.mirror(len).unwrap());
+    let Some(climb_buffer_bytes::Publication::Clean(ack)) =
+        climb_buffer_bytes::publication(loan, owner)
+    else {
+        panic!("expected a clean mirror");
+    };
+    let short = &store.memory(memory).unwrap()[1..];
+    assert!(matches!(
+        ack.confirm(short),
+        Err(climb_buffer_bytes::TransferError::Capacity)
+    ));
 
     // Cancellation while reading the directory takes precedence over
     // a conflicting native write. Do not acknowledge either side.

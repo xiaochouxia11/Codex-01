@@ -381,7 +381,12 @@ impl<'h, H: RootHost> Roots<'h, H> {
                 // and leave the visible value and reference counts intact.
                 self.locked(|t| {
                     let slot = t.at(i)?;
-                    if slot.id != id || !slot.stored.value(current).same_value(old.value(current)) {
+                    if slot.id != id
+                        || !slot
+                            .stored
+                            .value(current)
+                            .same_representation(old.value(current))
+                    {
                         return Err(Fault::InvalidState);
                     }
                     slot.stored = staged;
@@ -586,7 +591,7 @@ impl<'a, H: RootHost> RootLease<'a, '_, H> {
                 let live = t.live()?;
                 for slot in live.iter_mut() {
                     let slot = slot.issued(stamp)?;
-                    if slot.live() && slot.stored.value(current).same_value(value) {
+                    if slot.live() && slot.stored.value(current).same_representation(value) {
                         // The same loan must also support reading and dropping the handle.
                         let id = slot.id;
                         RootSlot::find(live, stamp, id)?.acquire()?;
@@ -708,7 +713,7 @@ impl<H: RootHost> Owner for Roots<'_, H> {
 
     fn deliver(
         &self,
-        publication: Publication<'_>,
+        mut publication: Publication<'_>,
         first: Transfer<'_, '_>,
         second: Option<Transfer<'_, '_>>,
     ) -> Result<(), Fault<Infallible>> {
@@ -719,7 +724,7 @@ impl<H: RootHost> Owner for Roots<'_, H> {
             .ok_or(Fault::Overflow)?
             .account()
             .check(publication.budget)?;
-        publication.host.poll(publication.budget)?;
+        publication.poll()?;
         let _delivery = self.lease(Activity::Deliver)?;
         let pending = self.locked(|t| {
             let Some(second) = second else {
@@ -755,7 +760,7 @@ impl<H: RootHost> Owner for Roots<'_, H> {
         });
         // The lock can publish cancellation after running the edit. Keep
         // both the rollback and the lease until the last stop check.
-        publication.host.poll(publication.budget)?;
+        publication.poll()?;
         let _delivered = core::mem::ManuallyDrop::new(pending?);
         Ok(())
     }
@@ -1456,6 +1461,11 @@ pub struct Publication<'a> {
 impl<'a> Publication<'a> {
     pub const fn new(host: &'a impl Host, budget: &'a mut Budget) -> Self {
         Self { host, budget }
+    }
+
+    /// Latch any stop on the originating dispatch before publishing an effect.
+    pub fn poll(&mut self) -> Result<(), Fault<Infallible>> {
+        self.host.poll(self.budget)
     }
 
     /// Retire this transfer if cancellation or unwind interrupts delivery.

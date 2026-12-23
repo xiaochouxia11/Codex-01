@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use jillclimb_events::{Mode, Phase};
@@ -42,6 +43,29 @@ fn phase_totals() {
     assert_eq!(
         Mode::Simulate.read(Phase::Execute, &path).unwrap(),
         [1024, 99, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+}
+
+/// An elided zero bus count is valid only when Ge appears in the header.
+#[test]
+fn bus_events() {
+    let path = PathBuf::from(std::env::var_os("TEST_TMPDIR").unwrap()).join("bus");
+    std::fs::write(&path, PROFILE).unwrap();
+    assert_eq!(
+        Mode::Bus.read(Phase::Compile, &path).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    let profile = PROFILE.replace("events: Ir", "events: Ir Ge");
+    std::fs::write(&path, &profile).unwrap();
+    assert_eq!(Mode::Bus.read(Phase::Compile, &path).unwrap(), [1024, 0]);
+    std::fs::write(&path, profile.replace("1024", "1024 37")).unwrap();
+    assert_eq!(Mode::Bus.read(Phase::Compile, &path).unwrap(), [1024, 37]);
+    assert_eq!(
+        Mode::Instructions
+            .read(Phase::Compile, &path)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
     );
 }
 
