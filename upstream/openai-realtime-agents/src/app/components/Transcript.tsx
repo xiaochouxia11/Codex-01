@@ -1,12 +1,18 @@
-"use-client";
+'use client';
 
-import React, { useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import { TranscriptItem } from "@/app/types";
-import Image from "next/image";
-import { useTranscript } from "@/app/contexts/TranscriptContext";
-import { DownloadIcon, ClipboardCopyIcon } from "@radix-ui/react-icons";
-import { GuardrailChip } from "./GuardrailChip";
+import {
+  ArrowUpIcon,
+  ChatBubbleIcon,
+  CheckIcon,
+  ClipboardCopyIcon,
+  DownloadIcon,
+} from '@radix-ui/react-icons';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import { useTranscript } from '@/app/contexts/TranscriptContext';
+import { useFollowScroll } from '@/app/hooks/useFollowScroll';
+import type { TranscriptItem } from '@/app/types';
+import { GuardrailChip } from './GuardrailChip';
 
 export interface TranscriptProps {
   userText: string;
@@ -24,79 +30,117 @@ function Transcript({
   downloadRecording,
 }: TranscriptProps) {
   const { transcriptItems, toggleTranscriptItemExpand } = useTranscript();
-  const transcriptRef = useRef<HTMLDivElement | null>(null);
-  const [prevLogs, setPrevLogs] = useState<TranscriptItem[]>([]);
+  const { ref: transcriptRef, followLatest } = useFollowScroll();
+  const previousItems = useRef<TranscriptItem[]>([]);
   const [justCopied, setJustCopied] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  function scrollToBottom() {
-    if (transcriptRef.current) {
-      transcriptRef.current.scrollTop = transcriptRef.current.scrollHeight;
-    }
-  }
-
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const prevLogs = previousItems.current;
     const hasNewMessage = transcriptItems.length > prevLogs.length;
     const hasUpdatedMessage = transcriptItems.some((newItem, index) => {
       const oldItem = prevLogs[index];
       return (
         oldItem &&
-        (newItem.title !== oldItem.title || newItem.data !== oldItem.data)
+        (newItem.isHidden !== oldItem.isHidden ||
+          newItem.title !== oldItem.title ||
+          newItem.sources !== oldItem.sources ||
+          newItem.data !== oldItem.data ||
+          newItem.guardrailResult !== oldItem.guardrailResult)
       );
     });
 
     if (hasNewMessage || hasUpdatedMessage) {
-      scrollToBottom();
+      followLatest();
     }
 
-    setPrevLogs(transcriptItems);
-  }, [transcriptItems]);
+    previousItems.current = transcriptItems;
+  }, [transcriptItems, followLatest]);
 
-  // Autofocus on text box input on load
+  // Avoid opening the virtual keyboard when a voice session starts.
   useEffect(() => {
-    if (canSend && inputRef.current) {
+    if (canSend && inputRef.current && window.matchMedia('(pointer: fine)').matches) {
       inputRef.current.focus();
     }
   }, [canSend]);
 
+  const hasTranscript = transcriptItems.some((item) => !item.isHidden);
+
   const handleCopyTranscript = async () => {
     if (!transcriptRef.current) return;
     try {
+      // biome-ignore lint/performance/useDomNodeTextContent: Copy the visible transcript with rendered line breaks.
       await navigator.clipboard.writeText(transcriptRef.current.innerText);
       setJustCopied(true);
       setTimeout(() => setJustCopied(false), 1500);
     } catch (error) {
-      console.error("Failed to copy transcript:", error);
+      console.error('Failed to copy transcript:', error);
     }
   };
 
   return (
-    <div className="flex flex-col flex-1 bg-white min-h-0 rounded-xl">
-      <div className="flex flex-col flex-1 min-h-0">
-        <div className="flex items-center justify-between px-6 py-3 sticky top-0 z-10 text-base border-b bg-white rounded-t-xl">
-          <span className="font-semibold">Transcript</span>
-          <div className="flex gap-x-2">
+    <div
+      className={`session-panel flex flex-1 flex-col overflow-hidden ${
+        hasTranscript
+          ? 'min-h-44 md:min-h-52 compact:min-h-34'
+          : 'min-h-35 max-[24rem]:min-h-32 md:min-h-48 compact:min-h-28'
+      }`}
+    >
+      <div className='flex min-h-0 flex-1 flex-col'>
+        <div className='panel-heading'>
+          <h2 className='font-semibold'>Transcript</h2>
+          <div className='-mr-2 flex gap-1'>
             <button
+              type='button'
               onClick={handleCopyTranscript}
-              className="w-24 text-sm px-3 py-1 rounded-md bg-gray-200 hover:bg-gray-300 flex items-center justify-center gap-x-1"
+              disabled={!hasTranscript}
+              className='panel-action'
+              title='Copy transcript'
             >
-              <ClipboardCopyIcon />
-              {justCopied ? "Copied!" : "Copy"}
+              {justCopied ? <CheckIcon aria-hidden /> : <ClipboardCopyIcon aria-hidden />}
+              <span className='@max-[22rem]:sr-only compact:sr-only'>
+                {justCopied ? 'Copied!' : 'Copy'}
+              </span>
             </button>
             <button
+              type='button'
               onClick={downloadRecording}
-              className="w-40 text-sm px-3 py-1 rounded-md bg-gray-200 hover:bg-gray-300 flex items-center justify-center gap-x-1"
+              disabled={!canSend && !hasTranscript}
+              className='panel-action'
+              title='Download audio'
             >
-              <DownloadIcon />
-              <span>Download Audio</span>
+              <DownloadIcon aria-hidden />
+              <span className='@max-[22rem]:sr-only compact:sr-only'>
+                Download<span className='max-lg:sr-only'> audio</span>
+              </span>
             </button>
           </div>
         </div>
-
-        {/* Transcript Content */}
+        <a
+          href='#message'
+          className='sr-only bg-white focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:underline'
+        >
+          Skip to message
+        </a>
+        {!hasTranscript && (
+          <div className='panel-empty'>
+            <ChatBubbleIcon
+              className='size-6 text-neutral-400 max-md:hidden compact:hidden'
+              aria-hidden
+            />
+            No messages yet
+          </div>
+        )}
         <div
           ref={transcriptRef}
-          className="overflow-auto p-4 flex flex-col gap-y-4 h-full"
+          role='log'
+          aria-label='Transcript'
+          tabIndex={hasTranscript ? 0 : -1}
+          className={
+            hasTranscript
+              ? 'flex min-h-0 flex-1 flex-col gap-y-4 overflow-auto focus-visible:-outline-offset-2 p-3 wrap-anywhere md:p-4 lg:p-5 compact:py-1 [&_pre]:whitespace-pre-wrap [&_a]:underline'
+              : 'sr-only'
+          }
         >
           {[...transcriptItems]
             .sort((a, b) => a.createdAtMs - b.createdAtMs)
@@ -108,128 +152,145 @@ function Transcript({
                 data,
                 expanded,
                 timestamp,
-                title = "",
+                title = '',
                 isHidden,
                 guardrailResult,
               } = item;
 
-            if (isHidden) {
-              return null;
-            }
+              if (isHidden) {
+                return null;
+              }
 
-            if (type === "MESSAGE") {
-              const isUser = role === "user";
-              const containerClasses = `flex justify-end flex-col ${
-                isUser ? "items-end" : "items-start"
-              }`;
-              const bubbleBase = `max-w-lg p-3 ${
-                isUser ? "bg-gray-900 text-gray-100" : "bg-gray-100 text-black"
-              }`;
-              const isBracketedMessage =
-                title.startsWith("[") && title.endsWith("]");
-              const messageStyle = isBracketedMessage
-                ? 'italic text-gray-400'
-                : '';
-              const displayTitle = isBracketedMessage
-                ? title.slice(1, -1)
-                : title;
-
-              return (
-                <div key={itemId} className={containerClasses}>
-                  <div className="max-w-lg">
-                    <div
-                      className={`${bubbleBase} rounded-t-xl ${
-                        guardrailResult ? "" : "rounded-b-xl"
-                      }`}
-                    >
-                      <div
-                        className={`text-xs ${
-                          isUser ? "text-gray-400" : "text-gray-500"
-                        } font-mono`}
-                      >
-                        {timestamp}
-                      </div>
-                      <div className={`whitespace-pre-wrap ${messageStyle}`}>
-                        <ReactMarkdown>{displayTitle}</ReactMarkdown>
-                      </div>
-                    </div>
-                    {guardrailResult && (
-                      <div className="bg-gray-200 px-3 py-2 rounded-b-xl">
-                        <GuardrailChip guardrailResult={guardrailResult} />
-                      </div>
-                    )}
-                  </div>
-                </div>
-              );
-            } else if (type === "BREADCRUMB") {
-              return (
-                <div
-                  key={itemId}
-                  className="flex flex-col justify-start items-start text-gray-500 text-sm"
+              const sources = item.sources?.map(({ url, title }) => (
+                <a
+                  key={url}
+                  href={url}
+                  target='_blank'
+                  rel='noopener noreferrer'
+                  className='block max-w-full py-1 text-sm font-medium text-blue-700 underline-offset-2 hover:text-blue-900'
                 >
-                  <span className="text-xs font-mono">{timestamp}</span>
-                  <div
-                    className={`whitespace-pre-wrap flex items-center font-mono text-sm text-gray-800 ${
-                      data ? "cursor-pointer" : ""
-                    }`}
-                    onClick={() => data && toggleTranscriptItemExpand(itemId)}
-                  >
-                    {data && (
-                      <span
-                        className={`text-gray-400 mr-1 transform transition-transform duration-200 select-none font-mono ${
-                          expanded ? "rotate-90" : "rotate-0"
+                  {title} <span className='text-xs text-gray-600'>{new URL(url).hostname} ↗</span>
+                </a>
+              ));
+
+              if (type === 'MESSAGE') {
+                const isUser = role === 'user';
+                const containerClasses = `flex shrink-0 justify-end flex-col ${
+                  isUser ? 'items-end' : 'items-start'
+                }`;
+                const bubbleBase = `p-3 ${
+                  isUser ? 'bg-neutral-900 text-white' : 'bg-neutral-100 text-neutral-950'
+                }`;
+                const isBracketedMessage = title.startsWith('[') && title.endsWith(']');
+                const messageStyle = isBracketedMessage ? 'italic' : '';
+                const displayTitle = isBracketedMessage ? title.slice(1, -1) : title;
+
+                return (
+                  <div key={itemId} className={containerClasses}>
+                    <div className='max-w-[min(100%,32rem)]'>
+                      <div
+                        className={`${bubbleBase} rounded-t-xl ${
+                          guardrailResult ? '' : 'rounded-b-xl'
                         }`}
                       >
-                        ▶
+                        <div
+                          className={`text-xs ${
+                            isUser ? 'text-neutral-300' : 'text-neutral-600'
+                          } font-mono`}
+                        >
+                          {timestamp}
+                        </div>
+                        <div className={`whitespace-pre-wrap ${messageStyle}`}>
+                          <ReactMarkdown>{displayTitle}</ReactMarkdown>
+                        </div>
+                        {sources}
+                      </div>
+                      {guardrailResult && (
+                        <div className='bg-gray-200 px-3 py-2 rounded-b-xl'>
+                          <GuardrailChip guardrailResult={guardrailResult} />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              } else if (type === 'BREADCRUMB') {
+                return (
+                  <div
+                    key={itemId}
+                    className='flex shrink-0 flex-col items-start text-sm text-neutral-600'
+                  >
+                    <span className='text-xs font-mono'>{timestamp}</span>
+                    {data ? (
+                      <button
+                        type='button'
+                        aria-expanded={expanded}
+                        className='min-h-6 max-w-full text-left font-mono whitespace-pre-wrap text-neutral-800'
+                        onClick={() => toggleTranscriptItemExpand(itemId)}
+                      >
+                        <span
+                          aria-hidden
+                          className={`mr-1 inline-block select-none motion-safe:transition-transform ${
+                            expanded ? 'rotate-90' : 'rotate-0'
+                          }`}
+                        >
+                          ▶
+                        </span>
+                        {title}
+                      </button>
+                    ) : (
+                      <span className='max-w-full font-mono whitespace-pre-wrap text-neutral-800'>
+                        {title}
                       </span>
                     )}
-                    {title}
+                    {sources}
+                    {expanded && data && (
+                      <div className='max-w-full text-left text-neutral-800'>
+                        <pre className='border-l-2 ml-1 border-gray-200 whitespace-pre-wrap wrap-break-word font-mono text-xs mb-2 mt-2 pl-2'>
+                          {JSON.stringify(data, null, 2)}
+                        </pre>
+                      </div>
+                    )}
                   </div>
-                  {expanded && data && (
-                    <div className="text-gray-800 text-left">
-                      <pre className="border-l-2 ml-1 border-gray-200 whitespace-pre-wrap break-words font-mono text-xs mb-2 mt-2 pl-2">
-                        {JSON.stringify(data, null, 2)}
-                      </pre>
-                    </div>
-                  )}
-                </div>
-              );
-            } else {
-              // Fallback if type is neither MESSAGE nor BREADCRUMB
-              return (
-                <div
-                  key={itemId}
-                  className="flex justify-center text-gray-500 text-sm italic font-mono"
-                >
-                  Unknown item type: {type}{" "}
-                  <span className="ml-2 text-xs">{timestamp}</span>
-                </div>
-              );
-            }
-          })}
+                );
+              } else {
+                // Fallback if type is neither MESSAGE nor BREADCRUMB
+                return (
+                  <div
+                    key={itemId}
+                    className='flex justify-center text-gray-500 text-sm italic font-mono'
+                  >
+                    Unknown item type: {type} <span className='ml-2 text-xs'>{timestamp}</span>
+                  </div>
+                );
+              }
+            })}
         </div>
       </div>
 
-      <div className="p-4 flex items-center gap-x-2 flex-shrink-0 border-t border-gray-200">
+      <div className='m-2 flex shrink-0 items-center gap-2 rounded-xl border border-neutral-200 bg-neutral-50 p-1.5 pl-3 focus-within:border-neutral-500 md:m-4 md:pl-4 compact:m-1 compact:py-1'>
         <input
+          id='message'
           ref={inputRef}
-          type="text"
+          type='text'
           value={userText}
           onChange={(e) => setUserText(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && canSend) {
+            if (e.key === 'Enter' && canSend) {
               onSendMessage();
             }
           }}
-          className="flex-1 px-4 py-2 focus:outline-none"
-          placeholder="Type a message..."
+          aria-label='Message'
+          className='min-w-0 flex-1 rounded-sm py-1 placeholder:text-neutral-500 focus-visible:outline-hidden md:text-sm'
+          placeholder='Type a message…'
         />
         <button
+          type='button'
           onClick={onSendMessage}
+          aria-label='Send'
           disabled={!canSend || !userText.trim()}
-          className="bg-gray-900 text-white rounded-full px-2 py-2 disabled:opacity-50"
+          className='rounded-full bg-neutral-950 p-1.5 text-white hover:bg-neutral-800 disabled:bg-neutral-300'
         >
-          <Image src="arrow.svg" alt="Send" width={24} height={24} />
+          <ArrowUpIcon className='size-5' aria-hidden />
         </button>
       </div>
     </div>

@@ -1,45 +1,63 @@
-"use client";
-import React, { useEffect, useRef, useState } from "react";
-import { useSearchParams } from "next/navigation";
-import { v4 as uuidv4 } from "uuid";
+'use client';
 
-import Image from "next/image";
+import Image from 'next/image';
+import { useSearchParams } from 'next/navigation';
+import { type ChangeEvent, useEffect, useRef, useState } from 'react';
+import { v4 as uuidv4 } from 'uuid';
+import { defaultAgentSetKey, getAgentSets } from '@/app/agentConfigs';
+import { chatSupervisorCompanyName } from '@/app/agentConfigs/chatSupervisor';
+import { customerServiceRetailCompanyName } from '@/app/agentConfigs/customerServiceRetail';
+import { createModerationGuardrail } from '@/app/agentConfigs/guardrails';
+import { useEvent } from '@/app/contexts/EventContext';
+import { useTranscript } from '@/app/contexts/TranscriptContext';
+import BottomToolbar from './components/BottomToolbar';
+import Events from './components/Events';
+import Select from './components/Select';
+import Transcript from './components/Transcript';
+import useAudioDownload from './hooks/useAudioDownload';
+import { useRealtimeSession } from './hooks/useRealtimeSession';
+import type { Models } from './lib/models';
+import { SessionSetupError } from './lib/realtime';
 
-// UI components
-import Transcript from "./components/Transcript";
-import Events from "./components/Events";
-import BottomToolbar from "./components/BottomToolbar";
-
-// Types
-import { SessionStatus } from "@/app/types";
-import type { RealtimeAgent } from '@openai/agents/realtime';
-
-// Context providers & hooks
-import { useTranscript } from "@/app/contexts/TranscriptContext";
-import { useEvent } from "@/app/contexts/EventContext";
-import { useRealtimeSession } from "./hooks/useRealtimeSession";
-import { createModerationGuardrail } from "@/app/agentConfigs/guardrails";
-
-// Agent configs
-import { allAgentSets, defaultAgentSetKey } from "@/app/agentConfigs";
-import { customerServiceRetailScenario } from "@/app/agentConfigs/customerServiceRetail";
-import { chatSupervisorScenario } from "@/app/agentConfigs/chatSupervisor";
-import { customerServiceRetailCompanyName } from "@/app/agentConfigs/customerServiceRetail";
-import { chatSupervisorCompanyName } from "@/app/agentConfigs/chatSupervisor";
-import { simpleHandoffScenario } from "@/app/agentConfigs/simpleHandoff";
-
-// Map used by connect logic for scenarios defined via the SDK.
-const sdkScenarioMap: Record<string, RealtimeAgent[]> = {
-  simpleHandoff: simpleHandoffScenario,
-  customerServiceRetail: customerServiceRetailScenario,
-  chatSupervisor: chatSupervisorScenario,
+const connectionStatus = {
+  DISCONNECTED: { label: 'Disconnected', dot: 'bg-neutral-400' },
+  CONNECTING: { label: 'Connecting…', dot: 'bg-amber-500' },
+  CONNECTED: { label: 'Connected', dot: 'bg-emerald-600' },
 };
 
-import useAudioDownload from "./hooks/useAudioDownload";
-import { useHandleSessionHistory } from "./hooks/useHandleSessionHistory";
+// Only the labels change. The SDK, handoffs and URLs still use the original IDs.
+function displayName(id: string) {
+  if (id === 'customerServiceRetail') return 'Retail support';
+  const words = id.replace(/([a-z])([A-Z])/g, '$1 $2');
+  return words.charAt(0).toUpperCase() + words.slice(1).toLowerCase();
+}
 
-function App() {
-  const searchParams = useSearchParams()!;
+// Read after hydration. Only user actions should overwrite a saved setting.
+function useSavedToggle(key: string, initial: boolean) {
+  const [value, setValue] = useState<boolean>();
+  useEffect(() => {
+    try {
+      const stored = localStorage.getItem(key);
+      setValue(stored === null ? initial : stored === 'true');
+    } catch {
+      // If storage is blocked, keep the setting local to this page.
+      setValue(initial);
+    }
+  }, [key, initial]);
+  function save(enabled: boolean) {
+    setValue(enabled);
+    try {
+      localStorage.setItem(key, String(enabled));
+    } catch {
+      // The in-memory value still applies.
+    }
+  }
+  return [value ?? initial, save, value !== undefined] as const;
+}
+
+function App({ models, webSearchEnabled }: { models: Models; webSearchEnabled: boolean }) {
+  const allAgentSets = getAgentSets(webSearchEnabled);
+  const searchParams = useSearchParams();
 
   // ---------------------------------------------------------------------
   // Codec selector – lets you toggle between wide-band Opus (48 kHz)
@@ -51,78 +69,59 @@ function App() {
   // hook (configured in `useRealtimeSession`) to set the preferred codec
   // before the offer/answer negotiation.
   // ---------------------------------------------------------------------
-  const urlCodec = searchParams.get("codec") || "opus";
+  const urlCodec = searchParams.get('codec') || 'opus';
 
-  // Agents SDK doesn't currently support codec selection so it is now forced 
-  // via global codecPatch at module load 
+  const { addTranscriptMessage, addTranscriptBreadcrumb } = useTranscript();
+  const { logClientEvent } = useEvent();
 
-  const {
-    addTranscriptMessage,
-    addTranscriptBreadcrumb,
-  } = useTranscript();
-  const { logClientEvent, logServerEvent } = useEvent();
-
-  const [selectedAgentName, setSelectedAgentName] = useState<string>("");
-  const [selectedAgentConfigSet, setSelectedAgentConfigSet] = useState<
-    RealtimeAgent[] | null
-  >(null);
-
+  const requestedScenario = searchParams.get('agentConfig');
+  const agentSetKey =
+    requestedScenario && Object.hasOwn(allAgentSets, requestedScenario)
+      ? requestedScenario
+      : defaultAgentSetKey;
+  const selectedAgentConfigSet = allAgentSets[agentSetKey];
+  const [selectedAgentName, setSelectedAgentName] = useState(selectedAgentConfigSet[0].name);
+  const selectedAgent =
+    selectedAgentConfigSet.find((agent) => agent.name === selectedAgentName) ??
+    selectedAgentConfigSet[0];
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
-  // Ref to identify whether the latest agent switch came from an automatic handoff
-  const handoffTriggeredRef = useRef(false);
-
-  const sdkAudioElement = React.useMemo(() => {
-    if (typeof window === 'undefined') return undefined;
-    const el = document.createElement('audio');
-    el.autoplay = true;
-    el.style.display = 'none';
-    document.body.appendChild(el);
-    return el;
-  }, []);
-
-  // Attach SDK audio element once it exists (after first render in browser)
-  useEffect(() => {
-    if (sdkAudioElement && !audioElementRef.current) {
-      audioElementRef.current = sdkAudioElement;
-    }
-  }, [sdkAudioElement]);
+  const [connectionError, setConnectionError] = useState<string>();
 
   const {
+    status: sessionStatus,
+    waitingForQuiet,
     connect,
     disconnect,
+    getMicrophoneTrack,
+    setPushToTalk,
+    muteMicrophone,
     sendUserText,
     sendEvent,
     interrupt,
-    mute,
   } = useRealtimeSession({
-    onConnectionChange: (s) => setSessionStatus(s as SessionStatus),
-    onAgentHandoff: (agentName: string) => {
-      handoffTriggeredRef.current = true;
-      setSelectedAgentName(agentName);
+    onConnectionChange: (s) => {
+      if (s === 'DISCONNECTED') setIsPTTUserSpeaking(false);
     },
+    onConnectionError: setConnectionError,
+    onAgentHandoff: setSelectedAgentName,
   });
 
-  const [sessionStatus, setSessionStatus] =
-    useState<SessionStatus>("DISCONNECTED");
-
-  const [isEventsPaneExpanded, setIsEventsPaneExpanded] =
-    useState<boolean>(true);
-  const [userText, setUserText] = useState<string>("");
-  const [isPTTActive, setIsPTTActive] = useState<boolean>(false);
+  const [isEventsPaneExpanded, setIsEventsPaneExpanded] = useSavedToggle('logsExpanded', true);
+  const [userText, setUserText] = useState<string>('');
+  const [isPTTActive, setIsPTTActive, turnModeReady] = useSavedToggle('pushToTalkUI', false);
+  const [onlyWhenAddressed, setOnlyWhenAddressed] = useState(false);
   const [isPTTUserSpeaking, setIsPTTUserSpeaking] = useState<boolean>(false);
-  const [isAudioPlaybackEnabled, setIsAudioPlaybackEnabled] = useState<boolean>(
-    () => {
-      if (typeof window === 'undefined') return true;
-      const stored = localStorage.getItem('audioPlaybackEnabled');
-      return stored ? stored === 'true' : true;
-    },
+  const [isAudioPlaybackEnabled, setIsAudioPlaybackEnabled, playbackReady] = useSavedToggle(
+    'audioPlaybackEnabled',
+    true,
   );
+  // The SDK snapshots the microphone mode at connect time.
+  const preferencesReady = turnModeReady && playbackReady;
 
   // Initialize the recording hook.
-  const { startRecording, stopRecording, downloadRecording } =
-    useAudioDownload();
+  const { startRecording, stopRecording, downloadRecording } = useAudioDownload();
 
-  const sendClientEvent = (eventObj: any, eventNameSuffix = "") => {
+  const sendClientEvent = (eventObj: any, eventNameSuffix = '') => {
     try {
       sendEvent(eventObj);
       logClientEvent(eventObj, eventNameSuffix);
@@ -131,118 +130,42 @@ function App() {
     }
   };
 
-  useHandleSessionHistory();
-
   useEffect(() => {
-    let finalAgentConfig = searchParams.get("agentConfig");
-    if (!finalAgentConfig || !allAgentSets[finalAgentConfig]) {
-      finalAgentConfig = defaultAgentSetKey;
-      const url = new URL(window.location.toString());
-      url.searchParams.set("agentConfig", finalAgentConfig);
-      window.location.replace(url.toString());
-      return;
+    if (sessionStatus === 'CONNECTED') {
+      addTranscriptBreadcrumb(`Agent: ${selectedAgent.name}`, selectedAgent);
     }
-
-    const agents = allAgentSets[finalAgentConfig];
-    const agentKeyToUse = agents[0]?.name || "";
-
-    setSelectedAgentName(agentKeyToUse);
-    setSelectedAgentConfigSet(agents);
-  }, [searchParams]);
-
-  useEffect(() => {
-    if (selectedAgentName && sessionStatus === "DISCONNECTED") {
-      connectToRealtime();
-    }
-  }, [selectedAgentName]);
-
-  useEffect(() => {
-    if (
-      sessionStatus === "CONNECTED" &&
-      selectedAgentConfigSet &&
-      selectedAgentName
-    ) {
-      const currentAgent = selectedAgentConfigSet.find(
-        (a) => a.name === selectedAgentName
-      );
-      addTranscriptBreadcrumb(`Agent: ${selectedAgentName}`, currentAgent);
-      updateSession(!handoffTriggeredRef.current);
-      // Reset flag after handling so subsequent effects behave normally
-      handoffTriggeredRef.current = false;
-    }
-  }, [selectedAgentConfigSet, selectedAgentName, sessionStatus]);
-
-  useEffect(() => {
-    if (sessionStatus === "CONNECTED") {
-      updateSession();
-    }
-  }, [isPTTActive]);
-
-  const fetchEphemeralKey = async (): Promise<string | null> => {
-    logClientEvent({ url: "/session" }, "fetch_session_token_request");
-    const tokenResponse = await fetch("/api/session");
-    const data = await tokenResponse.json();
-    logServerEvent(data, "fetch_session_token_response");
-
-    if (!data.client_secret?.value) {
-      logClientEvent(data, "error.no_ephemeral_key");
-      console.error("No ephemeral key provided by the server");
-      setSessionStatus("DISCONNECTED");
-      return null;
-    }
-
-    return data.client_secret.value;
-  };
+  }, [selectedAgent, sessionStatus]);
 
   const connectToRealtime = async () => {
-    const agentSetKey = searchParams.get("agentConfig") || "default";
-    if (sdkScenarioMap[agentSetKey]) {
-      if (sessionStatus !== "DISCONNECTED") return;
-      setSessionStatus("CONNECTING");
-
-      try {
-        const EPHEMERAL_KEY = await fetchEphemeralKey();
-        if (!EPHEMERAL_KEY) return;
-
-        // Ensure the selectedAgentName is first so that it becomes the root
-        const reorderedAgents = [...sdkScenarioMap[agentSetKey]];
-        const idx = reorderedAgents.findIndex((a) => a.name === selectedAgentName);
-        if (idx > 0) {
-          const [agent] = reorderedAgents.splice(idx, 1);
-          reorderedAgents.unshift(agent);
-        }
-
-        const companyName = agentSetKey === 'customerServiceRetail'
-          ? customerServiceRetailCompanyName
+    if (!preferencesReady || sessionStatus !== 'DISCONNECTED') return;
+    setConnectionError(undefined);
+    const companyName =
+      agentSetKey === 'customerServiceRetail'
+        ? customerServiceRetailCompanyName
+        : agentSetKey === 'webSearch'
+          ? 'Web Search'
           : chatSupervisorCompanyName;
-        const guardrail = createModerationGuardrail(companyName);
-
-        await connect({
-          getEphemeralKey: async () => EPHEMERAL_KEY,
-          initialAgents: reorderedAgents,
-          audioElement: sdkAudioElement,
-          outputGuardrails: [guardrail],
-          extraContext: {
-            addTranscriptBreadcrumb,
-          },
-        });
-      } catch (err) {
-        console.error("Error connecting via SDK:", err);
-        setSessionStatus("DISCONNECTED");
-      }
-      return;
+    try {
+      await connect({
+        models,
+        mode: isPTTActive ? 'pushToTalk' : onlyWhenAddressed ? 'addressed' : 'automatic',
+        rootAgent: selectedAgent,
+        audioElement: audioElementRef.current ?? undefined,
+        outputGuardrails: [createModerationGuardrail(companyName)],
+        extraContext: { addTranscriptBreadcrumb },
+      });
+    } catch (err) {
+      setConnectionError(
+        err instanceof SessionSetupError
+          ? err.message
+          : 'Could not connect. Check microphone permission and project access, then try again.',
+      );
     }
-  };
-
-  const disconnectFromRealtime = () => {
-    disconnect();
-    setSessionStatus("DISCONNECTED");
-    setIsPTTUserSpeaking(false);
   };
 
   const sendSimulatedUserMessage = (text: string) => {
     const id = uuidv4().slice(0, 32);
-    addTranscriptMessage(id, "user", text, true);
+    addTranscriptMessage(id, 'user', text, true);
 
     sendClientEvent({
       type: 'conversation.item.create',
@@ -253,36 +176,13 @@ function App() {
         content: [{ type: 'input_text', text }],
       },
     });
-    sendClientEvent({ type: 'response.create' }, '(simulated user text message)');
+    const response = agentSetKey === 'webSearch' ? { tool_choice: 'none' } : undefined;
+    sendClientEvent({ type: 'response.create', response }, '(simulated user text message)');
   };
 
-  const updateSession = (shouldTriggerResponse: boolean = false) => {
-    // Reflect Push-to-Talk UI state by (de)activating server VAD on the
-    // backend. The Realtime SDK supports live session updates via the
-    // `session.update` event.
-    const turnDetection = isPTTActive
-      ? null
-      : {
-          type: 'server_vad',
-          threshold: 0.9,
-          prefix_padding_ms: 300,
-          silence_duration_ms: 500,
-          create_response: true,
-        };
-
-    sendEvent({
-      type: 'session.update',
-      session: {
-        turn_detection: turnDetection,
-      },
-    });
-
-    // Send an initial 'hi' message to trigger the agent to greet the user
-    if (shouldTriggerResponse) {
-      sendSimulatedUserMessage('hi');
-    }
-    return;
-  }
+  useEffect(() => {
+    if (sessionStatus === 'CONNECTED' && !onlyWhenAddressed) sendSimulatedUserMessage('hi');
+  }, [sessionStatus, onlyWhenAddressed]);
 
   const handleSendTextMessage = () => {
     if (!userText.trim()) return;
@@ -294,134 +194,65 @@ function App() {
       console.error('Failed to send via SDK', err);
     }
 
-    setUserText("");
+    setUserText('');
   };
 
   const handleTalkButtonDown = () => {
-    if (sessionStatus !== 'CONNECTED') return;
+    if (sessionStatus !== 'CONNECTED' || !isPTTActive) return;
     interrupt();
-
-    setIsPTTUserSpeaking(true);
     sendClientEvent({ type: 'input_audio_buffer.clear' }, 'clear PTT buffer');
-
-    // No placeholder; we'll rely on server transcript once ready.
+    muteMicrophone(false);
+    setIsPTTUserSpeaking(true);
   };
 
-  const handleTalkButtonUp = () => {
-    if (sessionStatus !== 'CONNECTED' || !isPTTUserSpeaking)
-      return;
-
+  const handleTalkButtonUp = (cancelled = false) => {
+    if (sessionStatus !== 'CONNECTED' || !isPTTActive) return;
+    muteMicrophone(true);
     setIsPTTUserSpeaking(false);
+    if (cancelled) {
+      sendClientEvent({ type: 'input_audio_buffer.clear' }, 'cancel PTT');
+      return;
+    }
     sendClientEvent({ type: 'input_audio_buffer.commit' }, 'commit PTT');
-    sendClientEvent({ type: 'response.create' }, 'trigger response PTT');
+    // Search waits for the server to accept the audio before replying.
+    if (agentSetKey !== 'webSearch')
+      sendClientEvent({ type: 'response.create' }, 'trigger response PTT');
   };
 
   const onToggleConnection = () => {
-    if (sessionStatus === "CONNECTED" || sessionStatus === "CONNECTING") {
-      disconnectFromRealtime();
-      setSessionStatus("DISCONNECTED");
+    if (sessionStatus === 'CONNECTED' || sessionStatus === 'CONNECTING') {
+      disconnect();
     } else {
       connectToRealtime();
     }
   };
 
-  const handleAgentChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
+  const handleAgentChange = (e: ChangeEvent<HTMLSelectElement>) => {
     const newAgentConfig = e.target.value;
     const url = new URL(window.location.toString());
-    url.searchParams.set("agentConfig", newAgentConfig);
+    url.searchParams.set('agentConfig', newAgentConfig);
     window.location.replace(url.toString());
   };
 
-  const handleSelectedAgentChange = (
-    e: React.ChangeEvent<HTMLSelectElement>
-  ) => {
+  const handleSelectedAgentChange = (e: ChangeEvent<HTMLSelectElement>) => {
     const newAgentName = e.target.value;
-    // Reconnect session with the newly selected agent as root so that tool
-    // execution works correctly.
-    disconnectFromRealtime();
+    disconnect();
+    setConnectionError(undefined);
     setSelectedAgentName(newAgentName);
-    // connectToRealtime will be triggered by effect watching selectedAgentName
   };
 
   // Because we need a new connection, refresh the page when codec changes
   const handleCodecChange = (newCodec: string) => {
     const url = new URL(window.location.toString());
-    url.searchParams.set("codec", newCodec);
+    url.searchParams.set('codec', newCodec);
     window.location.replace(url.toString());
   };
 
   useEffect(() => {
-    const storedPushToTalkUI = localStorage.getItem("pushToTalkUI");
-    if (storedPushToTalkUI) {
-      setIsPTTActive(storedPushToTalkUI === "true");
-    }
-    const storedLogsExpanded = localStorage.getItem("logsExpanded");
-    if (storedLogsExpanded) {
-      setIsEventsPaneExpanded(storedLogsExpanded === "true");
-    }
-    const storedAudioPlaybackEnabled = localStorage.getItem(
-      "audioPlaybackEnabled"
-    );
-    if (storedAudioPlaybackEnabled) {
-      setIsAudioPlaybackEnabled(storedAudioPlaybackEnabled === "true");
-    }
-  }, []);
-
-  useEffect(() => {
-    localStorage.setItem("pushToTalkUI", isPTTActive.toString());
-  }, [isPTTActive]);
-
-  useEffect(() => {
-    localStorage.setItem("logsExpanded", isEventsPaneExpanded.toString());
-  }, [isEventsPaneExpanded]);
-
-  useEffect(() => {
-    localStorage.setItem(
-      "audioPlaybackEnabled",
-      isAudioPlaybackEnabled.toString()
-    );
-  }, [isAudioPlaybackEnabled]);
-
-  useEffect(() => {
-    if (audioElementRef.current) {
-      if (isAudioPlaybackEnabled) {
-        audioElementRef.current.muted = false;
-        audioElementRef.current.play().catch((err) => {
-          console.warn("Autoplay may be blocked by browser:", err);
-        });
-      } else {
-        // Mute and pause to avoid brief audio blips before pause takes effect.
-        audioElementRef.current.muted = true;
-        audioElementRef.current.pause();
-      }
-    }
-
-    // Toggle server-side audio stream mute so bandwidth is saved when the
-    // user disables playback. 
-    try {
-      mute(!isAudioPlaybackEnabled);
-    } catch (err) {
-      console.warn('Failed to toggle SDK mute', err);
-    }
-  }, [isAudioPlaybackEnabled]);
-
-  // Ensure mute state is propagated to transport right after we connect or
-  // whenever the SDK client reference becomes available.
-  useEffect(() => {
-    if (sessionStatus === 'CONNECTED') {
-      try {
-        mute(!isAudioPlaybackEnabled);
-      } catch (err) {
-        console.warn('mute sync after connect failed', err);
-      }
-    }
-  }, [sessionStatus, isAudioPlaybackEnabled]);
-
-  useEffect(() => {
-    if (sessionStatus === "CONNECTED" && audioElementRef.current?.srcObject) {
+    if (sessionStatus === 'CONNECTED' && audioElementRef.current?.srcObject) {
       // The remote audio stream from the audio element.
       const remoteStream = audioElementRef.current.srcObject as MediaStream;
-      startRecording(remoteStream);
+      startRecording(remoteStream, getMicrophoneTrack());
     }
 
     // Clean up on unmount or when sessionStatus is updated.
@@ -430,120 +261,136 @@ function App() {
     };
   }, [sessionStatus]);
 
-  const agentSetKey = searchParams.get("agentConfig") || "default";
-
   return (
-    <div className="text-base flex flex-col h-screen bg-gray-100 text-gray-800 relative">
-      <div className="p-5 text-lg font-semibold flex justify-between items-center">
-        <div
-          className="flex items-center cursor-pointer"
-          onClick={() => window.location.reload()}
-        >
-          <div>
-            <Image
-              src="/openai-logomark.svg"
-              alt="OpenAI Logo"
-              width={20}
-              height={20}
-              className="mr-2"
-            />
-          </div>
-          <div>
-            Realtime API <span className="text-gray-500">Agents</span>
-          </div>
-        </div>
-        <div className="flex items-center">
-          <label className="flex items-center text-base gap-1 mr-2 font-medium">
-            Scenario
-          </label>
-          <div className="relative inline-block">
-            <select
-              value={agentSetKey}
-              onChange={handleAgentChange}
-              className="appearance-none border border-gray-300 rounded-lg text-base px-2 py-1 pr-8 cursor-pointer font-normal focus:outline-none"
+    <div className='realtime-demo flex h-dvh flex-col overflow-y-auto bg-neutral-50 text-neutral-900'>
+      <header className='@container flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-neutral-200 bg-white p-3 max-sm:gap-2 max-sm:py-2 md:px-4 lg:px-6 lg:py-4 compact:py-1.5'>
+        <div className='flex w-full items-center justify-between gap-4 sm:w-auto compact:w-auto'>
+          <h1 className='text-lg font-semibold tracking-tight'>
+            <button
+              type='button'
+              className='flex items-center gap-2.5 rounded-md'
+              onClick={() => window.location.reload()}
             >
-              {Object.keys(allAgentSets).map((agentKey) => (
-                <option key={agentKey} value={agentKey}>
-                  {agentKey}
-                </option>
-              ))}
-            </select>
-            <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-2 text-gray-600">
-              <svg className="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
-                <path
-                  fillRule="evenodd"
-                  d="M5.23 7.21a.75.75 0 011.06.02L10 10.44l3.71-3.21a.75.75 0 111.04 1.08l-4.25 3.65a.75.75 0 01-1.04 0L5.21 8.27a.75.75 0 01.02-1.06z"
-                  clipRule="evenodd"
-                />
-              </svg>
-            </div>
-          </div>
-
-          {agentSetKey && (
-            <div className="flex items-center ml-6">
-              <label className="flex items-center text-base gap-1 mr-2 font-medium">
-                Agent
-              </label>
-              <div className="relative inline-block">
-                <select
-                  value={selectedAgentName}
-                  onChange={handleSelectedAgentChange}
-                  className="appearance-none border border-gray-300 rounded-lg text-base px-2 py-1 pr-8 cursor-pointer font-normal focus:outline-none"
-                >
-                  {selectedAgentConfigSet?.map((agent) => (
-                    <option key={agent.name} value={agent.name}>
-                      {agent.name}
-                    </option>
-                  ))}
-                </select>
-                <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-2 text-gray-600">
-                  <svg
-                    className="h-4 w-4"
-                    viewBox="0 0 20 20"
-                    fill="currentColor"
-                  >
-                    <path
-                      fillRule="evenodd"
-                      d="M5.23 7.21a.75.75 0 011.06.02L10 10.44l3.71-3.21a.75.75 0 111.04 1.08l-4.25 3.65a.75.75 0 01-1.04 0L5.21 8.27a.75.75 0 01.02-1.06z"
-                      clipRule="evenodd"
-                    />
-                  </svg>
-                </div>
-              </div>
-            </div>
-          )}
+              <Image src='/openai-logomark.svg' alt='OpenAI' width={24} height={24} />
+              <span className='sm:max-md:sr-only compact:sr-only'>Realtime API Agents</span>
+            </button>
+          </h1>
+          <span
+            role='status'
+            className='flex items-center gap-1.5 text-xs text-neutral-600 @max-[21.5rem]:sr-only sm:max-lg:sr-only compact:sr-only'
+          >
+            <span className={`size-2 rounded-full ${connectionStatus[sessionStatus].dot}`} />
+            {connectionStatus[sessionStatus].label}
+          </span>
         </div>
-      </div>
+        <div className='grid w-full grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-2 text-sm font-medium text-neutral-600 compact:gap-x-2 @max-[18.5rem]:grid-cols-1 @min-[33rem]:flex @min-[33rem]:w-auto'>
+          <label htmlFor='scenario'>Scenario</label>
+          <Select
+            id='scenario'
+            value={agentSetKey}
+            onChange={handleAgentChange}
+            className='@min-[33rem]:w-52'
+          >
+            {Object.keys(allAgentSets).map((agentKey) => (
+              <option key={agentKey} value={agentKey}>
+                {displayName(agentKey)}
+              </option>
+            ))}
+          </Select>
+          <label htmlFor='agent' className='lg:ml-3 compact:ml-0'>
+            Agent
+          </label>
+          <Select
+            id='agent'
+            value={selectedAgent.name}
+            onChange={handleSelectedAgentChange}
+            className='@min-[33rem]:w-44 @min-[33rem]:compact:w-40'
+          >
+            {selectedAgentConfigSet.map((agent) => (
+              <option key={agent.name} value={agent.name}>
+                {displayName(agent.name)}
+              </option>
+            ))}
+          </Select>
+        </div>
+      </header>
 
-      <div className="flex flex-1 gap-2 px-2 overflow-hidden relative">
+      <main className='flex flex-1 flex-col gap-3 p-3 max-[24rem]:gap-2 max-[24rem]:p-2 md:flex-row md:gap-4 md:p-4 lg:px-6 lg:py-5 compact:flex-row compact:gap-2 compact:p-2'>
         <Transcript
           userText={userText}
           setUserText={setUserText}
           onSendMessage={handleSendTextMessage}
           downloadRecording={downloadRecording}
-          canSend={
-            sessionStatus === "CONNECTED"
-          }
+          canSend={sessionStatus === 'CONNECTED'}
         />
 
-        <Events isExpanded={isEventsPaneExpanded} />
-      </div>
+        {isEventsPaneExpanded && <Events />}
+      </main>
 
-      <BottomToolbar
-        sessionStatus={sessionStatus}
-        onToggleConnection={onToggleConnection}
-        isPTTActive={isPTTActive}
-        setIsPTTActive={setIsPTTActive}
-        isPTTUserSpeaking={isPTTUserSpeaking}
-        handleTalkButtonDown={handleTalkButtonDown}
-        handleTalkButtonUp={handleTalkButtonUp}
-        isEventsPaneExpanded={isEventsPaneExpanded}
-        setIsEventsPaneExpanded={setIsEventsPaneExpanded}
-        isAudioPlaybackEnabled={isAudioPlaybackEnabled}
-        setIsAudioPlaybackEnabled={setIsAudioPlaybackEnabled}
-        codec={urlCodec}
-        onCodecChange={handleCodecChange}
-      />
+      {/* SDK mute() controls the microphone. Mute playback on the element. */}
+      <audio ref={audioElementRef} autoPlay muted={!isAudioPlaybackEnabled} hidden />
+      <footer className='@container shrink-0 space-y-3 border-t border-neutral-200 bg-white p-3 max-[24rem]:space-y-1 max-[24rem]:py-2 md:px-4 lg:px-6 lg:py-4 compact:space-y-1 compact:py-1'>
+        {connectionError && (
+          <p role='alert' className='text-center text-sm text-red-700'>
+            {connectionError}
+          </p>
+        )}
+        {sessionStatus === 'DISCONNECTED' && (
+          <div className='flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-center max-[24rem]:gap-y-0 compact:gap-y-0 text-xs text-neutral-600 min-[68rem]:justify-between'>
+            <p id='call-notice' className='text-balance'>
+              {onlyWhenAddressed
+                ? 'Calls are recorded locally. Each speech check is billable.'
+                : 'Connect starts a billable greeting and records this call locally.'}{' '}
+              {agentSetKey === 'webSearch' &&
+                'Web searches are billable. Ask public questions only. '}
+              <a
+                className='underline underline-offset-2 hover:text-neutral-950'
+                href='https://developers.openai.com/api/docs/pricing'
+                target='_blank'
+                rel='noreferrer'
+              >
+                Check pricing
+              </a>
+            </p>
+            <p className='flex flex-wrap justify-center gap-x-3 wrap-anywhere max-sm:grid max-sm:grid-cols-[auto_auto] max-sm:gap-x-2 max-sm:text-left compact:flex'>
+              <span>Voice {models.realtime}</span>
+              <span>
+                <span className='max-[23rem]:sr-only'>Transcription</span>
+                <span className='min-[23rem]:hidden' aria-hidden>
+                  ASR
+                </span>{' '}
+                {models.transcription}
+              </span>
+              <span>Safety {models.guardrail}</span>
+              {agentSetKey === 'chatSupervisor' && <span>Supervisor {models.supervisor}</span>}
+              {agentSetKey === 'webSearch' && <span>Web search {models.supervisor}</span>}
+              {agentSetKey === 'customerServiceRetail' && <span>Returns {models.returns}</span>}
+            </p>
+          </div>
+        )}
+        <BottomToolbar
+          preferencesReady={preferencesReady}
+          sessionStatus={sessionStatus}
+          onToggleConnection={onToggleConnection}
+          onlyWhenAddressed={onlyWhenAddressed}
+          setOnlyWhenAddressed={setOnlyWhenAddressed}
+          waitingForQuiet={waitingForQuiet}
+          isPTTActive={isPTTActive}
+          setIsPTTActive={(enabled) => {
+            setPushToTalk(enabled);
+            setIsPTTActive(enabled);
+          }}
+          isPTTUserSpeaking={isPTTUserSpeaking}
+          handleTalkButtonDown={handleTalkButtonDown}
+          handleTalkButtonUp={handleTalkButtonUp}
+          isEventsPaneExpanded={isEventsPaneExpanded}
+          setIsEventsPaneExpanded={setIsEventsPaneExpanded}
+          isAudioPlaybackEnabled={isAudioPlaybackEnabled}
+          setIsAudioPlaybackEnabled={setIsAudioPlaybackEnabled}
+          codec={urlCodec}
+          onCodecChange={handleCodecChange}
+        />
+      </footer>
     </div>
   );
 }

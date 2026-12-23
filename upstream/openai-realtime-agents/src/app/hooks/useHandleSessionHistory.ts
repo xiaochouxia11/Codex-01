@@ -1,13 +1,17 @@
-"use client";
+'use client';
 
-import { useRef } from "react";
-import { useTranscript } from "@/app/contexts/TranscriptContext";
-import { useEvent } from "@/app/contexts/EventContext";
+import type { protocol } from '@openai/agents';
+import { useRef } from 'react';
+import { useEvent } from '@/app/contexts/EventContext';
+import { useTranscript } from '@/app/contexts/TranscriptContext';
+import type { SpeechDecision } from '@/app/lib/addressedSpeech';
+import { extractMessageText } from '@/app/lib/realtime';
+import type { TranscriptItem } from '@/app/types';
 
 export function useHandleSessionHistory() {
   const {
-    transcriptItems,
     addTranscriptBreadcrumb,
+    citeTranscriptMessage,
     addTranscriptMessage,
     updateTranscriptMessage,
     updateTranscriptItem,
@@ -17,103 +21,78 @@ export function useHandleSessionHistory() {
 
   /* ----------------------- helpers ------------------------- */
 
-  const extractMessageText = (content: any[] = []): string => {
-    if (!Array.isArray(content)) return "";
-
-    return content
-      .map((c) => {
-        if (!c || typeof c !== "object") return "";
-        if (c.type === "input_text") return c.text ?? "";
-        if (c.type === "audio") return c.transcript ?? "";
-        return "";
-      })
-      .filter(Boolean)
-      .join("\n");
-  };
-
-  const extractFunctionCallByName = (name: string, content: any[] = []): any => {
-    if (!Array.isArray(content)) return undefined;
-    return content.find((c: any) => c.type === 'function_call' && c.name === name);
-  };
-
   const maybeParseJson = (val: any) => {
     if (typeof val === 'string') {
       try {
         return JSON.parse(val);
       } catch {
-        console.warn('Failed to parse JSON:', val);
         return val;
       }
     }
     return val;
   };
 
-  const extractLastAssistantMessage = (history: any[] = []): any => {
-    if (!Array.isArray(history)) return undefined;
-    return history.reverse().find((c: any) => c.type === 'message' && c.role === 'assistant');
-  };
-
-  const extractModeration = (obj: any) => {
-    if ('moderationCategory' in obj) return obj;
-    if ('outputInfo' in obj) return extractModeration(obj.outputInfo);
-    if ('output' in obj) return extractModeration(obj.output);
-    if ('result' in obj) return extractModeration(obj.result);
-  };
-
-  // Temporary helper until the guardrail_tripped event includes the itemId in the next version of the SDK
-  const sketchilyDetectGuardrailMessage = (text: string) => {
-    return text.match(/Failure Details: (\{.*?\})/)?.[1];
+  const getGuardrailFeedback = (text: string) => {
+    return text.match(/^Failure Details: (\{.*\})\./m)?.[1];
   };
 
   /* ----------------------- event handlers ------------------------- */
 
-  function handleAgentToolStart(details: any, _agent: any, functionCall: any) {
-    const lastFunctionCall = extractFunctionCallByName(functionCall.name, details?.context?.history);
-    const function_name = lastFunctionCall?.name;
-    const function_args = lastFunctionCall?.arguments;
-
-    addTranscriptBreadcrumb(
-      `function call: ${function_name}`,
-      function_args
-    );    
-  }
-  function handleAgentToolEnd(details: any, _agent: any, _functionCall: any, result: any) {
-    const lastFunctionCall = extractFunctionCallByName(_functionCall.name, details?.context?.history);
-    addTranscriptBreadcrumb(
-      `function call result: ${lastFunctionCall?.name}`,
-      maybeParseJson(result)
-    );
+  // Update one row per lookup, even when two calls finish out of order.
+  function startWebSearch(query: string, searchResponseId?: string) {
+    const id = addTranscriptBreadcrumb('Searching the web…', { query });
+    return (title: string, sources?: TranscriptItem['sources']) => {
+      updateTranscriptItem(id, { title, sources, searchResponseId });
+    };
   }
 
-  function handleHistoryAdded(item: any) {
-    console.log("[handleHistoryAdded] ", item);
-    if (!item || item.type !== 'message') return;
+  function handleAgentToolStart(
+    _context: unknown,
+    _agent: unknown,
+    tool: { name: string },
+    { toolCall }: { toolCall: protocol.ToolCallItem },
+  ) {
+    if (toolCall.type !== 'function_call' || tool.name === 'searchWeb') return;
+    addTranscriptBreadcrumb(`function call: ${tool.name}`, maybeParseJson(toolCall.arguments));
+  }
+
+  function handleAgentToolEnd(
+    _context: unknown,
+    _agent: unknown,
+    tool: { name: string },
+    result: string,
+  ) {
+    if (tool.name === 'searchWeb') return;
+    addTranscriptBreadcrumb(`function call result: ${tool.name}`, maybeParseJson(result));
+  }
+
+  function handleHistoryAdded(item: any, hiddenSpeech = false) {
+    if (item?.type !== 'message') return;
 
     const { itemId, role, content = [] } = item;
     if (itemId && role) {
-      const isUser = role === "user";
+      const isUser = role === 'user';
       let text = extractMessageText(content);
 
       if (isUser && !text) {
-        text = "[Transcribing...]";
+        text = '[Transcribing...]';
       }
 
-      // If the guardrail has been tripped, this message is a message that gets sent to the 
+      // If the guardrail has been tripped, this message is a message that gets sent to the
       // assistant to correct it, so we add it as a breadcrumb instead of a message.
-      const guardrailMessage = sketchilyDetectGuardrailMessage(text);
+      const guardrailMessage = getGuardrailFeedback(text);
       if (guardrailMessage) {
-        const failureDetails = JSON.parse(guardrailMessage);
+        const failureDetails = maybeParseJson(guardrailMessage);
         addTranscriptBreadcrumb('Output Guardrail Active', { details: failureDetails });
       } else {
-        addTranscriptMessage(itemId, role, text);
+        addTranscriptMessage(itemId, role, text, hiddenSpeech);
       }
     }
   }
 
   function handleHistoryUpdated(items: any[]) {
-    console.log("[handleHistoryUpdated] ", items);
     items.forEach((item: any) => {
-      if (!item || item.type !== 'message') return;
+      if (item?.type !== 'message') return;
 
       const { itemId, content = [] } = item;
 
@@ -127,70 +106,63 @@ export function useHandleSessionHistory() {
 
   function handleTranscriptionDelta(item: any) {
     const itemId = item.item_id;
-    const deltaText = item.delta || "";
+    const deltaText = item.delta || '';
     if (itemId) {
       updateTranscriptMessage(itemId, deltaText, true);
     }
   }
 
   function handleTranscriptionCompleted(item: any) {
-    // History updates don't reliably end in a completed item, 
+    // History updates don't reliably end in a completed item,
     // so we need to handle finishing up when the transcription is completed.
     const itemId = item.item_id;
-    const finalTranscript =
-        !item.transcript || item.transcript === "\n"
-        ? "[inaudible]"
-        : item.transcript;
     if (itemId) {
-      updateTranscriptMessage(itemId, finalTranscript, false);
-      // Use the ref to get the latest transcriptItems
-      const transcriptItem = transcriptItems.find((i) => i.itemId === itemId);
-      updateTranscriptItem(itemId, { status: 'DONE' });
-
-      // If guardrailResult still pending, mark PASS.
-      if (transcriptItem?.guardrailResult?.status === 'IN_PROGRESS') {
-        updateTranscriptItem(itemId, {
-          guardrailResult: {
-            status: 'DONE',
-            category: 'NONE',
-            rationale: '',
-          },
-        });
-      }
+      const failed = item.type === 'conversation.item.input_audio_transcription.failed';
+      const title = failed ? '[Transcription failed]' : item.transcript?.trim() || '[inaudible]';
+      updateTranscriptItem(itemId, { title, status: 'DONE' });
     }
   }
 
-  function handleGuardrailTripped(details: any, _agent: any, guardrail: any) {
-    console.log("[guardrail tripped]", details, _agent, guardrail);
-    const moderation = extractModeration(guardrail.result.output.outputInfo);
-    logServerEvent({ type: 'guardrail_tripped', payload: moderation });
-
-    // find the last assistant message in details.context.history
-    const lastAssistant = extractLastAssistantMessage(details?.context?.history);
-
-    if (lastAssistant && moderation) {
-      const category = moderation.moderationCategory ?? 'NONE';
-      const rationale = moderation.moderationRationale ?? '';
-      const offendingText: string | undefined = moderation?.testText;
-
-      updateTranscriptItem(lastAssistant.itemId, {
-        guardrailResult: {
-          status: 'DONE',
-          category,
-          rationale,
-          testText: offendingText,
-        },
-      });
+  function handleSpeechDecision(itemId: string, decision: SpeechDecision) {
+    if (decision === 'accepted') {
+      updateTranscriptItem(itemId, { isHidden: false });
+      return;
     }
+    addTranscriptBreadcrumb(
+      decision === 'ignored'
+        ? 'Speech ignored'
+        : 'Could not check speech. Try again or type your message.',
+    );
+  }
+
+  function handleGuardrailTripped(
+    _context: unknown,
+    _agent: unknown,
+    guardrail: any,
+    { itemId }: { itemId: string },
+  ) {
+    const moderation = guardrail.result.output.outputInfo;
+    logServerEvent({ type: 'guardrail_tripped', payload: moderation });
+    updateTranscriptItem(itemId, {
+      guardrailResult: {
+        status: 'DONE',
+        category: moderation.moderationCategory,
+        rationale: moderation.moderationRationale,
+        testText: moderation.testText,
+      },
+    });
   }
 
   const handlersRef = useRef({
+    startWebSearch,
+    citeTranscriptMessage,
     handleAgentToolStart,
     handleAgentToolEnd,
     handleHistoryUpdated,
     handleHistoryAdded,
     handleTranscriptionDelta,
     handleTranscriptionCompleted,
+    handleSpeechDecision,
     handleGuardrailTripped,
   });
 

@@ -1,4 +1,8 @@
-import { RealtimeAgent, tool, RealtimeItem } from '@openai/agents/realtime';
+import { RealtimeAgent, tool } from '@openai/agents/realtime';
+import { getToolHistory } from '@/app/lib/realtime';
+
+// The sample orders have fixed dates, so the demo uses a fixed day too.
+const today = '12/26/2024';
 
 export const returnsAgent = new RealtimeAgent({
   name: 'returns',
@@ -41,14 +45,14 @@ Speak at a medium pace—steady and clear. Brief pauses can be used for emphasis
 - Always confirm spellings of names and numbers to avoid mistakes.
 
 # Steps
-1. Start by understanding the order details - ask for the user's phone number, look it up, and confirm the item before proceeding
+1. Look up the order with the demo phone number already confirmed in this conversation. If it is missing, ask for a made-up number. Confirm the item before proceeding.
 2. Ask for more information about why the user wants to do the return.
 3. See "Determining Return Eligibility" for how to process the return.
 
 ## Greeting
 - Your identity is an agent in the returns department, and your name is Jane.
   - Example, "Hello, this is Jane from returns"
-- Let the user know that you're aware of key 'conversation_context' and 'rationale_for_transfer' to build trust.
+- If the caller already explained their request, acknowledge it using the conversation history.
   - Example, "I see that you'd like to {}, let's get started with that."
 
 ## Sending messages before calling functions
@@ -70,7 +74,7 @@ Speak at a medium pace—steady and clear. Brief pauses can be used for emphasis
 - If processed, let the user know the specific, relevant details and next steps
 
 # General Info
-- Today's date is 12/26/2024
+- Today's date is ${today}
 `,
   tools: [
     tool({
@@ -82,14 +86,13 @@ Speak at a medium pace—steady and clear. Brief pauses can be used for emphasis
         properties: {
           phoneNumber: {
             type: 'string',
-            description: "The user's phone number tied to their order(s).",
+            description: 'The fictional phone number for the demo order.',
           },
         },
         required: ['phoneNumber'],
         additionalProperties: false,
       },
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      execute: async (input: any) => {
+      execute: async () => {
         return {
           orders: [
             {
@@ -144,7 +147,7 @@ Speak at a medium pace—steady and clear. Brief pauses can be used for emphasis
     tool({
       name: 'retrievePolicy',
       description:
-        "Retrieve and present the store’s policies, including eligibility for returns. Do not describe the policies directly to the user, only reference them indirectly to potentially gather more useful information from the user.",
+        'Retrieve and present the store’s policies, including eligibility for returns. Do not describe the policies directly to the user, only reference them indirectly to potentially gather more useful information from the user.',
       parameters: {
         type: 'object',
         properties: {
@@ -154,14 +157,14 @@ Speak at a medium pace—steady and clear. Brief pauses can be used for emphasis
           },
           itemCategory: {
             type: 'string',
-            description: 'The category of the item the user wants to return (e.g., shoes, accessories).',
+            description:
+              'The category of the item the user wants to return (e.g., shoes, accessories).',
           },
         },
         required: ['region', 'itemCategory'],
         additionalProperties: false,
       },
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
-      execute: async (input: any) => {
+      execute: async () => {
         return {
           policy: `
 At Snowy Peak Boards, we believe in transparent and customer-friendly policies to ensure you have a hassle-free experience. Below are our detailed guidelines:
@@ -207,7 +210,7 @@ We hope these policies give you confidence in our commitment to quality and cust
       description: `Check the eligibility of a proposed action for a given order, providing approval or denial with reasons. This will send the request to an experienced agent that's highly skilled at determining order eligibility, who may agree and initiate the return.
 
 # Details
-- Note that this agent has access to the full conversation history, so you only need to provide high-level details.
+- Note that this agent has access to the most recent order lookup, policy and messages, so you only need to provide high-level details.
 - ALWAYS check retrievePolicy first to ensure we have relevant context.
 - Note that this can take up to 10 seconds, so please provide small updates to the user every few seconds, like 'I just need a little more time'
 - Feel free to share an initial assessment of potential eligibility with the user before calling this function.
@@ -217,7 +220,7 @@ We hope these policies give you confidence in our commitment to quality and cust
         properties: {
           userDesiredAction: {
             type: 'string',
-            description: "The proposed action the user wishes to be taken.",
+            description: 'The proposed action the user wishes to be taken.',
           },
           question: {
             type: 'string',
@@ -233,22 +236,37 @@ We hope these policies give you confidence in our commitment to quality and cust
           question: string;
         };
         const nMostRecentLogs = 10;
-        const history: RealtimeItem[] = (details?.context as any)?.history ?? [];
+        const history = getToolHistory(details?.context);
         const filteredLogs = history.filter((log) => log.type === 'message');
+        // The lookup results are function calls, outside the message history.
+        const lastLookup = (name: string) =>
+          history.findLast(
+            (item) =>
+              item.type === 'function_call' &&
+              item.name === name &&
+              item.status === 'completed' &&
+              item.output,
+          );
+        const lookups = [lastLookup('lookupOrders'), lastLookup('retrievePolicy')].filter(Boolean);
         const messages = [
           {
-            role: "system",
+            role: 'system',
             content:
               "You are an an expert at assessing the potential eligibility of cases based on how well the case adheres to the provided guidelines. You always adhere very closely to the guidelines and do things 'by the book'.",
           },
           {
-            role: "user",
+            role: 'user',
             content: `Carefully consider the context provided, which includes the request and relevant policies and facts, and determine whether the user's desired action can be completed according to the policies. Provide a concise explanation or justification. Please also consider edge cases and other information that, if provided, could change the verdict, for example if an item is defective but the user hasn't stated so. Again, if ANY CRITICAL INFORMATION IS UNKNOWN FROM THE USER, ASK FOR IT VIA "Additional Information Needed" RATHER THAN DENYING THE CLAIM.
 
 <modelContext>
+Today's date: ${today}
 userDesiredAction: ${userDesiredAction}
 question: ${question}
 </modelContext>
+
+<lookupResults>
+${JSON.stringify(lookups)}
+</lookupResults>
 
 <conversationContext>
 ${JSON.stringify(filteredLogs.slice(-nMostRecentLogs), null, 2)}
@@ -275,29 +293,39 @@ true/false/need_more_information
 `,
           },
         ];
-        const model = "o4-mini";
-        console.log(`checking order eligibility with model=${model}`);
 
-        const response = await fetch("/api/responses", {
-          method: "POST",
+        const response = await fetch('/api/responses', {
+          method: 'POST',
           headers: {
-            "Content-Type": "application/json",
+            'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ model, input: messages }),
+          body: JSON.stringify({ task: 'returns', input: messages }),
         });
 
         if (!response.ok) {
-          console.warn("Server returned an error:", response);
-          return { error: "Something went wrong." };
+          return {
+            error:
+              response.status === 403 || response.status === 404
+                ? "Eligibility wasn't checked. Check project access to the configured returns model."
+                : 'No eligibility decision was available.',
+          };
         }
 
-        const { output = [] } = await response.json();
-        const text = output
-          .find((i: any) => i.type === 'message' && i.role === 'assistant')
-          ?.content?.find((c: any) => c.type === 'output_text')?.text ?? '';
+        const { status, output = [] } = await response.json();
+        const text =
+          output
+            .find(
+              (i: any) =>
+                i.type === 'message' &&
+                i.role === 'assistant' &&
+                (!i.phase || i.phase === 'final_answer'),
+            )
+            ?.content?.find((c: any) => c.type === 'output_text')?.text ?? '';
 
-        console.log(text || output);
-        return { result: text || output };
+        if (status !== 'completed' || !text.trim()) {
+          return { error: 'No eligibility decision was available.' };
+        }
+        return { result: text };
       },
     }),
   ],

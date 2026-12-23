@@ -1,100 +1,78 @@
-"use client";
+'use client';
 
-import React, { useRef, useEffect, useState } from "react";
-import { useEvent } from "@/app/contexts/EventContext";
-import { LoggedEvent } from "@/app/types";
+import { CodeIcon } from '@radix-ui/react-icons';
+import { useLayoutEffect } from 'react';
+import { useEvent } from '@/app/contexts/EventContext';
+import { useFollowScroll } from '@/app/hooks/useFollowScroll';
 
-export interface EventsProps {
-  isExpanded: boolean;
-}
-
-function Events({ isExpanded }: EventsProps) {
-  const [prevEventLogs, setPrevEventLogs] = useState<LoggedEvent[]>([]);
-  const eventLogsContainerRef = useRef<HTMLDivElement | null>(null);
-
+function Events() {
   const { loggedEvents, toggleExpand } = useEvent();
+  const { ref, followLatest } = useFollowScroll();
 
-  const getDirectionArrow = (direction: string) => {
-    if (direction === "client") return { symbol: "▲", color: "#7f5af0" };
-    if (direction === "server") return { symbol: "▼", color: "#2cb67d" };
-    return { symbol: "•", color: "#555" };
-  };
-
-  useEffect(() => {
-    const hasNewEvent = loggedEvents.length > prevEventLogs.length;
-
-    if (isExpanded && hasNewEvent && eventLogsContainerRef.current) {
-      eventLogsContainerRef.current.scrollTop =
-        eventLogsContainerRef.current.scrollHeight;
-    }
-
-    setPrevEventLogs(loggedEvents);
-  }, [loggedEvents, isExpanded]);
+  useLayoutEffect(() => followLatest(), [loggedEvents.length, followLatest]);
 
   return (
-    <div
-      className={
-        (isExpanded ? "w-1/2 overflow-auto" : "w-0 overflow-hidden opacity-0") +
-        " transition-all rounded-xl duration-200 ease-in-out flex-col bg-white"
-      }
-      ref={eventLogsContainerRef}
+    <section
+      className='session-panel flex min-h-20 basis-1/3 flex-col overflow-auto scroll-pt-14 wrap-anywhere md:basis-[45%] compact:basis-[45%]'
+      ref={ref}
+      aria-label='Logs'
+      // biome-ignore lint/a11y/noNoninteractiveTabindex: Keyboard users need to scroll the log pane.
+      tabIndex={0}
     >
-      {isExpanded && (
-        <div>
-          <div className="flex items-center justify-between px-6 py-3.5 sticky top-0 z-10 text-base border-b bg-white rounded-t-xl">
-            <span className="font-semibold">Logs</span>
-          </div>
-          <div>
-            {loggedEvents.map((log, idx) => {
-              const arrowInfo = getDirectionArrow(log.direction);
-              const isError =
-                log.eventName.toLowerCase().includes("error") ||
-                log.eventData?.response?.status_details?.error != null;
-
-              return (
-                <div
-                  key={`${log.id}-${idx}`}
-                  className="border-t border-gray-200 py-2 px-6 font-mono"
-                >
-                  <div
-                    onClick={() => toggleExpand(log.id)}
-                    className="flex items-center justify-between cursor-pointer"
-                  >
-                    <div className="flex items-center flex-1">
-                      <span
-                        style={{ color: arrowInfo.color }}
-                        className="ml-1 mr-2"
-                      >
-                      {arrowInfo.symbol}
-                      </span>
-                      <span
-                        className={
-                          "flex-1 text-sm " +
-                          (isError ? "text-red-600" : "text-gray-800")
-                        }
-                      >
-                        {log.eventName}
-                      </span>
-                    </div>
-                    <div className="text-gray-500 ml-1 text-xs whitespace-nowrap">
-                      {log.timestamp}
-                    </div>
-                  </div>
-
-                  {log.expanded && log.eventData && (
-                    <div className="text-gray-800 text-left">
-                      <pre className="border-l-2 ml-1 border-gray-200 whitespace-pre-wrap break-words font-mono text-xs mb-2 mt-2 pl-2">
-                        {JSON.stringify(log.eventData, null, 2)}
-                      </pre>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+      <div className='panel-heading sticky top-0 z-10'>
+        <h2 className='font-semibold'>Logs</h2>
+        <a href='#connection' className='sr-only focus:not-sr-only focus:underline'>
+          Skip to controls
+        </a>
+      </div>
+      {loggedEvents.length === 0 && (
+        <div className='panel-empty'>
+          <CodeIcon className='size-6 text-neutral-400 max-md:hidden compact:hidden' aria-hidden />
+          No events yet
         </div>
       )}
-    </div>
+      {loggedEvents.map((log) => {
+        const isError =
+          log.eventName.toLowerCase().includes('error') ||
+          log.eventData?.response?.status_details?.error != null;
+
+        return (
+          <div
+            key={log.id}
+            className='shrink-0 border-b border-neutral-100 px-3 py-2 font-mono md:px-4 lg:px-5 @max-sm:px-3'
+          >
+            <button
+              type='button'
+              onClick={() => toggleExpand(log.id)}
+              aria-expanded={log.expanded}
+              className='flex min-h-6 w-full items-center gap-2 text-left'
+            >
+              <span className='sr-only'>{log.direction} </span>
+              {log.direction === 'client' ? (
+                <span aria-hidden className='text-violet-700'>
+                  ▲
+                </span>
+              ) : (
+                <span aria-hidden className='text-emerald-700'>
+                  ▼
+                </span>
+              )}
+              <span
+                className={`flex-1 text-xs @sm:text-sm ${isError ? 'text-red-700' : 'text-gray-800'}`}
+              >
+                {log.eventName}
+              </span>
+              <span className='text-xs whitespace-nowrap text-gray-600'>{log.timestamp}</span>
+            </button>
+            {log.expanded && log.eventData && (
+              <pre className='my-2 border-l-2 border-gray-200 pl-2 text-xs whitespace-pre-wrap'>
+                {JSON.stringify(log.eventData, null, 2)}
+              </pre>
+            )}
+          </div>
+        );
+      })}
+    </section>
   );
 }
 

@@ -1,14 +1,19 @@
-import React from "react";
-import { SessionStatus } from "@/app/types";
+import React from 'react';
+import type { SessionStatus } from '@/app/types';
+import Select from './Select';
 
 interface BottomToolbarProps {
+  preferencesReady: boolean;
   sessionStatus: SessionStatus;
   onToggleConnection: () => void;
+  onlyWhenAddressed: boolean;
+  setOnlyWhenAddressed: (val: boolean) => void;
+  waitingForQuiet: boolean;
   isPTTActive: boolean;
   setIsPTTActive: (val: boolean) => void;
   isPTTUserSpeaking: boolean;
   handleTalkButtonDown: () => void;
-  handleTalkButtonUp: () => void;
+  handleTalkButtonUp: (cancelled?: boolean) => void;
   isEventsPaneExpanded: boolean;
   setIsEventsPaneExpanded: (val: boolean) => void;
   isAudioPlaybackEnabled: boolean;
@@ -18,8 +23,12 @@ interface BottomToolbarProps {
 }
 
 function BottomToolbar({
+  preferencesReady,
   sessionStatus,
   onToggleConnection,
+  onlyWhenAddressed,
+  setOnlyWhenAddressed,
+  waitingForQuiet,
   isPTTActive,
   setIsPTTActive,
   isPTTUserSpeaking,
@@ -32,123 +41,169 @@ function BottomToolbar({
   codec,
   onCodecChange,
 }: BottomToolbarProps) {
-  const isConnected = sessionStatus === "CONNECTED";
-  const isConnecting = sessionStatus === "CONNECTING";
+  // Loss of focus or pointer capture must not leave the microphone open.
+  const held = React.useRef<number | string | null>(null);
+  const pressedAt = React.useRef(0);
+  const release = React.useCallback(
+    (cancelled = false) => {
+      if (held.current === null) return;
+      held.current = null;
+      // A tap can leave less than the minimum audio needed for a commit.
+      handleTalkButtonUp(cancelled || performance.now() - pressedAt.current < 150);
+    },
+    [handleTalkButtonUp],
+  );
 
-  const handleCodecChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
-    const newCodec = e.target.value;
-    onCodecChange(newCodec);
-  };
+  React.useEffect(() => {
+    if (sessionStatus !== 'CONNECTED' || !isPTTActive) held.current = null;
+    const cancel = () => release(true);
+    window.addEventListener('blur', cancel);
+    return () => window.removeEventListener('blur', cancel);
+  }, [sessionStatus, isPTTActive, release]);
 
-  function getConnectionButtonLabel() {
-    if (isConnected) return "Disconnect";
-    if (isConnecting) return "Connecting...";
-    return "Connect";
-  }
-
-  function getConnectionButtonClasses() {
-    const baseClasses = "text-white text-base p-2 w-36 rounded-md h-full";
-    const cursorClass = isConnecting ? "cursor-not-allowed" : "cursor-pointer";
-
-    if (isConnected) {
-      // Connected -> label "Disconnect" -> red
-      return `bg-red-600 hover:bg-red-700 ${cursorClass} ${baseClasses}`;
-    }
-    // Disconnected or connecting -> label is either "Connect" or "Connecting" -> black
-    return `bg-black hover:bg-gray-900 ${cursorClass} ${baseClasses}`;
-  }
+  const isConnected = sessionStatus === 'CONNECTED';
+  const isConnecting = sessionStatus === 'CONNECTING';
+  const isDisconnected = sessionStatus === 'DISCONNECTED';
 
   return (
-    <div className="p-4 flex flex-row items-center justify-center gap-x-8">
-      <button
-        onClick={onToggleConnection}
-        className={getConnectionButtonClasses()}
-        disabled={isConnecting}
-      >
-        {getConnectionButtonLabel()}
-      </button>
-
-      <div className="flex flex-row items-center gap-2">
-        <input
-          id="push-to-talk"
-          type="checkbox"
-          checked={isPTTActive}
-          onChange={(e) => setIsPTTActive(e.target.checked)}
-          disabled={!isConnected}
-          className="w-4 h-4"
-        />
-        <label
-          htmlFor="push-to-talk"
-          className="flex items-center cursor-pointer"
-        >
-          Push to talk
-        </label>
+    <div className='session-controls'>
+      <div className='control-group'>
         <button
-          onMouseDown={handleTalkButtonDown}
-          onMouseUp={handleTalkButtonUp}
-          onTouchStart={handleTalkButtonDown}
-          onTouchEnd={handleTalkButtonUp}
-          disabled={!isPTTActive}
+          type='button'
+          id='connection'
+          aria-describedby={isDisconnected ? 'call-notice' : undefined}
+          disabled={!preferencesReady}
+          onClick={onToggleConnection}
+          className={`h-10 w-28 rounded-full max-[24rem]:h-9 max-[24rem]:w-24 text-sm font-medium text-white disabled:opacity-60 compact:h-8 compact:w-24 ${
+            isConnected ? 'bg-red-700 hover:bg-red-800' : 'bg-neutral-950 hover:bg-neutral-800'
+          }`}
+        >
+          {isConnected ? 'Disconnect' : isConnecting ? 'Cancel' : 'Connect'}
+        </button>
+        {onlyWhenAddressed && (
+          <p role='status' className='col-span-2 justify-self-end'>
+            {waitingForQuiet ? (
+              'Waiting for quiet…'
+            ) : (
+              <>
+                Try “Hey GPT
+                <span className='max-sm:hidden lg:max-xl:hidden compact:hidden'>
+                  , can you help me?
+                </span>
+                ”
+              </>
+            )}
+          </p>
+        )}
+        <div
           className={
-            (isPTTUserSpeaking ? "bg-gray-300" : "bg-gray-200") +
-            " py-1 px-4 cursor-pointer rounded-md" +
-            (!isPTTActive ? " bg-gray-100 text-gray-400" : "")
+            onlyWhenAddressed
+              ? 'hidden'
+              : 'col-span-2 flex flex-wrap items-center justify-self-end gap-2'
           }
         >
-          Talk
-        </button>
-      </div>
+          <label className='session-option'>
+            <input
+              id='push-to-talk'
+              type='checkbox'
+              checked={isPTTActive}
+              onChange={(e) => setIsPTTActive(e.target.checked)}
+              disabled={!preferencesReady || onlyWhenAddressed || isConnecting || isPTTUserSpeaking}
+            />
+            Push to talk
+          </label>
+          <button
+            type='button'
+            aria-pressed={isPTTUserSpeaking}
+            onPointerDown={(e) => {
+              if (e.button !== 0 || held.current !== null) return;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              held.current = e.pointerId;
+              pressedAt.current = performance.now();
+              handleTalkButtonDown();
+            }}
+            onPointerUp={(e) => {
+              if (held.current === e.pointerId) release();
+            }}
+            onLostPointerCapture={(e) => {
+              if (held.current === e.pointerId) release(true);
+            }}
+            onKeyDown={(e) => {
+              if (e.key !== ' ' && e.key !== 'Enter') return;
+              e.preventDefault();
+              if (e.repeat || held.current !== null) return;
+              held.current = e.key;
+              pressedAt.current = performance.now();
+              handleTalkButtonDown();
+            }}
+            onKeyUp={(e) => {
+              if (held.current === e.key) release();
+            }}
+            onBlur={() => release(true)}
+            disabled={!isConnected || !isPTTActive}
+            hidden={!isPTTActive}
+            className='h-8 touch-none select-none rounded-lg bg-neutral-100 px-3 font-medium hover:bg-neutral-200 disabled:text-neutral-500 aria-pressed:bg-neutral-900 aria-pressed:text-white'
+          >
+            Talk
+          </button>
+        </div>
 
-      <div className="flex flex-row items-center gap-1">
-        <input
-          id="audio-playback"
-          type="checkbox"
-          checked={isAudioPlaybackEnabled}
-          onChange={(e) => setIsAudioPlaybackEnabled(e.target.checked)}
-          disabled={!isConnected}
-          className="w-4 h-4"
-        />
-        <label
-          htmlFor="audio-playback"
-          className="flex items-center cursor-pointer"
-        >
-          Audio playback
-        </label>
+        {isDisconnected && (
+          <label
+            className='session-option col-span-2'
+            title={isPTTActive ? 'Turn off Push to talk first' : undefined}
+          >
+            <input
+              type='checkbox'
+              checked={onlyWhenAddressed}
+              onChange={(e) => setOnlyWhenAddressed(e.target.checked)}
+              disabled={!preferencesReady || isPTTActive}
+            />
+            Only reply when addressed
+          </label>
+        )}
       </div>
-
-      <div className="flex flex-row items-center gap-2">
-        <input
-          id="logs"
-          type="checkbox"
-          checked={isEventsPaneExpanded}
-          onChange={(e) => setIsEventsPaneExpanded(e.target.checked)}
-          className="w-4 h-4"
-        />
-        <label htmlFor="logs" className="flex items-center cursor-pointer">
+      <div className='control-group'>
+        <label className={`session-option ${isDisconnected ? 'justify-self-end' : ''}`}>
+          <input
+            id='logs'
+            type='checkbox'
+            checked={isEventsPaneExpanded}
+            onChange={(e) => setIsEventsPaneExpanded(e.target.checked)}
+          />
           Logs
         </label>
-      </div>
 
-      <div className="flex flex-row items-center gap-2">
-        <div>Codec:</div>
-        {/*
-          Codec selector – Lets you force the WebRTC track to use 8 kHz 
-          PCMU/PCMA so you can preview how the agent will sound 
-          (and how ASR/VAD will perform) when accessed via a 
-          phone network.  Selecting a codec reloads the page with ?codec=...
-          which our App-level logic picks up and applies via a WebRTC monkey
-          patch (see codecPatch.ts).
-        */}
-        <select
-          id="codec-select"
-          value={codec}
-          onChange={handleCodecChange}
-          className="border border-gray-300 rounded-md px-2 py-1 focus:outline-none cursor-pointer"
+        <label className={`session-option ${isDisconnected ? '' : 'col-span-2 justify-self-end'}`}>
+          <input
+            id='audio-playback'
+            disabled={!preferencesReady}
+            type='checkbox'
+            checked={isAudioPlaybackEnabled}
+            onChange={(e) => setIsAudioPlaybackEnabled(e.target.checked)}
+          />
+          Audio playback
+        </label>
+
+        <div
+          className={`flex items-center gap-2 ${isDisconnected ? 'col-span-2 justify-self-end' : 'col-span-full justify-between'}`}
         >
-          <option value="opus">Opus (48 kHz)</option>
-          <option value="pcmu">PCMU (8 kHz)</option>
-          <option value="pcma">PCMA (8 kHz)</option>
-        </select>
+          <label
+            htmlFor='codec-select'
+            className={`font-medium text-neutral-600 compact:sr-only ${isDisconnected ? 'max-md:sr-only' : ''}`}
+          >
+            Codec
+          </label>
+          <Select
+            id='codec-select'
+            value={codec}
+            onChange={(event) => onCodecChange(event.target.value)}
+          >
+            <option value='opus'>Opus (48 kHz)</option>
+            <option value='pcmu'>PCMU (8 kHz)</option>
+            <option value='pcma'>PCMA (8 kHz)</option>
+          </Select>
+        </div>
       </div>
     </div>
   );
