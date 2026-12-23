@@ -1252,7 +1252,8 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
                 drive_automatic_recovery(select, &mut commands).await?;
             }
             if case == Unchanged {
-                app.chat_widget.show_transcript_export_file_prompt();
+                app.chat_widget
+                    .show_transcript_export_file_prompt(/*loaded_only*/ false);
                 app.chat_widget.handle_paste(".draft".into());
             }
             let mut area = tui.terminal.viewport_area;
@@ -1359,7 +1360,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
             assert_eq!(rendered, 1);
         }
         if case == Unchanged {
-            assert!(app_events.iter().any(|e| matches!(e,AppEvent::ExportTranscript {destination:TranscriptExportDestination::File(p)} if p.to_string_lossy().contains(".draft"))));
+            assert!(app_events.iter().any(|e| matches!(e,AppEvent::ExportTranscript {destination:TranscriptExportDestination::File(p), loaded_only: false} if p.to_string_lossy().contains(".draft"))));
         }
         if let LongSteer(receipt) = case {
             let expected = match receipt {
@@ -2120,7 +2121,7 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
         let late_answer = catch_up_answer != NoQuestion;
         let (mut app, mut app_events, mut ops) = make_test_app_with_channels().await;
         let metrics = Collector::new();
-        app.statusline_metrics = metrics.metrics(&mut app.config);
+        app.statusline_metrics = metrics.metrics();
         app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
         let native = matches!(pages, NativeCursor | TurnCursor);
         let malformed = matches!(pages, MissingTurn | RepeatedTurn | EndlessTurns);
@@ -5836,6 +5837,47 @@ async fn make_history_test_app() -> Result<(Box<App>, tempfile::TempDir)> {
 }
 
 #[tokio::test]
+async fn fork_keeps_a_collapsed_question_draft_in_the_source_chat() -> Result<()> {
+    let (mut app, _home) = make_history_test_app().await?;
+    let source = create_history_rollout(&app.config, ThreadHistoryMode::Legacy, "original")?;
+    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    app.bind_test_backend(server.backend_id());
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let session = test_thread_session(source, app.config.cwd.to_path_buf());
+    app.enqueue_primary_thread_session(session, vec![]).await?;
+    let question = serde_json::from_value(serde_json::json!({
+        "type": "agentMessage", "id": "question", "text": "Where?",
+        "questions": [{"title": "Which region?"}]
+    }))?;
+    app.enqueue_thread_notification(source, turn_started_notification(source, "turn"))
+        .await?;
+    app.enqueue_thread_notification(source, completed_item(source, "turn", question))
+        .await?;
+    app.drain_active_thread_events(&mut tui).await?;
+    let expand = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
+    app.chat_widget.handle_key_event(expand);
+    app.chat_widget.handle_paste("Northern Europe".into());
+    app.chat_widget
+        .handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+    assert!(app.chat_widget.composer_is_empty());
+
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::ForkCurrentSession { name: None },
+    ))
+    .await?;
+    assert_ne!(app.chat_widget.thread_id(), Some(source));
+    assert!(!app.chat_widget.needs_question_answer_history());
+    Box::pin(app.select_agents_overview_thread(&mut tui, &mut server, source)).await?;
+    app.chat_widget.handle_key_event(expand);
+    let popup = render_bottom_popup(&app.chat_widget, /*width*/ 80);
+    assert_eq!(popup.matches("Northern Europe").count(), 1, "{popup}");
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn oss_daemon_resume_rejects_a_loaded_thread_using_another_provider() -> Result<()> {
     use crate::app_server_session::ResumeModelSettings;
 
@@ -6050,7 +6092,7 @@ async fn first_prompt_counts_once_before_and_after_resume() -> Result<()> {
         .rebuild_config_for_cwd(app.config.cwd.to_path_buf())
         .await?;
     let metrics = Collector::new();
-    app.statusline_metrics = metrics.metrics(&mut app.config);
+    app.statusline_metrics = metrics.metrics();
     let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let saved = create_history_rollout(&app.config, ThreadHistoryMode::Legacy, "saved prompt")?;
@@ -8431,6 +8473,7 @@ async fn transcript_alt_beginning_loads_every_older_history_page() -> Result<()>
         &mut app_server,
         AppEvent::ExportTranscript {
             destination: TranscriptExportDestination::File(export_path.clone()),
+            loaded_only: false,
         },
     ))
     .await?;

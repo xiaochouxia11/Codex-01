@@ -380,12 +380,11 @@ use crate::state::PendingApproval;
 use crate::state::ReasoningEffortPin;
 use crate::state::SessionServices;
 use crate::state::SessionState;
-use crate::state::TaskKind;
+use crate::state::TurnKind;
 #[cfg(test)]
 use crate::stream_events_utils::HandleOutputCtx;
 #[cfg(test)]
 use crate::stream_events_utils::handle_output_item_done;
-use crate::tasks::ReviewTask;
 use crate::tools::ApprovalContext;
 use crate::tools::handlers::PreparedPermissionRequest;
 use crate::tools::network_approval::NetworkApprovalService;
@@ -742,6 +741,23 @@ pub(crate) fn assign_missing_item_id(
         && let Some(prefix) = item.id_prefix()
     {
         item.set_id(Some(context_ids.next_item(prefix)));
+    }
+}
+
+fn apply_mcp_argument_policy(
+    features: &ManagedFeatures,
+    event: &EventMsg,
+    metadata: &mut Option<RolloutEventMetadata>,
+) {
+    if let EventMsg::ItemCompleted(ItemCompletedEvent {
+        item: TurnItem::McpToolCall(_),
+        ..
+    }) = event
+    {
+        let preserve = !features.enabled(Feature::TruncateMcpArguments);
+        if preserve || metadata.is_some() {
+            metadata.get_or_insert_default().persist_full_mcp_arguments = preserve;
+        }
     }
 }
 
@@ -3010,9 +3026,9 @@ impl Session {
             .trusted_guardian_reviewer
     }
 
-    pub(crate) async fn emit_turn_started(&self, turn_context: &TurnContext, task_kind: TaskKind) {
+    pub(crate) async fn emit_turn_started(&self, turn_context: &TurnContext, turn_kind: TurnKind) {
         let event = TurnStartedEvent {
-            turn_attribution: (task_kind == TaskKind::Regular).then(|| turn_context.attribution()),
+            turn_attribution: (turn_kind == TurnKind::Regular).then(|| turn_context.attribution()),
             turn_id: turn_context.sub_id.clone(),
             client_turn_id: turn_context.client_turn_id.clone(),
             root_turn_id: Some(turn_context.root_turn_id()),
@@ -3050,7 +3066,7 @@ impl Session {
                 .record_item_started(item_id.to_owned(), started_at_ms)
                 .await;
         }
-        let metadata = if let EventMsg::TurnComplete(completed) = &msg
+        let mut metadata = if let EventMsg::TurnComplete(completed) = &msg
             && completed.error.is_some()
             && let Some(rejected) = turn_context.extension_data.remove::<RejectedAudioFileIds>()
         {
@@ -3062,10 +3078,12 @@ impl Session {
                 .extend_rejected_audio_file_ids(file_ids.iter().cloned());
             Some(RolloutEventMetadata {
                 rejected_audio_file_ids: file_ids,
+                ..Default::default()
             })
         } else {
             None
         };
+        apply_mcp_argument_policy(&turn_context.config.features, &msg, &mut metadata);
         if let EventMsg::Error(error) = &msg
             && error
                 .codex_error_info
@@ -3627,19 +3645,19 @@ impl Session {
         let active = self.active_turn.lock().await;
         active
             .as_ref()
-            .and_then(ActiveTurn::task)
-            .filter(|task| task.turn_context.sub_id == sub_id)
-            .map(|task| Arc::clone(&task.turn_context))
+            .and_then(ActiveTurn::running)
+            .filter(|running| running.turn_context.sub_id == sub_id)
+            .map(|running| Arc::clone(&running.turn_context))
     }
 
     async fn active_turn_context_and_cancellation_token(
         &self,
     ) -> Option<(Arc<TurnContext>, CancellationToken)> {
         let active = self.active_turn.lock().await;
-        let task = active.as_ref()?.task()?;
+        let running = active.as_ref()?.running()?;
         Some((
-            Arc::clone(&task.turn_context),
-            task.cancellation_token.child_token(),
+            Arc::clone(&running.turn_context),
+            running.cancellation_token.child_token(),
         ))
     }
 
@@ -3899,10 +3917,10 @@ impl Session {
             if let Some(binding) = turn_binding
                 && active
                     .as_ref()
-                    .and_then(ActiveTurn::task)
-                    .is_none_or(|task| {
+                    .and_then(ActiveTurn::running)
+                    .is_none_or(|running| {
                         binding == NetworkApprovalTurn::Originating
-                            && !task.turn_context.same_execution(turn_context)
+                            && !running.turn_context.same_execution(turn_context)
                     })
             {
                 return ReviewDecision::Abort;
@@ -4345,9 +4363,9 @@ impl Session {
     )> {
         let active = self.active_turn.lock().await;
         let active = active.as_ref()?;
-        let task = active.task()?;
-        let turn_context = Arc::clone(&task.turn_context);
-        let settings = turn_context.next_step_settings.load_full();
+        let running = active.running()?;
+        let turn_context = Arc::clone(&running.turn_context);
+        let settings = turn_context.next_step_settings();
         let strict_auto_review = turn_context.strict_auto_review_enabled();
         let environments = self.services.turn_environments.snapshot_now();
         Some((turn_context, settings, environments, strict_auto_review))
@@ -4397,7 +4415,9 @@ impl Session {
             .take_pending_approval(approval_id, expected_turn_id)
             .await?;
         // A live Cancel interrupts the turn servicing the prompt, which can differ from its origin.
-        let serving = turn.task().map(|task| Arc::clone(&task.turn_context));
+        let serving = turn
+            .running()
+            .map(|running| Arc::clone(&running.turn_context));
         Some((pending, serving))
     }
 
@@ -4922,13 +4942,29 @@ impl Session {
         turn_context: Arc<TurnContext>,
         cancellation_token: &CancellationToken,
     ) -> CodexResult<Arc<StepContext>> {
+        self.capture_speculative_step_context_with_required_mcp_servers(
+            turn_context,
+            cancellation_token,
+            /*required_servers*/ &[],
+            /*required_plugins*/ &HashSet::new(),
+        )
+        .await
+    }
+
+    async fn capture_speculative_step_context_with_required_mcp_servers(
+        self: &Arc<Self>,
+        turn_context: Arc<TurnContext>,
+        cancellation_token: &CancellationToken,
+        required_servers: &[String],
+        required_plugins: &HashSet<String>,
+    ) -> CodexResult<Arc<StepContext>> {
         let preparation_id = PreparationId::reserve(&turn_context);
         let (step, timing) = self
             .capture_step_context_inner(
                 turn_context,
                 cancellation_token,
-                /*required_servers*/ &[],
-                /*required_plugins*/ &HashSet::new(),
+                required_servers,
+                required_plugins,
                 preparation_id,
             )
             .await?;
@@ -5002,7 +5038,7 @@ impl Session {
                 .lock_active_with(&self.state)
                 .or_cancel(cancellation_token)
                 .await?;
-            let settings = turn_context.next_step_settings.load_full();
+            let settings = turn_context.next_step_settings();
             let active_collaboration_mode =
                 settings.active_collaboration_mode(state.history.reference_context_item_ref());
             (
@@ -6883,13 +6919,26 @@ impl Session {
             .iter()
             .map(ResolvedUserInput::to_user_input)
             .collect::<Vec<_>>();
-        let mut user_message_item = UserMessageItem::new(&display_input);
         // Emit full prompt telemetry only for inputs selected for recording.
         turn_context.session_telemetry.user_prompt(&display_input);
+        let mut user_message_item = UserMessageItem {
+            id: metadata
+                .user_item_uuid
+                .unwrap_or_else(|| self.context_ids.next_turn_item_id())
+                .to_string(),
+            client_id,
+            content: display_input,
+        };
         let (mut response_item, user_image_content_indices) =
             Self::response_item_from_user_input_with_image_positions(input);
-        if let Some(uuid) = metadata.response_item_uuid {
-            response_item.set_id(Some(ResponseItemId::for_admitted_user_input(uuid)));
+        if let Some(uuid) = metadata.user_item_uuid {
+            // Realtime already advertised this exact Responses ID in its handoff receipt.
+            let id = if metadata.realtime_handoff_id.is_some() {
+                Some(ResponseItemId::for_admitted_user_input(uuid))
+            } else {
+                self.context_ids.user_input_response_id(uuid)
+            };
+            response_item.set_id(id);
         }
         if metadata.origin == codex_history::UserInputOrigin::Heartbeat
             && let ResponseItem::Message {
@@ -6944,7 +6993,6 @@ impl Session {
         }
         // Existing clients use this accepted input item to identify delegated turns.
         // The realtime receipt adds provenance without changing that live contract.
-        user_message_item.client_id = client_id;
         let turn_item = TurnItem::UserMessage(user_message_item);
         self.emit_turn_item_started(turn_context, &turn_item).await;
         self.emit_turn_item_completed_with_metadata(

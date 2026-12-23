@@ -880,6 +880,9 @@
                 }
               ]
             },
+            "apps_resource_links": {
+              "type": "boolean"
+            },
             "async_compaction": {
               "$ref": "#/definitions/FeatureToml_for_AsyncCompactionConfigToml"
             },
@@ -887,6 +890,9 @@
               "type": "boolean"
             },
             "auth_elicitation": {
+              "type": "boolean"
+            },
+            "backend_first_thread_delete": {
               "type": "boolean"
             },
             "background_paginated_rollout_migration": {
@@ -1378,6 +1384,9 @@
             "prevent_idle_sleep": {
               "type": "boolean"
             },
+            "proactive_audio_history_trimming": {
+              "type": "boolean"
+            },
             "psp": {
               "type": "boolean"
             },
@@ -1556,6 +1565,9 @@
               "type": "boolean"
             },
             "transcript_v2": {
+              "type": "boolean"
+            },
+            "truncate_mcp_arguments": {
               "type": "boolean"
             },
             "tui_app_server": {
@@ -6174,6 +6186,7 @@
               "substitute_line": null,
               "till_backward": null,
               "till_forward": null,
+              "toggle_case": null,
               "undo": null,
               "yank_line": null
             },
@@ -7486,6 +7499,7 @@
             "substitute_line": null,
             "till_backward": null,
             "till_forward": null,
+            "toggle_case": null,
             "undo": null,
             "yank_line": null
           }
@@ -8087,6 +8101,14 @@
             }
           ],
           "description": "Stop before the next character on the current line (`t`)."
+        },
+        "toggle_case": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/KeybindingsSpec"
+            }
+          ],
+          "description": "Toggle the case of the character under the cursor and move right (`~`)."
         },
         "undo": {
           "allOf": [
@@ -8764,6 +8786,9 @@
             }
           ]
         },
+        "apps_resource_links": {
+          "type": "boolean"
+        },
         "async_compaction": {
           "$ref": "#/definitions/FeatureToml_for_AsyncCompactionConfigToml"
         },
@@ -8771,6 +8796,9 @@
           "type": "boolean"
         },
         "auth_elicitation": {
+          "type": "boolean"
+        },
+        "backend_first_thread_delete": {
           "type": "boolean"
         },
         "background_paginated_rollout_migration": {
@@ -9262,6 +9290,9 @@
         "prevent_idle_sleep": {
           "type": "boolean"
         },
+        "proactive_audio_history_trimming": {
+          "type": "boolean"
+        },
         "psp": {
           "type": "boolean"
         },
@@ -9440,6 +9471,9 @@
           "type": "boolean"
         },
         "transcript_v2": {
+          "type": "boolean"
+        },
+        "truncate_mcp_arguments": {
           "type": "boolean"
         },
         "tui_app_server": {
