@@ -1,4 +1,4 @@
-import { LibraryEntry } from "./types";
+import type { LibraryEntry } from "./types.ts";
 
 export const LIBRARY: Record<string, LibraryEntry> = {
   Calm: {
@@ -255,17 +255,18 @@ export const VOICES = [
   "alloy",
   "ash",
   "ballad",
+  "cedar",
   "coral",
   "echo",
-  "fable",
-  "onyx",
-  "nova",
+  "marin",
   "sage",
   "shimmer",
   "verse",
 ];
 
 export const DEFAULT_VOICE = "coral";
+export const MAX_INPUT_LENGTH = 1000;
+export const MAX_PROMPT_LENGTH = 1000;
 
 export const getRandomVoice = (currentVoice: string): string => {
   const availableVoices = VOICES.filter((voice) => voice !== currentVoice);

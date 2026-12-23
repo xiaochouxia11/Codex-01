@@ -1,22 +1,15 @@
 import type { Metadata } from "next";
-import { JetBrains_Mono } from "next/font/google";
-import clsx from "clsx";
+import "@fontsource/jetbrains-mono/400.css";
 import "./globals.css";
-
-const jetBrainsMono = JetBrains_Mono({
-  weight: "400",
-  subsets: [],
-  preload: true,
-});
 
 export const metadata: Metadata = {
   metadataBase: new URL('https://www.openai.fm'),
   title: "OpenAI.fm",
-  description: "An interactive demo for developers to try the new text-to-speech model in the OpenAI API",
+  description: "Try AI-generated voices and speaking styles with the OpenAI Realtime API.",
   authors: [{ name: "OpenAI" }],
   openGraph: {
     title: "OpenAI.fm",
-    description: "An interactive demo for developers to try the new text-to-speech model in the OpenAI API",
+    description: "Try AI-generated voices and speaking styles with the OpenAI Realtime API.",
     images: [
       {
         url: "/og-image.png",
@@ -38,7 +31,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body className={clsx("antialiased", jetBrainsMono.className)}>
+      <body className="antialiased">
         {children}
       </body>
     </html>

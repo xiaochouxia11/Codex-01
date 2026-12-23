@@ -1,64 +1,58 @@
-export const getCodeSnippet = (
-  language: string,
-  { input, prompt, voice }: { input: string; prompt: string; voice: string }
-): string => {
-  switch (language) {
-    case "py":
-      return `import asyncio
+import { readingEvent, type SpeechOptions } from "./realtime.ts";
 
-from openai import AsyncOpenAI
-from openai.helpers import LocalAudioPlayer
+export const languages = {
+  py: "Python",
+  ts: "TypeScript",
+  cs: "C# (.NET)",
+  java: "Java",
+  go: "Go",
+  rb: "Ruby",
+  curl: "cURL",
+} as const;
 
-openai = AsyncOpenAI()
+export type Language = keyof typeof languages;
+export type SnippetSources = Record<Language, { before: string; after: string }>;
 
-input = ""${JSON.stringify(input)}""
+// Shared text can include terminal controls, including the end-of-paste sequence.
+const controls = /[\p{Cc}\p{Bidi_Control}\u2028\u2029\ufeff]/u;
 
-instructions = ""${JSON.stringify(prompt)}""
-
-async def main() -> None:
-
-    async with openai.audio.speech.with_streaming_response.create(
-        model="gpt-4o-mini-tts",
-        voice="${voice}",
-        input=input,
-        instructions=instructions,
-        response_format="pcm",
-    ) as response:
-        await LocalAudioPlayer().play(response)
-
-if __name__ == "__main__":
-    asyncio.run(main())`;
-    case "js":
-      return `import OpenAI from 'openai';
-import { playAudio } from 'openai/helpers/audio';
-
-const openai = new OpenAI();
-
-const input = ${JSON.stringify(input)};
-
-const instructions = ${JSON.stringify(prompt)};
-
-const response = await openai.audio.speech.create({
-  model: 'gpt-4o-mini-tts',
-  voice: '${voice}',
-  input,
-  instructions,
-});
-
-await playAudio(response);
-`;
-    case "curl":
-      return `curl https://api.openai.com/v1/audio/speech \
--H "Authorization: Bearer $OPENAI_API_KEY" \
--H "Content-Type: application/json" \
--d '{
-  "model": "gpt-4o-mini-tts",
-  "voice": "${voice}",
-  "input": ${JSON.stringify(input)},
-  "instructions": ${JSON.stringify(prompt)},
-  "response_format": "wav"
-}' | ffplay -i -`;
-    default:
-      return "";
+export function requestLiteral(language: Language, options: SpeechOptions) {
+  // A shared script can be cut inside a surrogate pair. Replace only lone
+  // surrogates, matching the browser's URLSearchParams conversion.
+  const { voice } = options;
+  const input = options.input.replace(/\p{Surrogate}/gu, "\ufffd");
+  const prompt = options.prompt.replace(/\p{Surrogate}/gu, "\ufffd");
+  if (language === "curl") {
+    return Object.entries({ voice, input, prompt })
+      .map(([name, value]) => {
+        if (controls.test(value)) {
+          return `--data-raw '${new URLSearchParams({ [name]: value })}'`;
+        }
+        return `--data-urlencode '${name}=${value.replaceAll("'", "'\\''")}'`;
+      })
+      .join(" \\\n  ");
   }
-};
+
+  const event = readingEvent({ voice, input, prompt });
+  // Python and Ruby use the SDK's response.create helper, which adds the envelope.
+  const body = language === "py" || language === "rb" ? event.response : event;
+  const json = JSON.stringify(body, null, 2).replace(new RegExp(controls, "gu"), (character) => {
+    // JSON.stringify already escapes newlines inside strings. Keep its formatting.
+    if (character === "\n") return character;
+    return `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`;
+  });
+
+  // Go raw strings cannot contain backticks. Java text blocks process escapes.
+  if (language === "go") return json.replaceAll("`", "\\u0060");
+  if (language === "java") return json.replaceAll("\\", "\\\\");
+  return json;
+}
+
+export function getCodeSnippet(
+  language: Language,
+  options: SpeechOptions,
+  sources: SnippetSources
+) {
+  const { before, after } = sources[language];
+  return before + requestLiteral(language, options) + after;
+}

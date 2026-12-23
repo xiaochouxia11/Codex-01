@@ -1,6 +1,6 @@
 import { useAudioClip } from "@/hooks/useAudioClip";
 import clsx from "clsx";
-import { KeyboardEvent, MouseEvent, ReactNode } from "react";
+import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
 import s from "./Button.module.css";
 
 interface ButtonBaseProps {
@@ -10,7 +10,7 @@ interface ButtonBaseProps {
   selected?: boolean;
   disabled?: boolean;
   block?: boolean;
-  ["aria-label"]?: string;
+  "aria-label"?: string;
 }
 
 type ButtonProps = ButtonBaseProps &
@@ -48,7 +48,8 @@ export const Button = ({
   };
 
   const handleKeydown = (evt: KeyboardEvent) => {
-    if (["Enter", " "].includes(evt.key)) {
+    if (!href && ["Enter", " "].includes(evt.key)) {
+      evt.preventDefault();
       onClick?.(evt as unknown as MouseEvent);
     }
   };
@@ -64,7 +65,8 @@ export const Button = ({
       onClick={disabled ? undefined : handleClick}
       href={href}
       role="button"
-      tabIndex={0}
+      aria-disabled={disabled}
+      tabIndex={disabled ? -1 : 0}
       {...restProps}
     >
       {children}

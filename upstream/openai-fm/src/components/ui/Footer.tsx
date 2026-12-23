@@ -1,10 +1,10 @@
-import React, { ReactNode } from "react";
-import { Docs } from "./Icons";
+import type { ReactNode } from "react";
+import { Docs, Download } from "./Icons";
 import { Button } from "./Button";
 import s from "./Footer.module.css";
 import { CodeCopyButton } from "../CodeCopyButton";
 import PlayButton from "../PlayButton";
-import DownloadButton from "../DownloadButton";
+import { useRecording } from "@/hooks/useRecording";
 import { ShareButton } from "../ShareButton";
 
 export const FooterWrapper = ({ children }: { children: ReactNode }) => {
@@ -17,14 +17,46 @@ export const FooterWrapper = ({ children }: { children: ReactNode }) => {
   );
 };
 
-export const Footer = ({ devMode }: { devMode: boolean }) => {
+interface FooterProps {
+  hosted: boolean;
+  code?: string;
+  shortLinksEnabled: boolean;
+}
+
+export const Footer = ({ hosted, code, shortLinksEnabled }: FooterProps) => {
+  const recording = useRecording(hosted);
+  const downloadLabel = recording.downloading ? "Cancel" : "Download";
   return (
     <FooterWrapper>
+      {recording.error && (
+        <div role="alert" className="mb-2 rounded bg-[#ececec] p-1 text-sm text-center">
+          {recording.error}
+          {recording.limited && (
+            <a className="underline ml-2" href="https://developers.openai.com/api/docs/guides/realtime">
+              Build with the Realtime API
+            </a>
+          )}
+        </div>
+      )}
       <div className="grid grid-cols-3 sm:grid-cols-4 gap-3">
-        {devMode ? <DocsLink /> : <DownloadButton />}
-        {devMode ? <CodeCopyButton /> : <ShareButton />}
+        {code !== undefined ? <DocsLink /> : (
+          <Button
+            color="tertiary"
+            onClick={recording.download}
+            aria-label={recording.downloading ? "Cancel download" : "Download"}
+            disabled={recording.empty}
+          >
+            <Download />
+            <span className="uppercase hidden md:inline pr-3">{downloadLabel}</span>
+          </Button>
+        )}
+        {code !== undefined ? (
+          <CodeCopyButton key={code} code={code} />
+        ) : (
+          <ShareButton shortLinksEnabled={shortLinksEnabled} />
+        )}
         <div className="flex col-span-1 sm:col-span-2">
-          <PlayButton />
+          <PlayButton recording={recording} />
         </div>
       </div>
     </FooterWrapper>
@@ -35,7 +67,8 @@ const DocsLink = () => {
   return (
     <Button
       color="tertiary"
-      href="https://platform.openai.com/docs/guides/text-to-speech"
+      aria-label="Docs"
+      href="https://developers.openai.com/api/docs/guides/realtime"
     >
       <Docs />
 

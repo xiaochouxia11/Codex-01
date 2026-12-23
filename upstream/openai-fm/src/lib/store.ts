@@ -1,21 +1,23 @@
 import { create } from "zustand";
 import { immer } from "zustand/middleware/immer";
-import { LibraryEntry } from "./types";
+import type { Language } from "./codeSnippet.ts";
+import type { LibraryEntry } from "./types.ts";
+import { loadShare } from "./share.ts";
 import {
   DEFAULT_VOICE,
   getLibraryByPrompt,
   getRandomLibrarySet,
-} from "./library";
+} from "./library.ts";
 
 export interface AppState {
   voice: string;
+  previousVoice?: string;
   input: string;
   inputDirty: boolean;
   prompt: string;
-  codeView: string;
+  codeView: Language;
   selectedEntry: LibraryEntry | null;
   librarySet: LibraryEntry[];
-  latestAudioUrl: string | null;
 }
 
 const INITIAL_STATE: AppState = {
@@ -26,7 +28,6 @@ const INITIAL_STATE: AppState = {
   codeView: "py",
   selectedEntry: null,
   librarySet: [],
-  latestAudioUrl: null,
 };
 
 class AppStore {
@@ -40,42 +41,36 @@ class AppStore {
       draft.input = randomSet[0].input;
       draft.prompt = randomSet[0].prompt;
     });
+  }
 
-    if (typeof window === "undefined") {
-      return;
-    }
+  private initialized = false;
+
+  initialize(hosted: boolean) {
+    if (this.initialized) return;
+    this.initialized = true;
+    // Set the default before either fragment or database links can resolve.
+    if (hosted) this.store.setState({ voice: "marin" });
 
     const hash = window.location.hash.slice(1);
     if (!hash) {
       return;
     }
 
-    fetch(`/api/share?hash=${hash}`)
-      .then((res) => {
-        if (!res.ok) {
-          return null;
-        }
-        return res.json();
-      })
+    loadShare(hash)
       .then((data) => {
-        if (data) {
-          this.store.setState((draft) => {
-            draft.input = data.input;
-            draft.prompt = data.prompt;
-            draft.voice = data.voice;
-
-            const maybeSpecificVibe = getLibraryByPrompt(data.prompt);
-            if (maybeSpecificVibe) {
-              const exists = draft.librarySet.find(
-                (lib) => lib.prompt === maybeSpecificVibe.prompt
-              );
-              if (!exists) {
-                draft.librarySet[0] = maybeSpecificVibe;
-                draft.selectedEntry = maybeSpecificVibe;
-              }
-            }
-          });
-        }
+        if (!data) return;
+        this.store.setState((draft) => {
+          draft.input = data.input;
+          draft.prompt = data.prompt;
+          draft.voice = data.voice;
+          draft.previousVoice = data.previousVoice;
+          const vibe = getLibraryByPrompt(data.prompt);
+          draft.selectedEntry = vibe;
+          draft.inputDirty = data.input !== vibe?.input;
+          if (vibe && !draft.librarySet.some((entry) => entry.name === vibe.name)) {
+            draft.librarySet[0] = vibe;
+          }
+        });
       })
       .catch((err) => {
         console.error("Error loading shared params:", err);

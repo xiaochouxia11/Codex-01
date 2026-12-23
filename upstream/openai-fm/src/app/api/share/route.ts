@@ -1,42 +1,53 @@
-import { NextRequest } from "next/server";
-import { sql } from "@vercel/postgres";
-import { MAX_PROMPT_LENGTH, MAX_INPUT_LENGTH } from "../generate/route";
+import { neon } from "@neondatabase/serverless";
+import { hostedEnabled } from "../../../hosted/policy.ts";
+import { sameOrigin } from "../../../hosted/request.ts";
+import { parseSavedSpeechOptions, parseSpeechOptions } from "../../../lib/speechOptions.ts";
+import { readSpeechBody } from "../readSpeechBody.ts";
 
-// Saves shared links to the database
-export async function POST(req: NextRequest) {
+export async function POST(req: Request) {
+  if (hostedEnabled()) {
+    if (!sameOrigin(req)) return new Response(null, { status: 403 });
+    if (req.headers.get("content-type")?.split(";")[0] !== "application/json") {
+      return new Response(null, { status: 415 });
+    }
+  }
+  const data = await readSpeechBody(req)
+    .then((body) => body && JSON.parse(body))
+    .catch(() => null);
+  const options = parseSpeechOptions(data);
+  if (!options) {
+    return new Response("Invalid share parameters", { status: 400 });
+  }
+
+  // The client can share settings in the URL when storage is unavailable.
+  if (!process.env.POSTGRES_URL) return new Response(null, { status: 204 });
+
   try {
-    const { input, prompt, voice } = await req.json();
-    const clippedInput = input.slice(0, MAX_INPUT_LENGTH);
-    const clippedPrompt = prompt.slice(0, MAX_PROMPT_LENGTH);
+    const sql = neon(process.env.POSTGRES_URL);
+    const { input, prompt, voice } = options;
     const id = crypto.randomUUID();
-    await sql`INSERT INTO shares (id, input, prompt, voice) VALUES (${id}, ${
-      clippedInput ?? ""
-    }, ${clippedPrompt ?? ""}, ${voice ?? ""});`;
+    await sql`INSERT INTO shares (id, input, prompt, voice) VALUES (${id}, ${input}, ${prompt}, ${voice});`;
     return Response.json({ id });
-  } catch (err) {
-    console.error("Error storing share params:", err);
-    return new Response("An error ocurred.", { status: 500 });
+  } catch {
+    return new Response("Could not create share", { status: 500 });
   }
 }
 
-export async function GET(req: NextRequest) {
+export async function GET(req: Request) {
+  const hash = new URL(req.url).searchParams.get("hash");
+  if (!process.env.POSTGRES_URL || !hash || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(hash)) {
+    return new Response("Not found", { status: 404 });
+  }
+
   try {
-    const url = new URL(req.url);
-    const hash = url.searchParams.get("hash");
-    if (!hash) {
+    const sql = neon(process.env.POSTGRES_URL);
+    const [row] = await sql`SELECT input, prompt, voice FROM shares WHERE id = ${hash};`;
+    const options = parseSavedSpeechOptions(row);
+    if (!options) {
       return new Response("Not found", { status: 404 });
     }
-    const { rows } = await sql<{
-      input: string;
-      prompt: string;
-      voice: string;
-    }>`SELECT input, prompt, voice FROM shares WHERE id = ${hash};`;
-    if (rows.length === 0) {
-      return new Response("Not found", { status: 404 });
-    }
-    return Response.json(rows[0]);
-  } catch (err) {
-    console.error("Error retrieving share params:", err);
-    return new Response("An error ocurred.", { status: 500 });
+    return Response.json(options);
+  } catch {
+    return new Response("Could not retrieve share", { status: 500 });
   }
 }

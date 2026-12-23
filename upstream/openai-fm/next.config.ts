@@ -4,12 +4,13 @@ const IS_DEV = process.env.NODE_ENV !== "production";
 
 const CSP = [
   "default-src 'self';",
-  "script-src 'self' 'unsafe-eval' 'unsafe-inline' ;",
+  `script-src 'self' 'unsafe-inline'${IS_DEV ? " 'unsafe-eval'" : ""};`,
   "connect-src 'self';",
   "style-src 'self' 'unsafe-inline';",
   "img-src 'self';",
   "media-src 'self' blob:;",
   "object-src 'none';",
+  "base-uri 'self';",
   "frame-ancestors 'none';",
   IS_DEV ? null : "upgrade-insecure-requests;",
 ]
@@ -17,25 +18,13 @@ const CSP = [
   .join(" ");
 
 const nextConfig: NextConfig = {
-  turbopack: {
-    rules: {
-      "*.svg": {
-        loaders: ["@svgr/webpack"],
-        as: "*.js",
-      },
-    },
+  outputFileTracingRoot: import.meta.dirname,
+  outputFileTracingIncludes: {
+    "/api/generate": ["./hosted-presets/*.wav"],
+    "/api/hosted-check": ["./hosted-presets/*.wav"],
   },
+  output: process.env.FM_STANDALONE === "1" ? "standalone" : undefined,
   devIndicators: false,
-
-  // Apply the same SVG transform to the webpack-based production build
-  webpack(config) {
-    config.module.rules.push({
-      test: /\.svg$/i,
-      issuer: /\.[jt]sx?$/,
-      use: ["@svgr/webpack"],
-    });
-    return config;
-  },
   async headers() {
     const headers = [
       {
