@@ -33,9 +33,9 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	watchtools "k8s.io/client-go/tools/watch"
+	"k8s.io/ktesting"
 	kubeapiservertesting "k8s.io/kubernetes/cmd/kube-apiserver/app/testing"
 	"k8s.io/kubernetes/test/integration/framework"
-	"k8s.io/kubernetes/test/utils/ktesting"
 )
 
 func noopNormalization(output []string) []string {
@@ -211,8 +211,7 @@ func TestWatchRestartsIfTimeoutNotReached(t *testing.T) {
 	}
 
 	t.Run("group", func(t *testing.T) {
-		for _, tmptc := range tt {
-			tc := tmptc // we need to copy it for parallel runs
+		for _, tc := range tt {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				c, err := kubernetes.NewForConfig(server.ClientConfig)

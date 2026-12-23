@@ -1,5 +1,3 @@
-//go:build linux && amd64
-
 /*
 Copyright 2022 The Kubernetes Authors.
 
@@ -16,8 +14,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// This test uses etcd that is only fully supported for AMD64 and Linux
-// https://etcd.io/docs/v3.5/op-guide/supported-platform/#support-tiers
+// This test uses etcd that is only fully supported for AMD64 and ARM64 on Linux.
+// We also test on PPC64LE and s390x which are tier 2.
+//
+// If you test on windows / macOS, be aware that we do not have upstream CI for these.
+//
+// https://etcd.io/docs/v3.6/op-guide/supported-platform/#support-tiers
 
 package cleanup
 
@@ -32,19 +34,17 @@ import (
 	"github.com/onsi/ginkgo/v2/reporters"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/ktesting"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/test/e2e/framework"
 	"k8s.io/kubernetes/test/e2e/framework/internal/output"
 	testapiserver "k8s.io/kubernetes/test/utils/apiserver"
-	"k8s.io/kubernetes/test/utils/ktesting"
 )
 
 // The line number of the following code is checked in TestFailureOutput below.
 // Be careful when moving it around or changing the import statements above.
 // Here are some intentionally blank lines that can be removed to compensate
 // for future additional import statements.
-//
-//
 //
 //
 // This must be line #50.
@@ -112,9 +112,11 @@ var _ = ginkgo.Describe("e2e", func() {
 			if tCtx.Logger() != discardLogger {
 				tCtx.Errorf("expected discard logger in context, got %+v", tCtx.Logger())
 			}
-			_, ok := tCtx.Value("GINKGO_SPEC_CONTEXT").(ginkgo.SpecContext)
+			_, ok := tCtx.Value("GINKGO_SPEC_CONTEXT").(interface {
+				AttachProgressReporter(reporter func() string) func()
+			})
 			if !ok {
-				tCtx.Errorf("expected Ginkgo context, got %+v", tCtx.Context)
+				tCtx.Errorf("expected support for AttachProgressReporter, got %+v", tCtx.Context)
 			}
 			if oldCtx.Err() == nil {
 				tCtx.Error("Ginkgo.It context should be canceled but isn't")

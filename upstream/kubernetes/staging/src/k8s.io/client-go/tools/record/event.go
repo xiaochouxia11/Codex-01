@@ -40,7 +40,7 @@ const maxTriesPerEvent = 12
 
 var defaultSleepDuration = 10 * time.Second
 
-const maxQueuedEvents = 1000
+const defaultMaxQueuedEvents = 1000
 
 // EventSink knows how to store events (client.Client implements it.)
 // EventSink must respect the namespace that will be embedded in 'event'.
@@ -176,6 +176,12 @@ func (a *EventRecorderAdapter) Eventf(regarding, _ runtime.Object, eventtype, re
 	a.recorder.Eventf(regarding, eventtype, reason, note, args...)
 }
 
+// AnnotatedEventf is a wrapper around v1 AnnotatedEventf
+func (a *EventRecorderAdapter) AnnotatedEventf(regarding, _ runtime.Object, annotations map[string]string, eventtype, reason, action, note string, args ...interface{}) {
+	//nolint:forbidigo // Legacy usage
+	a.recorder.AnnotatedEventf(regarding, annotations, eventtype, reason, note, args...)
+}
+
 func (a *EventRecorderAdapter) WithLogger(logger klog.Logger) internalevents.EventRecorderLogger {
 	return &EventRecorderAdapter{
 		recorder: a.recorder.WithLogger(logger),
@@ -185,13 +191,14 @@ func (a *EventRecorderAdapter) WithLogger(logger klog.Logger) internalevents.Eve
 // Creates a new event broadcaster.
 func NewBroadcaster(opts ...BroadcasterOption) EventBroadcaster {
 	c := config{
-		sleepDuration: defaultSleepDuration,
+		sleepDuration:   defaultSleepDuration,
+		maxQueuedEvents: defaultMaxQueuedEvents,
 	}
 	for _, opt := range opts {
 		opt(&c)
 	}
 	eventBroadcaster := &eventBroadcasterImpl{
-		Broadcaster:   watch.NewLongQueueBroadcaster(maxQueuedEvents, watch.DropIfChannelFull),
+		Broadcaster:   watch.NewLongQueueBroadcaster(c.maxQueuedEvents, watch.DropIfChannelFull),
 		sleepDuration: c.sleepDuration,
 		options:       c.CorrelatorOptions,
 	}
@@ -253,12 +260,23 @@ func WithSleepDuration(sleepDuration time.Duration) BroadcasterOption {
 	}
 }
 
+// WithMaxQueuedEvents sets the event queue size; new events are dropped when queue is full.
+// If maxQueuedEvents <=0, the option is ignored and defaultMaxQueuedEvents (1000) is used.
+func WithMaxQueuedEvents(maxQueuedEvents int) BroadcasterOption {
+	return func(c *config) {
+		if maxQueuedEvents > 0 {
+			c.maxQueuedEvents = maxQueuedEvents
+		}
+	}
+}
+
 type BroadcasterOption func(*config)
 
 type config struct {
 	CorrelatorOptions
 	context.Context
-	sleepDuration time.Duration
+	sleepDuration   time.Duration
+	maxQueuedEvents int
 }
 
 type eventBroadcasterImpl struct {
@@ -271,7 +289,6 @@ type eventBroadcasterImpl struct {
 
 // StartRecordingToSink starts sending events received from the specified eventBroadcaster to the given sink.
 // The return value can be ignored or used to stop recording, if desired.
-// TODO: make me an object with parameterizable queue length and retry interval
 func (e *eventBroadcasterImpl) StartRecordingToSink(sink EventSink) watch.Interface {
 	eventCorrelator := NewEventCorrelatorWithOptions(e.options)
 	return e.StartEventWatcher(
@@ -292,7 +309,7 @@ func (e *eventBroadcasterImpl) recordToSink(sink EventSink, event *v1.Event, eve
 	event = &eventCopy
 	result, err := eventCorrelator.EventCorrelate(event)
 	if err != nil {
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithContext(e.cancelationCtx, err, "Event correlation failed")
 	}
 	if result.Skip {
 		return
@@ -402,13 +419,16 @@ func (e *eventBroadcasterImpl) StartEventWatcher(eventHandler func(*v1.Event)) w
 		return watch.NewEmptyWatch()
 	}
 	go func() {
-		defer utilruntime.HandleCrash()
+		defer utilruntime.HandleCrashWithContext(e.cancelationCtx)
 		for {
 			select {
 			case <-e.cancelationCtx.Done():
 				watcher.Stop()
 				return
-			case watchEvent := <-watcher.ResultChan():
+			case watchEvent, ok := <-watcher.ResultChan():
+				if !ok {
+					return
+				}
 				event, ok := watchEvent.Object.(*v1.Event)
 				if !ok {
 					// This is all local, so there's no reason this should

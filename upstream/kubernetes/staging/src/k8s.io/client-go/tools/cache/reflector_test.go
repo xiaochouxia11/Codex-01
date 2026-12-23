@@ -60,10 +60,10 @@ import (
 var nevererrc chan error
 
 func TestCloseWatchChannelOnError(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
-	r := NewReflector(&ListWatch{}, &v1.Pod{}, NewStore(MetaNamespaceKeyFunc), 0)
+	logger, ctx := ktesting.NewTestContext(t)
+	r := NewReflector(&ListWatch{}, &v1.Pod{}, NewStore(MetaNamespaceKeyFunc), 0) //nolint:logcheck // Intentionally testing old API here.
 	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bar"}}
-	fw := watch.NewFake()
+	fw := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 	r.listerWatcher = &ListWatch{
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
 			return fw, nil
@@ -86,11 +86,11 @@ func TestCloseWatchChannelOnError(t *testing.T) {
 }
 
 func TestRunUntil(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
+	logger, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancelCause(ctx)
 	store := NewStore(MetaNamespaceKeyFunc)
-	r := NewReflector(&ListWatch{}, &v1.Pod{}, store, 0)
-	fw := watch.NewFake()
+	r := NewReflector(&ListWatch{}, &v1.Pod{}, store, 0) //nolint:logcheck // Intentionally testing old API here.
+	fw := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 	r.listerWatcher = &ListWatch{
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
 			return fw, nil
@@ -133,7 +133,7 @@ func TestRunUntil(t *testing.T) {
 
 func TestReflectorResyncChan(t *testing.T) {
 	s := NewStore(MetaNamespaceKeyFunc)
-	g := NewReflector(&ListWatch{}, &v1.Pod{}, s, time.Millisecond)
+	g := NewReflector(&ListWatch{}, &v1.Pod{}, s, time.Millisecond) //nolint:logcheck // Intentionally testing old API here.
 	a, _ := g.resyncChan()
 	b := time.After(wait.ForeverTestTimeout)
 	select {
@@ -162,7 +162,7 @@ func TestReflectorWatchStoppedBefore(t *testing.T) {
 			return nil, nil
 		},
 	}
-	target := NewReflector(lw, &v1.Pod{}, nil, 0)
+	target := NewReflector(lw, &v1.Pod{}, nil, 0) //nolint:logcheck // Intentionally testing old API here.
 
 	err := target.watch(ctx, nil, nil)
 	require.NoError(t, err)
@@ -171,7 +171,7 @@ func TestReflectorWatchStoppedBefore(t *testing.T) {
 // TestReflectorWatchStoppedAfter ensures that Reflector.watch always stops
 // the watcher when the stop channel is closed.
 func TestReflectorWatchStoppedAfter(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
+	logger, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancelCause(ctx)
 
 	var watchers []*watch.FakeWatcher
@@ -188,12 +188,12 @@ func TestReflectorWatchStoppedAfter(t *testing.T) {
 				cancel(errors.New("10ms timeout reached"))
 			}()
 			// Use a fake watcher that never sends events
-			w := watch.NewFake()
+			w := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 			watchers = append(watchers, w)
 			return w, nil
 		},
 	}
-	target := NewReflector(lw, &v1.Pod{}, nil, 0)
+	target := NewReflector(lw, &v1.Pod{}, nil, 0) //nolint:logcheck // Intentionally testing old API here.
 
 	err := target.watch(ctx, nil, nil)
 	require.NoError(t, err)
@@ -203,7 +203,7 @@ func TestReflectorWatchStoppedAfter(t *testing.T) {
 
 func BenchmarkReflectorResyncChanMany(b *testing.B) {
 	s := NewStore(MetaNamespaceKeyFunc)
-	g := NewReflector(&ListWatch{}, &v1.Pod{}, s, 25*time.Millisecond)
+	g := NewReflector(&ListWatch{}, &v1.Pod{}, s, 25*time.Millisecond) //nolint:logcheck // Intentionally testing old API here.
 	// The improvement to this (calling the timer's Stop() method) makes
 	// this benchmark about 40% faster.
 	for i := 0; i < b.N; i++ {
@@ -218,7 +218,7 @@ func BenchmarkReflectorResyncChanMany(b *testing.B) {
 // ResultChan and Stop are both called once.
 func TestReflectorHandleWatchStoppedBefore(t *testing.T) {
 	s := NewStore(MetaNamespaceKeyFunc)
-	g := NewReflector(&ListWatch{}, &v1.Pod{}, s, 0)
+	g := NewReflector(&ListWatch{}, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 	_, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancelCause(ctx)
 	// Simulate the context being canceled before the watchHandler is called
@@ -235,7 +235,7 @@ func TestReflectorHandleWatchStoppedBefore(t *testing.T) {
 			return resultCh
 		},
 	}
-	err := handleWatch(ctx, time.Now(), fw, s, g.expectedType, g.expectedGVK, g.name, g.typeDescription, g.setLastSyncResourceVersion, g.clock, nevererrc)
+	err := handleWatch(ctx, time.Now(), fw, s, g.expectedType, g.expectedGVK, g.name, g.typeDescription, func(rv string, _ bool) { g.setLastSyncResourceVersion(rv) }, g.clock, nevererrc)
 	require.Equal(t, err, errorStopRequested)
 	// Ensure handleWatch calls ResultChan and Stop
 	assert.Equal(t, []string{"ResultChan", "Stop"}, calls)
@@ -246,7 +246,7 @@ func TestReflectorHandleWatchStoppedBefore(t *testing.T) {
 // ResultChan and Stop are both called once.
 func TestReflectorHandleWatchStoppedAfter(t *testing.T) {
 	s := NewStore(MetaNamespaceKeyFunc)
-	g := NewReflector(&ListWatch{}, &v1.Pod{}, s, 0)
+	g := NewReflector(&ListWatch{}, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 	var calls []string
 	_, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -268,7 +268,7 @@ func TestReflectorHandleWatchStoppedAfter(t *testing.T) {
 			return resultCh
 		},
 	}
-	err := handleWatch(ctx, time.Now(), fw, s, g.expectedType, g.expectedGVK, g.name, g.typeDescription, g.setLastSyncResourceVersion, g.clock, nevererrc)
+	err := handleWatch(ctx, time.Now(), fw, s, g.expectedType, g.expectedGVK, g.name, g.typeDescription, func(rv string, _ bool) { g.setLastSyncResourceVersion(rv) }, g.clock, nevererrc)
 	require.Equal(t, err, errorStopRequested)
 	// Ensure handleWatch calls ResultChan and Stop
 	assert.Equal(t, []string{"ResultChan", "Stop"}, calls)
@@ -279,7 +279,7 @@ func TestReflectorHandleWatchStoppedAfter(t *testing.T) {
 // It also ensures that ResultChan and Stop are both called once.
 func TestReflectorHandleWatchResultChanClosedBefore(t *testing.T) {
 	s := NewStore(MetaNamespaceKeyFunc)
-	g := NewReflector(&ListWatch{}, &v1.Pod{}, s, 0)
+	g := NewReflector(&ListWatch{}, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 	_, ctx := ktesting.NewTestContext(t)
 	var calls []string
 	resultCh := make(chan watch.Event)
@@ -294,7 +294,7 @@ func TestReflectorHandleWatchResultChanClosedBefore(t *testing.T) {
 	}
 	// Simulate the result channel being closed by the producer before handleWatch is called.
 	close(resultCh)
-	err := handleWatch(ctx, time.Now(), fw, s, g.expectedType, g.expectedGVK, g.name, g.typeDescription, g.setLastSyncResourceVersion, g.clock, nevererrc)
+	err := handleWatch(ctx, time.Now(), fw, s, g.expectedType, g.expectedGVK, g.name, g.typeDescription, func(rv string, _ bool) { g.setLastSyncResourceVersion(rv) }, g.clock, nevererrc)
 	require.Equal(t, &VeryShortWatchError{Name: g.name}, err)
 	// Ensure handleWatch calls ResultChan and Stop
 	assert.Equal(t, []string{"ResultChan", "Stop"}, calls)
@@ -305,7 +305,7 @@ func TestReflectorHandleWatchResultChanClosedBefore(t *testing.T) {
 // watching. It also ensures that ResultChan and Stop are both called once.
 func TestReflectorHandleWatchResultChanClosedAfter(t *testing.T) {
 	s := NewStore(MetaNamespaceKeyFunc)
-	g := NewReflector(&ListWatch{}, &v1.Pod{}, s, 0)
+	g := NewReflector(&ListWatch{}, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 	_, ctx := ktesting.NewTestContext(t)
 	var calls []string
 	resultCh := make(chan watch.Event)
@@ -325,7 +325,7 @@ func TestReflectorHandleWatchResultChanClosedAfter(t *testing.T) {
 			return resultCh
 		},
 	}
-	err := handleWatch(ctx, time.Now(), fw, s, g.expectedType, g.expectedGVK, g.name, g.typeDescription, g.setLastSyncResourceVersion, g.clock, nevererrc)
+	err := handleWatch(ctx, time.Now(), fw, s, g.expectedType, g.expectedGVK, g.name, g.typeDescription, func(rv string, _ bool) { g.setLastSyncResourceVersion(rv) }, g.clock, nevererrc)
 	require.Equal(t, &VeryShortWatchError{Name: g.name}, err)
 	// Ensure handleWatch calls ResultChan and Stop
 	assert.Equal(t, []string{"ResultChan", "Stop"}, calls)
@@ -333,18 +333,18 @@ func TestReflectorHandleWatchResultChanClosedAfter(t *testing.T) {
 
 func TestReflectorWatchHandler(t *testing.T) {
 	s := NewStore(MetaNamespaceKeyFunc)
-	g := NewReflector(&ListWatch{}, &v1.Pod{}, s, 0)
+	g := NewReflector(&ListWatch{}, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 	// Wrap setLastSyncResourceVersion so we can tell the watchHandler to stop
 	// watching after all the events have been consumed.
-	_, ctx := ktesting.NewTestContext(t)
+	logger, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancelCause(ctx)
-	setLastSyncResourceVersion := func(rv string) {
+	setLastSyncResourceVersion := func(rv string, _ bool) {
 		g.setLastSyncResourceVersion(rv)
 		if rv == "32" {
 			cancel(errors.New("LastSyncResourceVersion is 32"))
 		}
 	}
-	fw := watch.NewFake()
+	fw := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 	s.Add(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}})
 	s.Add(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bar"}})
 	go func() {
@@ -393,12 +393,12 @@ func TestReflectorWatchHandler(t *testing.T) {
 
 func TestReflectorStopWatch(t *testing.T) {
 	s := NewStore(MetaNamespaceKeyFunc)
-	g := NewReflector(&ListWatch{}, &v1.Pod{}, s, 0)
-	fw := watch.NewFake()
-	_, ctx := ktesting.NewTestContext(t)
+	g := NewReflector(&ListWatch{}, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
+	logger, ctx := ktesting.NewTestContext(t)
+	fw := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 	ctx, cancel := context.WithCancelCause(ctx)
 	cancel(errors.New("don't run"))
-	err := handleWatch(ctx, time.Now(), fw, s, g.expectedType, g.expectedGVK, g.name, g.typeDescription, g.setLastSyncResourceVersion, g.clock, nevererrc)
+	err := handleWatch(ctx, time.Now(), fw, s, g.expectedType, g.expectedGVK, g.name, g.typeDescription, func(rv string, _ bool) { g.setLastSyncResourceVersion(rv) }, g.clock, nevererrc)
 	require.Equal(t, err, errorStopRequested)
 }
 
@@ -541,6 +541,8 @@ func TestReflectorListAndWatch(t *testing.T) {
 			watcherCh := make(chan *watch.FakeWatcher)
 			var listOpts, watchOpts []metav1.ListOptions
 
+			logger, ctx := ktesting.NewTestContext(t)
+
 			// The ListFunc will never be called. So we expect Watch to only be called
 			// with options.ResourceVersion="" to start the WatchList.
 			lw := &ListWatch{
@@ -550,7 +552,7 @@ func TestReflectorListAndWatch(t *testing.T) {
 						return nil, fmt.Errorf("Expected ListerWatcher.Watch to only be called %d times",
 							len(tc.expectedWatchOptions))
 					}
-					w := watch.NewFake()
+					w := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 					// Enqueue for event producer to use
 					go func() { watcherCh <- w }()
 					t.Log("Watcher Started")
@@ -567,12 +569,11 @@ func TestReflectorListAndWatch(t *testing.T) {
 				},
 			}
 			s := NewFIFO(MetaNamespaceKeyFunc)
-			r := NewReflector(lw, &v1.Pod{}, s, 0)
+			r := NewReflector(lw, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 
 			// Start ListAndWatch in the background.
 			// When it returns, it will send an error or nil on the error
 			// channel and close the error channel.
-			_, ctx := ktesting.NewTestContext(t)
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			errCh := make(chan error)
@@ -686,7 +687,7 @@ func TestReflectorListAndWatchWithErrors(t *testing.T) {
 			}
 		}
 		watchRet, watchErr := item.events, item.watchErr
-		_, ctx := ktesting.NewTestContext(t)
+		logger, ctx := ktesting.NewTestContext(t)
 		ctx, cancel := context.WithCancelCause(ctx)
 		lw := toListWatcherWithUnSupportedWatchListSemantics(&ListWatch{
 			WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
@@ -694,7 +695,7 @@ func TestReflectorListAndWatchWithErrors(t *testing.T) {
 					return nil, watchErr
 				}
 				watchErr = fmt.Errorf("second watch")
-				fw := watch.NewFake()
+				fw := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 				go func() {
 					for _, e := range watchRet {
 						fw.Action(e.Type, e.Object)
@@ -713,7 +714,7 @@ func TestReflectorListAndWatchWithErrors(t *testing.T) {
 				return item.list, item.listErr
 			},
 		})
-		r := NewReflector(lw, &v1.Pod{}, s, 0)
+		r := NewReflector(lw, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 		err := r.ListAndWatchWithContext(ctx)
 		if item.listErr != nil && !errors.Is(err, item.listErr) {
 			t.Errorf("unexpected ListAndWatch error: %v", err)
@@ -741,11 +742,18 @@ func TestReflectorListAndWatchInitConnBackoff(t *testing.T) {
 	for _, test := range table {
 		t.Run(fmt.Sprintf("%d connection failures takes at least %d ms", test.numConnFails, 1<<test.numConnFails),
 			func(t *testing.T) {
-				_, ctx := ktesting.NewTestContext(t)
+				logger, ctx := ktesting.NewTestContext(t)
 				ctx, cancel := context.WithCancelCause(ctx)
 				connFails := test.numConnFails
 				fakeClock := testingclock.NewFakeClock(time.Unix(0, 0))
-				bm := wait.NewExponentialBackoffManager(time.Millisecond, maxBackoff, 100*time.Millisecond, 2.0, 1.0, fakeClock)
+				backoff := wait.Backoff{
+					Duration: time.Millisecond,
+					Cap:      maxBackoff,
+					Steps:    1000, // large number to not run out
+					Factor:   2.0,
+					Jitter:   1.0,
+				}
+				delayFn := backoff.DelayWithReset(fakeClock, 100*time.Millisecond)
 				done := make(chan struct{})
 				defer close(done)
 				go func() {
@@ -774,7 +782,7 @@ func TestReflectorListAndWatchInitConnBackoff(t *testing.T) {
 							return nil, syscall.ECONNREFUSED
 						}
 						cancel(errors.New("done"))
-						return watch.NewFake(), nil
+						return watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger}), nil
 					},
 					ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
 						return &v1.PodList{ListMeta: metav1.ListMeta{ResourceVersion: "1"}}, nil
@@ -784,7 +792,7 @@ func TestReflectorListAndWatchInitConnBackoff(t *testing.T) {
 					name:              "test-reflector",
 					listerWatcher:     lw,
 					store:             NewFIFO(MetaNamespaceKeyFunc),
-					backoffManager:    bm,
+					delayHandler:      delayFn,
 					clock:             fakeClock,
 					watchErrorHandler: WatchErrorHandlerWithContext(DefaultWatchErrorHandler),
 				}
@@ -804,37 +812,112 @@ func TestReflectorListAndWatchInitConnBackoff(t *testing.T) {
 	}
 }
 
-type fakeBackoff struct {
-	clock clock.Clock
+func TestNewReflectorWithCustomBackoff(t *testing.T) {
+	testCases := []struct {
+		name          string
+		backoff       *wait.Backoff
+		numConnFails  int
+		expLowerBound time.Duration
+		expUpperBound time.Duration
+	}{
+		{
+			// Default backoff uses jitter so timing is non-deterministic
+			// Just verify it completes without error
+			name:          "default backoff",
+			backoff:       nil,
+			numConnFails:  2,
+			expLowerBound: 0,
+			expUpperBound: 10 * time.Second,
+		},
+		{
+			// Custom backoff: 10ms initial, 2x factor, no jitter, 100ms cap
+			// After 5 failures: 10 + 20 + 40 + 80 + 100 = 250ms
+			name: "custom backoff",
+			backoff: &wait.Backoff{
+				Duration: 10 * time.Millisecond,
+				Factor:   2.0,
+				Jitter:   0,
+				Steps:    100,
+				Cap:      100 * time.Millisecond,
+			},
+			numConnFails:  5,
+			expLowerBound: 250 * time.Millisecond,
+			expUpperBound: 300 * time.Millisecond,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancelCause(ctx)
+			connFails := tc.numConnFails
+
+			lw := &ListWatch{
+				ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
+					return &v1.PodList{ListMeta: metav1.ListMeta{ResourceVersion: "1"}}, nil
+				},
+				WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+					if connFails > 0 {
+						connFails--
+						return nil, syscall.ECONNREFUSED
+					}
+					cancel(errors.New("done"))
+					return watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger}), nil
+				},
+			}
+
+			opts := ReflectorOptions{
+				Backoff: tc.backoff,
+			}
+			r := NewReflectorWithOptions(lw, &v1.Pod{}, NewStore(MetaNamespaceKeyFunc), opts)
+
+			start := time.Now()
+			err := r.ListAndWatchWithContext(ctx)
+			elapsed := time.Since(start)
+
+			if err != nil {
+				t.Errorf("unexpected error %v", err)
+			}
+			if elapsed < tc.expLowerBound {
+				t.Errorf("expected lower bound %v, got %v", tc.expLowerBound, elapsed)
+			}
+			if elapsed > tc.expUpperBound {
+				t.Errorf("expected upper bound %v, got %v", tc.expUpperBound, elapsed)
+			}
+		})
+	}
+}
+
+type fakeDelayFunc struct {
 	calls int
 }
 
-func (f *fakeBackoff) Backoff() clock.Timer {
+func (f *fakeDelayFunc) delayFunc() time.Duration {
 	f.calls++
-	return f.clock.NewTimer(time.Duration(0))
+	return 0
 }
 
 func TestBackoffOnTooManyRequests(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
+	logger, ctx := ktesting.NewTestContext(t)
 	err := apierrors.NewTooManyRequests("too many requests", 1)
 	clock := &clock.RealClock{}
-	bm := &fakeBackoff{clock: clock}
+	fd := &fakeDelayFunc{}
 
 	lw := &ListWatch{
 		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
 			return &v1.PodList{ListMeta: metav1.ListMeta{ResourceVersion: "1"}}, nil
 		},
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
-			switch bm.calls {
+			switch fd.calls {
 			case 0:
 				return nil, err
 			case 1:
-				w := watch.NewFakeWithChanSize(1, false)
+				w := watch.NewFakeWithOptions(watch.FakeOptions{ChannelSize: 1, Logger: &logger})
 				status := err.Status()
 				w.Error(&status)
 				return w, nil
 			default:
-				w := watch.NewFake()
+				w := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 				w.Stop()
 				return w, nil
 			}
@@ -845,7 +928,7 @@ func TestBackoffOnTooManyRequests(t *testing.T) {
 		name:              "test-reflector",
 		listerWatcher:     lw,
 		store:             NewFIFO(MetaNamespaceKeyFunc),
-		backoffManager:    bm,
+		delayHandler:      fd.delayFunc,
 		clock:             clock,
 		watchErrorHandler: WatchErrorHandlerWithContext(DefaultWatchErrorHandler),
 	}
@@ -855,15 +938,16 @@ func TestBackoffOnTooManyRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	close(stopCh)
-	if bm.calls != 2 {
-		t.Errorf("unexpected watch backoff calls: %d", bm.calls)
+	if fd.calls != 2 {
+		t.Errorf("unexpected watch backoff calls: %d", fd.calls)
 	}
 }
 
 func TestNoRelistOnTooManyRequests(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
 	err := apierrors.NewTooManyRequests("too many requests", 1)
 	clock := &clock.RealClock{}
-	bm := &fakeBackoff{clock: clock}
+	fd := &fakeDelayFunc{}
 	listCalls, watchCalls := 0, 0
 
 	lw := &ListWatch{
@@ -876,7 +960,7 @@ func TestNoRelistOnTooManyRequests(t *testing.T) {
 			if watchCalls < 5 {
 				return nil, err
 			}
-			w := watch.NewFake()
+			w := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 			w.Stop()
 			return w, nil
 		},
@@ -886,12 +970,11 @@ func TestNoRelistOnTooManyRequests(t *testing.T) {
 		name:              "test-reflector",
 		listerWatcher:     lw,
 		store:             NewFIFO(MetaNamespaceKeyFunc),
-		backoffManager:    bm,
+		delayHandler:      fd.delayFunc,
 		clock:             clock,
 		watchErrorHandler: WatchErrorHandlerWithContext(DefaultWatchErrorHandler),
 	}
 
-	_, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancelCause(ctx)
 	if err := r.ListAndWatchWithContext(ctx); err != nil {
 		t.Fatal(err)
@@ -931,9 +1014,10 @@ func TestRetryInternalError(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
+		logger, _ := ktesting.NewTestContext(t)
 		err := apierrors.NewInternalError(fmt.Errorf("etcdserver: no leader"))
 		fakeClock := testingclock.NewFakeClock(time.Now())
-		bm := &fakeBackoff{clock: fakeClock}
+		fd := &fakeDelayFunc{}
 
 		counter := 0
 
@@ -950,7 +1034,7 @@ func TestRetryInternalError(t *testing.T) {
 				}
 
 				fakeClock.Step(time.Second)
-				w := watch.NewFakeWithChanSize(1, false)
+				w := watch.NewFakeWithOptions(watch.FakeOptions{ChannelSize: 1, Logger: &logger})
 				status := err.Status()
 				w.Error(&status)
 				return w, nil
@@ -961,7 +1045,7 @@ func TestRetryInternalError(t *testing.T) {
 			name:              "test-reflector",
 			listerWatcher:     lw,
 			store:             NewFIFO(MetaNamespaceKeyFunc),
-			backoffManager:    bm,
+			delayHandler:      fd.delayFunc,
 			clock:             fakeClock,
 			watchErrorHandler: WatchErrorHandlerWithContext(DefaultWatchErrorHandler),
 		}
@@ -981,7 +1065,7 @@ func TestRetryInternalError(t *testing.T) {
 
 func TestReflectorResync(t *testing.T) {
 	iteration := 0
-	_, ctx := ktesting.NewTestContext(t)
+	logger, ctx := ktesting.NewTestContext(t)
 	rerr := errors.New("expected resync reached")
 	s := &FakeCustomStore{
 		ResyncFunc: func() error {
@@ -995,7 +1079,7 @@ func TestReflectorResync(t *testing.T) {
 
 	lw := toListWatcherWithUnSupportedWatchListSemantics(&ListWatch{
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
-			fw := watch.NewFake()
+			fw := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 			return fw, nil
 		},
 		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
@@ -1003,7 +1087,7 @@ func TestReflectorResync(t *testing.T) {
 		},
 	})
 	resyncPeriod := 1 * time.Millisecond
-	r := NewReflector(lw, &v1.Pod{}, s, resyncPeriod)
+	r := NewReflector(lw, &v1.Pod{}, s, resyncPeriod) //nolint:logcheck // Intentionally testing old API here.
 	if err := r.ListAndWatchWithContext(ctx); err != nil {
 		// error from Resync is not propaged up to here.
 		t.Errorf("expected error %v", err)
@@ -1014,7 +1098,7 @@ func TestReflectorResync(t *testing.T) {
 }
 
 func TestReflectorWatchListPageSize(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
+	logger, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancelCause(ctx)
 	s := NewStore(MetaNamespaceKeyFunc)
 
@@ -1022,7 +1106,7 @@ func TestReflectorWatchListPageSize(t *testing.T) {
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
 			// Stop once the reflector begins watching since we're only interested in the list.
 			cancel(errors.New("done"))
-			fw := watch.NewFake()
+			fw := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 			return fw, nil
 		},
 		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
@@ -1046,7 +1130,7 @@ func TestReflectorWatchListPageSize(t *testing.T) {
 			return nil, nil
 		},
 	})
-	r := NewReflector(lw, &v1.Pod{}, s, 0)
+	r := NewReflector(lw, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 	// Set resource version to test pagination also for not consistent reads.
 	r.setLastSyncResourceVersion("10")
 	// Set the reflector to paginate the list request in 4 item chunks.
@@ -1060,7 +1144,7 @@ func TestReflectorWatchListPageSize(t *testing.T) {
 }
 
 func TestReflectorNotPaginatingNotConsistentReads(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
+	logger, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancelCause(ctx)
 	s := NewStore(MetaNamespaceKeyFunc)
 
@@ -1068,7 +1152,7 @@ func TestReflectorNotPaginatingNotConsistentReads(t *testing.T) {
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
 			// Stop once the reflector begins watching since we're only interested in the list.
 			cancel(errors.New("done"))
-			fw := watch.NewFake()
+			fw := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 			return fw, nil
 		},
 		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
@@ -1085,7 +1169,7 @@ func TestReflectorNotPaginatingNotConsistentReads(t *testing.T) {
 			return &v1.PodList{ListMeta: metav1.ListMeta{ResourceVersion: "10"}, Items: pods}, nil
 		},
 	})
-	r := NewReflector(lw, &v1.Pod{}, s, 0)
+	r := NewReflector(lw, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 	r.setLastSyncResourceVersion("10")
 	require.NoError(t, r.ListAndWatchWithContext(ctx))
 
@@ -1096,7 +1180,7 @@ func TestReflectorNotPaginatingNotConsistentReads(t *testing.T) {
 }
 
 func TestReflectorPaginatingNonConsistentReadsIfWatchCacheDisabled(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
+	logger, ctx := ktesting.NewTestContext(t)
 	var cancel func(error)
 	s := NewStore(MetaNamespaceKeyFunc)
 
@@ -1104,7 +1188,7 @@ func TestReflectorPaginatingNonConsistentReadsIfWatchCacheDisabled(t *testing.T)
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
 			// Stop once the reflector begins watching since we're only interested in the list.
 			cancel(errors.New("done"))
-			fw := watch.NewFake()
+			fw := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 			return fw, nil
 		},
 		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
@@ -1129,7 +1213,7 @@ func TestReflectorPaginatingNonConsistentReadsIfWatchCacheDisabled(t *testing.T)
 			return nil, nil
 		},
 	})
-	r := NewReflector(lw, &v1.Pod{}, s, 0)
+	r := NewReflector(lw, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 
 	// Initial list should initialize paginatedResult in the reflector.
 	var cancelCtx context.Context
@@ -1152,7 +1236,7 @@ func TestReflectorPaginatingNonConsistentReadsIfWatchCacheDisabled(t *testing.T)
 // it in relist requests to prevent the reflector from traveling back in time if the relist is to a api-server or
 // etcd that is partitioned and serving older data than the reflector has already processed.
 func TestReflectorResyncWithResourceVersion(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
+	logger, ctx := ktesting.NewTestContext(t)
 	cancelCtx, cancel := context.WithCancelCause(ctx)
 	s := NewStore(MetaNamespaceKeyFunc)
 	listCallRVs := []string{}
@@ -1161,7 +1245,7 @@ func TestReflectorResyncWithResourceVersion(t *testing.T) {
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
 			// Stop once the reflector begins watching since we're only interested in the list.
 			cancel(errors.New("done"))
-			fw := watch.NewFake()
+			fw := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 			return fw, nil
 		},
 		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
@@ -1181,7 +1265,7 @@ func TestReflectorResyncWithResourceVersion(t *testing.T) {
 			return nil, nil
 		},
 	})
-	r := NewReflector(lw, &v1.Pod{}, s, 0)
+	r := NewReflector(lw, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 
 	// Initial list should use RV=0
 	require.NoError(t, r.ListAndWatchWithContext(cancelCtx))
@@ -1212,7 +1296,7 @@ func TestReflectorResyncWithResourceVersion(t *testing.T) {
 // (In kubernetes 1.17, or when the watch cache is enabled, the List will instead return the list that is no older than
 // the requested ResourceVersion).
 func TestReflectorExpiredExactResourceVersion(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
+	logger, ctx := ktesting.NewTestContext(t)
 	var cancelCtx context.Context
 	var cancel func(error)
 	s := NewStore(MetaNamespaceKeyFunc)
@@ -1222,7 +1306,7 @@ func TestReflectorExpiredExactResourceVersion(t *testing.T) {
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
 			// Stop once the reflector begins watching since we're only interested in the list.
 			cancel(errors.New("done"))
-			fw := watch.NewFake()
+			fw := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 			return fw, nil
 		},
 		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
@@ -1245,7 +1329,7 @@ func TestReflectorExpiredExactResourceVersion(t *testing.T) {
 			return nil, nil
 		},
 	})
-	r := NewReflector(lw, &v1.Pod{}, s, 0)
+	r := NewReflector(lw, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 
 	// Initial list should use RV=0
 	cancelCtx, cancel = context.WithCancelCause(ctx)
@@ -1272,7 +1356,7 @@ func TestReflectorExpiredExactResourceVersion(t *testing.T) {
 }
 
 func TestReflectorFullListIfExpired(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
+	logger, ctx := ktesting.NewTestContext(t)
 	var cancelCtx context.Context
 	var cancel func(error)
 	s := NewStore(MetaNamespaceKeyFunc)
@@ -1282,7 +1366,7 @@ func TestReflectorFullListIfExpired(t *testing.T) {
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
 			// Stop once the reflector begins watching since we're only interested in the list.
 			cancel(errors.New("done"))
-			fw := watch.NewFake()
+			fw := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 			return fw, nil
 		},
 		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
@@ -1314,7 +1398,7 @@ func TestReflectorFullListIfExpired(t *testing.T) {
 			}
 		},
 	})
-	r := NewReflector(lw, &v1.Pod{}, s, 0)
+	r := NewReflector(lw, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 	r.WatchListPageSize = 4
 
 	// Initial list should use RV=0
@@ -1346,7 +1430,7 @@ func TestReflectorFullListIfExpired(t *testing.T) {
 }
 
 func TestReflectorFullListIfTooLarge(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
+	logger, ctx := ktesting.NewTestContext(t)
 	var cancelCtx context.Context
 	var cancel func(error)
 	s := NewStore(MetaNamespaceKeyFunc)
@@ -1357,7 +1441,7 @@ func TestReflectorFullListIfTooLarge(t *testing.T) {
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
 			// Stop once the reflector begins watching since we're only interested in the list.
 			cancel(errors.New("done"))
-			fw := watch.NewFake()
+			fw := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 			return fw, nil
 		},
 		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
@@ -1391,7 +1475,7 @@ func TestReflectorFullListIfTooLarge(t *testing.T) {
 			}
 		},
 	})
-	r := NewReflector(lw, &v1.Pod{}, s, 0)
+	r := NewReflector(lw, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 
 	// Initial list should use RV=0
 	cancelCtx, cancel = context.WithCancelCause(ctx)
@@ -1522,7 +1606,7 @@ func TestWatchTimeout(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, ctx := ktesting.NewTestContext(t)
+			logger, ctx := ktesting.NewTestContext(t)
 			ctx, cancel := context.WithCancelCause(ctx)
 			s := NewStore(MetaNamespaceKeyFunc)
 			var gotTimeoutSeconds int64
@@ -1538,7 +1622,7 @@ func TestWatchTimeout(t *testing.T) {
 
 					// Stop once the reflector begins watching since we're only interested in the list.
 					cancel(errors.New("done"))
-					return watch.NewFake(), nil
+					return watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger}), nil
 				},
 			}
 
@@ -1579,9 +1663,9 @@ func newStoreWithRV() *storeWithRV {
 func TestReflectorResourceVersionUpdate(t *testing.T) {
 	s := newStoreWithRV()
 
-	_, ctx := ktesting.NewTestContext(t)
+	logger, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancelCause(ctx)
-	fw := watch.NewFake()
+	fw := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 
 	lw := toListWatcherWithUnSupportedWatchListSemantics(&ListWatch{
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
@@ -1591,7 +1675,7 @@ func TestReflectorResourceVersionUpdate(t *testing.T) {
 			return &v1.PodList{ListMeta: metav1.ListMeta{ResourceVersion: "10"}}, nil
 		},
 	})
-	r := NewReflector(lw, &v1.Pod{}, s, 0)
+	r := NewReflector(lw, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 
 	makePod := func(rv string) *v1.Pod {
 		return &v1.Pod{ObjectMeta: metav1.ObjectMeta{ResourceVersion: rv}}
@@ -1858,7 +1942,7 @@ func TestReflectorListExtract(t *testing.T) {
 	})
 
 	lw := newPageTestLW(5)
-	reflector := NewReflector(lw, &v1.Pod{}, store, 0)
+	reflector := NewReflector(lw, &v1.Pod{}, store, 0) //nolint:logcheck // Intentionally testing old API here.
 	reflector.WatchListPageSize = fakeItemsNum
 
 	// execute list to fill store
@@ -1925,6 +2009,7 @@ func TestReflectorListExtract(t *testing.T) {
 }
 
 func TestReflectorReplacesStoreOnUnsafeDelete(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
 	mkPod := func(id string, rv string) *v1.Pod {
 		return &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: id, ResourceVersion: rv}}
 	}
@@ -2001,7 +2086,7 @@ func TestReflectorReplacesStoreOnUnsafeDelete(t *testing.T) {
 	var once sync.Once
 	lw := toListWatcherWithUnSupportedWatchListSemantics(&ListWatch{
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
-			fw := watch.NewFake()
+			fw := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 			go func() {
 				once.Do(func() {
 					for _, e := range events {
@@ -2021,7 +2106,7 @@ func TestReflectorReplacesStoreOnUnsafeDelete(t *testing.T) {
 		},
 	})
 
-	r := NewReflector(lw, &v1.Pod{}, store, 0)
+	r := NewReflector(lw, &v1.Pod{}, store, 0) //nolint:logcheck // Intentionally testing old API here.
 	doneCh, stopCh := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(doneCh)
@@ -2065,7 +2150,7 @@ func TestReflectorRespectStoreTransformer(t *testing.T) {
 	}{
 		"real-fifo": {
 			storeBuilder: func(counter *atomic.Int32) ReflectorStore {
-				return NewRealFIFO(MetaNamespaceKeyFunc, NewStore(MetaNamespaceKeyFunc), func(i interface{}) (interface{}, error) {
+				return NewRealFIFO(MetaNamespaceKeyFunc, NewStore(MetaNamespaceKeyFunc), func(i interface{}) (interface{}, error) { //nolint:logcheck // Intentionally testing old API here.
 					counter.Add(1)
 					cast := i.(*v1.Pod)
 					cast.Spec.Hostname = "transformed"
@@ -2104,6 +2189,7 @@ func TestReflectorRespectStoreTransformer(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
 			mkPod := func(id string, rv string) *v1.Pod {
 				return &v1.Pod{
 					ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: id, ResourceVersion: rv},
@@ -2138,7 +2224,7 @@ func TestReflectorRespectStoreTransformer(t *testing.T) {
 			var once sync.Once
 			lw := &ListWatch{
 				WatchFunc: func(metav1.ListOptions) (watch.Interface, error) {
-					fw := watch.NewFake()
+					fw := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
 					go func() {
 						once.Do(func() {
 							for _, e := range events {
@@ -2155,7 +2241,7 @@ func TestReflectorRespectStoreTransformer(t *testing.T) {
 			}
 
 			clientfeaturestesting.SetFeatureDuringTest(t, clientfeatures.WatchListClient, true)
-			r := NewReflector(lw, &v1.Pod{}, s, 0)
+			r := NewReflector(lw, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 			ctx, cancel := context.WithCancel(context.Background())
 			doneCh := make(chan struct{})
 			go func() {
@@ -2383,7 +2469,7 @@ func BenchmarkReflectorList(b *testing.B) {
 			_, ctx := ktesting.NewTestContext(b)
 
 			sample := tc.sample()
-			reflector := NewReflector(newPageTestLW(pageNum), &sample, store, 0)
+			reflector := NewReflector(newPageTestLW(pageNum), &sample, store, 0) //nolint:logcheck // Intentionally testing old API here.
 			reflector.WatchListPageSize = fakeItemsNum
 
 			b.ResetTimer()

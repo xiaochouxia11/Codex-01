@@ -18,21 +18,19 @@ package util
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
-	genericfeatures "k8s.io/apiserver/pkg/features"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	authorizationapi "k8s.io/kubernetes/pkg/apis/authorization"
 )
 
@@ -107,10 +105,9 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 		spec authorizationapi.SubjectAccessReviewSpec
 	}
 	tests := []struct {
-		name                        string
-		args                        args
-		want                        authorizer.AttributesRecord
-		enableAuthorizationSelector bool
+		name string
+		args args
+		want authorizer.AttributesRecord
 	}{
 		{
 			name: "nonresource",
@@ -192,23 +189,6 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 			},
 		},
 		{
-			name: "field: ignore when featuregate off",
-			args: args{
-				spec: authorizationapi.SubjectAccessReviewSpec{
-					ResourceAttributes: &authorizationapi.ResourceAttributes{
-						FieldSelector: &authorizationapi.FieldSelectorAttributes{
-							RawSelector: "foo=bar",
-						},
-					},
-				},
-			},
-			want: authorizer.AttributesRecord{
-				User:            &user.DefaultInfo{},
-				ResourceRequest: true,
-				APIVersion:      "*",
-			},
-		},
-		{
 			name: "field: raw selector",
 			args: args{
 				spec: authorizationapi.SubjectAccessReviewSpec{
@@ -227,7 +207,6 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 					{Operator: "=", Field: "foo", Value: "bar"},
 				},
 			},
-			enableAuthorizationSelector: true,
 		},
 		{
 			name: "field: raw selector error",
@@ -246,7 +225,6 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 				APIVersion:              "*",
 				FieldSelectorParsingErr: errors.New("invalid selector: '&foo'; can't understand '&foo'"),
 			},
-			enableAuthorizationSelector: true,
 		},
 		{
 			name: "field: requirements",
@@ -279,7 +257,6 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 					{Operator: "!=", Field: "two", Value: "banana"},
 				},
 			},
-			enableAuthorizationSelector: true,
 		},
 		{
 			name: "field: requirements too many values",
@@ -304,7 +281,6 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 				APIVersion:              "*",
 				FieldSelectorParsingErr: utilerrors.NewAggregate([]error{errors.New("fieldSelectors do not yet support multiple values")}),
 			},
-			enableAuthorizationSelector: true,
 		},
 		{
 			name: "field: requirements missing in value",
@@ -329,7 +305,6 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 				APIVersion:              "*",
 				FieldSelectorParsingErr: utilerrors.NewAggregate([]error{errors.New("fieldSelectors in must have one value")}),
 			},
-			enableAuthorizationSelector: true,
 		},
 		{
 			name: "field: requirements missing notin value",
@@ -354,7 +329,6 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 				APIVersion:              "*",
 				FieldSelectorParsingErr: utilerrors.NewAggregate([]error{errors.New("fieldSelectors not in must have one value")}),
 			},
-			enableAuthorizationSelector: true,
 		},
 		{
 			name: "field: requirements exists",
@@ -379,7 +353,6 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 				APIVersion:              "*",
 				FieldSelectorParsingErr: utilerrors.NewAggregate([]error{errors.New("fieldSelectors do not yet support Exists")}),
 			},
-			enableAuthorizationSelector: true,
 		},
 		{
 			name: "field: requirements DoesNotExist",
@@ -404,7 +377,6 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 				APIVersion:              "*",
 				FieldSelectorParsingErr: utilerrors.NewAggregate([]error{errors.New("fieldSelectors do not yet support DoesNotExist")}),
 			},
-			enableAuthorizationSelector: true,
 		},
 		{
 			name: "field: requirements bad operator",
@@ -429,26 +401,8 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 				APIVersion:              "*",
 				FieldSelectorParsingErr: utilerrors.NewAggregate([]error{errors.New("\"bad\" is not a valid field selector operator")}),
 			},
-			enableAuthorizationSelector: true,
 		},
 
-		{
-			name: "label: ignore when featuregate off",
-			args: args{
-				spec: authorizationapi.SubjectAccessReviewSpec{
-					ResourceAttributes: &authorizationapi.ResourceAttributes{
-						LabelSelector: &authorizationapi.LabelSelectorAttributes{
-							RawSelector: "foo=bar",
-						},
-					},
-				},
-			},
-			want: authorizer.AttributesRecord{
-				User:            &user.DefaultInfo{},
-				ResourceRequest: true,
-				APIVersion:      "*",
-			},
-		},
 		{
 			name: "label: raw selector",
 			args: args{
@@ -468,7 +422,6 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 					mustRequirement("foo", "=", []string{"bar"}),
 				},
 			},
-			enableAuthorizationSelector: true,
 		},
 		{
 			name: "label: raw selector error",
@@ -487,7 +440,6 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 				APIVersion:              "*",
 				LabelSelectorParsingErr: errors.New("unable to parse requirement: <nil>: Invalid value: \"&foo\": name part must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyName',  or 'my.name',  or '123-abc', regex used for validation is '([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]')"),
 			},
-			enableAuthorizationSelector: true,
 		},
 		{
 			name: "label: requirements",
@@ -520,7 +472,6 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 					mustRequirement("two", "notin", []string{"banana"}),
 				},
 			},
-			enableAuthorizationSelector: true,
 		},
 		{
 			name: "label: requirements multiple values",
@@ -553,7 +504,6 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 					mustRequirement("two", "notin", []string{"carrot", "donut"}),
 				},
 			},
-			enableAuthorizationSelector: true,
 		},
 		{
 			name: "label: requirements exists",
@@ -580,7 +530,6 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 					mustRequirement("one", "exists", nil),
 				},
 			},
-			enableAuthorizationSelector: true,
 		},
 		{
 			name: "label: requirements DoesNotExist",
@@ -607,7 +556,6 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 					mustRequirement("one", "!", nil),
 				},
 			},
-			enableAuthorizationSelector: true,
 		},
 		{
 			name: "label: requirements bad operator",
@@ -632,21 +580,229 @@ func TestAuthorizationAttributesFrom(t *testing.T) {
 				APIVersion:              "*",
 				LabelSelectorParsingErr: utilerrors.NewAggregate([]error{errors.New("\"bad\" is not a valid label selector operator")}),
 			},
-			enableAuthorizationSelector: true,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if !tt.enableAuthorizationSelector {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.33"))
-				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, genericfeatures.AuthorizeWithSelectors, false)
-			}
-
 			if got := AuthorizationAttributesFrom(tt.args.spec); !reflect.DeepEqual(got, tt.want) {
 				if got.LabelSelectorParsingErr != nil {
 					t.Logf("labelSelectorErr=%q", got.LabelSelectorParsingErr)
 				}
 				t.Errorf("AuthorizationAttributesFrom(), got:\n%#v\nwant:\n%#v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestConditionsAwareDecisionToSARStatus verifies the decision→status transform.
+// The function has no branching by feature gate or client options; those live in the
+// REST handlers. It simply maps the six leaf/composite decision shapes to their
+// SubjectAccessReviewStatus counterparts.
+func TestConditionsAwareDecisionToSARStatus(t *testing.T) {
+	// makeCondAllowDecision returns a ConditionsMap decision with a single Allow condition.
+	// The condition's effect is expressed by which slice it is placed into (deny/nop/allow) of
+	// ConditionsAwareDecisionConditionsMap, since GenericCondition does not carry an Effect field.
+	makeCondAllowDecision := func() authorizer.ConditionsAwareDecision {
+		return authorizer.ConditionsAwareDecisionConditionsMap(
+			nil, nil,
+			[]authorizer.Condition{authorizer.GenericCondition{ID: "example.com/cond1", Condition: "object.metadata.name == 'foo'", Type: "example.com/cel", Description: "allow foo"}},
+		)
+	}
+	makeCondDenyDecision := func() authorizer.ConditionsAwareDecision {
+		return authorizer.ConditionsAwareDecisionConditionsMap(
+			[]authorizer.Condition{authorizer.GenericCondition{ID: "example.com/cond1", Condition: "object.metadata.name == 'foo'", Type: "example.com/cel", Description: "deny foo"}},
+			nil, nil,
+		)
+	}
+
+	// unionOf builds a Union ConditionsAwareDecision from the given named sub-decisions,
+	// using the ConditionsAwareDecisionUnion builder. Each sub-decision carries an authorizer
+	// name that is preserved by ToDecision and later surfaced in the serialized output.
+	type namedSub struct {
+		name string
+		d    authorizer.ConditionsAwareDecision
+	}
+	unionOf := func(subs ...namedSub) authorizer.ConditionsAwareDecision {
+		var u authorizer.ConditionsAwareDecisionUnion
+		for _, s := range subs {
+			u.Add(s.name, s.d)
+		}
+		return u.ToDecision()
+	}
+
+	tests := []struct {
+		name     string
+		decision authorizer.ConditionsAwareDecision
+		want     authorizationapi.SubjectAccessReviewStatus
+	}{
+		{
+			name:     "unconditional allow with evaluation error",
+			decision: authorizer.ConditionsAwareDecisionAllow("RBAC: allowed", fmt.Errorf("partial error")),
+			want: authorizationapi.SubjectAccessReviewStatus{
+				Allowed:         true,
+				Reason:          "RBAC: allowed",
+				EvaluationError: "partial error",
+			},
+		},
+		{
+			name:     "unconditional deny",
+			decision: authorizer.ConditionsAwareDecisionDeny("Node: denied", nil),
+			want: authorizationapi.SubjectAccessReviewStatus{
+				Denied: true,
+				Reason: "Node: denied",
+			},
+		},
+		{
+			name:     "no opinion",
+			decision: authorizer.ConditionsAwareDecisionNoOpinion("no rules matched", nil),
+			want: authorizationapi.SubjectAccessReviewStatus{
+				Reason: "no rules matched",
+			},
+		},
+		{
+			name:     "conditional allow serializes to ConditionsMap in ConditionalDecision",
+			decision: makeCondAllowDecision(),
+			want: authorizationapi.SubjectAccessReviewStatus{
+				ConditionalDecision: &authorizationapi.ConditionsAwareDecision{
+					Type: authorizationapi.ConditionsAwareDecisionTypeConditionsMap,
+					ConditionsMap: &authorizationapi.ConditionsMap{
+						DenyConditions:      []authorizationapi.Condition{},
+						NoOpinionConditions: []authorizationapi.Condition{},
+						AllowConditions: []authorizationapi.Condition{
+							{
+								ID:          "example.com/cond1",
+								Condition:   "object.metadata.name == 'foo'",
+								Type:        "example.com/cel",
+								Description: "allow foo",
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name:     "conditional deny serializes to ConditionsMap in ConditionalDecision",
+			decision: makeCondDenyDecision(),
+			want: authorizationapi.SubjectAccessReviewStatus{
+				ConditionalDecision: &authorizationapi.ConditionsAwareDecision{
+					Type: authorizationapi.ConditionsAwareDecisionTypeConditionsMap,
+					ConditionsMap: &authorizationapi.ConditionsMap{
+						DenyConditions: []authorizationapi.Condition{
+							{
+								ID:          "example.com/cond1",
+								Condition:   "object.metadata.name == 'foo'",
+								Type:        "example.com/cel",
+								Description: "deny foo",
+							},
+						},
+						NoOpinionConditions: []authorizationapi.Condition{},
+						AllowConditions:     []authorizationapi.Condition{},
+					},
+				},
+			},
+		},
+		{
+			name: "union serializes recursively, preserving authorizer names",
+			decision: unionOf(
+				namedSub{name: "cond-deny.example.com", d: makeCondDenyDecision()},
+				namedSub{name: "noop.example.com", d: authorizer.ConditionsAwareDecisionNoOpinion("no-opinion-reason", fmt.Errorf("no-opinion-err"))},
+				namedSub{name: "inner-union.example.com", d: unionOf(
+					namedSub{name: "inner-noop.example.com", d: authorizer.ConditionsAwareDecisionNoOpinion("", nil)},
+					namedSub{name: "cond-allow.example.com", d: makeCondAllowDecision()},
+				)},
+				namedSub{name: "deny.example.com", d: authorizer.ConditionsAwareDecisionDeny("", nil)},
+			),
+			want: authorizationapi.SubjectAccessReviewStatus{
+				ConditionalDecision: &authorizationapi.ConditionsAwareDecision{
+					Type: authorizationapi.ConditionsAwareDecisionTypeUnion,
+					Union: []authorizationapi.NamedConditionsAwareDecision{
+						{
+							AuthorizerName: "cond-deny.example.com",
+							Decision: authorizationapi.ConditionsAwareDecision{
+								Type: authorizationapi.ConditionsAwareDecisionTypeConditionsMap,
+								ConditionsMap: &authorizationapi.ConditionsMap{
+									DenyConditions: []authorizationapi.Condition{
+										{
+											ID:          "example.com/cond1",
+											Condition:   "object.metadata.name == 'foo'",
+											Type:        "example.com/cel",
+											Description: "deny foo",
+										},
+									},
+									NoOpinionConditions: []authorizationapi.Condition{},
+									AllowConditions:     []authorizationapi.Condition{},
+								},
+							},
+						},
+						{
+							AuthorizerName: "noop.example.com",
+							Decision: authorizationapi.ConditionsAwareDecision{
+								Type: authorizationapi.ConditionsAwareDecisionTypeNoOpinion,
+								NoOpinion: &authorizationapi.UnconditionalDecision{
+									Reason:          "no-opinion-reason",
+									EvaluationError: "no-opinion-err",
+								},
+							},
+						},
+						{
+							AuthorizerName: "inner-union.example.com",
+							Decision: authorizationapi.ConditionsAwareDecision{
+								Type: authorizationapi.ConditionsAwareDecisionTypeUnion,
+								Union: []authorizationapi.NamedConditionsAwareDecision{
+									{
+										AuthorizerName: "inner-noop.example.com",
+										Decision: authorizationapi.ConditionsAwareDecision{
+											Type:      authorizationapi.ConditionsAwareDecisionTypeNoOpinion,
+											NoOpinion: &authorizationapi.UnconditionalDecision{},
+										},
+									},
+									{
+										AuthorizerName: "cond-allow.example.com",
+										Decision: authorizationapi.ConditionsAwareDecision{
+											Type: authorizationapi.ConditionsAwareDecisionTypeConditionsMap,
+											ConditionsMap: &authorizationapi.ConditionsMap{
+												DenyConditions:      []authorizationapi.Condition{},
+												NoOpinionConditions: []authorizationapi.Condition{},
+												AllowConditions: []authorizationapi.Condition{
+													{
+														ID:          "example.com/cond1",
+														Condition:   "object.metadata.name == 'foo'",
+														Type:        "example.com/cel",
+														Description: "allow foo",
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+						{
+							AuthorizerName: "deny.example.com",
+							Decision: authorizationapi.ConditionsAwareDecision{
+								Type: authorizationapi.ConditionsAwareDecisionTypeDeny,
+								Deny: &authorizationapi.UnconditionalDecision{},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	// attrs is only consulted by BuildEvaluationError, which reads the field/label selectors.
+	// A zero-value AttributesRecord has no selectors, so no side-channel errors are added.
+	attrs := authorizer.AttributesRecord{
+		User:     &user.DefaultInfo{Name: "foo"},
+		Verb:     "create",
+		Resource: "pods",
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ConditionsAwareDecisionToSARStatus(t.Context(), attrs, tt.decision)
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("ConditionsAwareDecisionToSARStatus() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

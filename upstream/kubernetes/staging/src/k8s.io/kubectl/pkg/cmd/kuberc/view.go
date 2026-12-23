@@ -26,11 +26,10 @@ import (
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
-	"k8s.io/kubectl/pkg/config/v1beta1"
+	v1 "k8s.io/kubectl/pkg/config/v1"
 	"k8s.io/kubectl/pkg/kuberc"
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
-	"sigs.k8s.io/yaml"
 )
 
 var (
@@ -38,13 +37,13 @@ var (
 
 	viewExample = templates.Examples(i18n.T(`
 		# View kuberc configuration in YAML format (default)
-		kubectl alpha kuberc view
+		kubectl kuberc view
 
 		# View kuberc configuration in JSON format
-		kubectl alpha kuberc view --output json
+		kubectl kuberc view --output json
 
 		# View a specific kuberc file
-		kubectl alpha kuberc view --kuberc /path/to/kuberc`))
+		kubectl kuberc view --kuberc /path/to/kuberc`))
 )
 
 // ViewOptions contains the options for viewing kuberc configuration
@@ -112,7 +111,7 @@ func (o *ViewOptions) Validate() error {
 
 // Run executes the view command
 func (o *ViewOptions) Run() error {
-	data, err := os.ReadFile(o.KubeRCFile)
+	pref, err := kuberc.LoadPreference(o.KubeRCFile)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			return fmt.Errorf("error reading kuberc file: %w", err)
@@ -128,22 +127,23 @@ func (o *ViewOptions) Run() error {
 			return nil
 		}
 
-		if strings.EqualFold(input, "y") {
-			pref := kuberc.CreateDefaultPreference()
-			return kuberc.SavePreference(pref, o.KubeRCFile, o.Out)
+		if !strings.EqualFold(input, "y") {
+			// The user declined to generate a default kuberc file,
+			// so there is nothing to print.
+			return nil
+		}
+
+		pref = kuberc.CreateDefaultPreference()
+		if err := kuberc.SavePreference(pref, o.KubeRCFile, o.Out); err != nil {
+			return err
 		}
 	}
 
-	var pref *v1beta1.Preference
-	if err := yaml.Unmarshal(data, &pref); err != nil {
-		return fmt.Errorf("error parsing kuberc file: %w", err)
-	}
-
 	if pref.Aliases == nil {
-		pref.Aliases = []v1beta1.AliasOverride{}
+		pref.Aliases = []v1.AliasOverride{}
 	}
 	if pref.Defaults == nil {
-		pref.Defaults = []v1beta1.CommandDefaults{}
+		pref.Defaults = []v1.CommandDefaults{}
 	}
 
 	printer, err := o.PrintFlags.ToPrinter()

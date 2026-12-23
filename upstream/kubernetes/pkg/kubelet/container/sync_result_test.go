@@ -28,11 +28,11 @@ import (
 func TestPodSyncResult(t *testing.T) {
 	okResults := []*SyncResult{
 		NewSyncResult(StartContainer, "container_0"),
-		NewSyncResult(SetupNetwork, "pod"),
+		NewSyncResult(CreatePodSandbox, "pod"),
 	}
 	errResults := []*SyncResult{
 		NewSyncResult(KillContainer, "container_1"),
-		NewSyncResult(TeardownNetwork, "pod"),
+		NewSyncResult(KillPodSandbox, "pod"),
 	}
 	errResults[0].Fail(errors.New("error_0"), "message_0")
 	errResults[1].Fail(errors.New("error_1"), "message_1")
@@ -228,6 +228,46 @@ func TestMinBackoffExpiration(t *testing.T) {
 			}
 			if !backoff.Equal(tc.expectedBackoff) {
 				t.Errorf("expected backoff=%v, got %v", tc.expectedBackoff, backoff)
+			}
+		})
+	}
+}
+
+func TestIsBackoffError(t *testing.T) {
+	backoffErr := NewBackoffError(errors.New("backoff"), time.Now())
+	testCases := []struct {
+		name     string
+		err      error
+		expected bool
+	}{
+		{name: "nil error", err: nil},
+		{name: "generic error", err: errors.New("generic error")},
+		{name: "BackoffError", err: backoffErr, expected: true},
+		{name: "crash loop backoff", err: ErrCrashLoopBackOff, expected: true},
+		{name: "image pull backoff", err: ErrImagePullBackOff, expected: true},
+		{name: "wrapped image pull backoff", err: fmt.Errorf("wrapped: %w", ErrImagePullBackOff), expected: true},
+		{name: "wrapped security profile pull backoff", err: fmt.Errorf("wrapped: %w", ErrSecurityProfilePullBackOff), expected: true},
+		{name: "empty aggregate", err: utilerrors.NewAggregate([]error{nil})},
+		{
+			name:     "aggregate of backoff errors",
+			err:      utilerrors.NewAggregate([]error{backoffErr, fmt.Errorf("wrapped: %w", ErrImagePullBackOff)}),
+			expected: true,
+		},
+		{
+			name: "aggregate with non-backoff error",
+			err:  utilerrors.NewAggregate([]error{backoffErr, errors.New("generic error")}),
+		},
+		{
+			name:     "wrapped nested aggregate of backoff errors",
+			err:      fmt.Errorf("wrapped: %w", utilerrors.NewAggregate([]error{utilerrors.NewAggregate([]error{backoffErr}), ErrCrashLoopBackOff})),
+			expected: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsBackoffError(tc.err); got != tc.expected {
+				t.Errorf("expected %t, got %t", tc.expected, got)
 			}
 		})
 	}

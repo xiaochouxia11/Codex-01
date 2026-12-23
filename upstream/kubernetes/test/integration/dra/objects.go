@@ -30,20 +30,76 @@ import (
 	"k8s.io/utils/ptr"
 )
 
+// Object size budget for ResourceSlice
+//
+// All limits in the resource.k8s.io API together have to fit into 1.5 MiB, the
+// default maximum object size in etcd.
+//
+// Why the device limit is conditional and attribute entries and values have
+// separate limits:
+//
+//   - The device limit is halved as soon as one device uses a feature which adds
+//     a significant number of bytes, instead of giving each feature a limit of its
+//     own. A table of limits per feature combination would be more precise, but
+//     harder to reason about.
+//
+//   - The combined limit on attribute and capacity entries bounds the space used
+//     by map keys and entry overhead. A separate per-device limit counts all
+//     attribute values, including each scalar value and each list item, to bound
+//     the payload size even when lists are used. The value limit was chosen to
+//     leave room in the object size budget for future device features.
+//
+// Only the largest valid slices are built here, not every feature combination:
+// what has to fit into the budget is the maximum.
+//
+// Sizes measured with the command at the end of this comment:
+//
+//	variant            devices    spec size    total size    % of budget
+//	basic                  128      729,946       744,798             47
+//	advanced                64    1,356,250     1,371,101             87
+//	shared-counters          0       20,856        35,700              2
+//
+// Total size minus spec size is almost entirely ManagedFields. The total varies
+// by a byte or two between runs because the encoded timestamps differ in length.
+//
+// These fields are not at their maximum:
+//
+//   - capacity: its entries share the limit of 32 with the attributes, and
+//     attributes encode to more bytes, so the maximum uses attributes only.
+//   - nodeSelector: devices set nodeName instead. A node selector term has no
+//     size limit of its own, so a slice using per-device node selectors can be
+//     larger than anything measured here.
+//
+// To re-measure after changing a limit or adding a field:
+//
+//	go test -v -run='TestDRA/all/MaxResourceSlice' ./test/integration/dra/all -args -v=0
+
+// maxObjectSize is the 1.5 MiB budget described above. testMaxResourceSlice
+// asserts it for each of the objects built here.
+const maxObjectSize = 1536 * 1024
+
 // NewMaxResourceSlices creates slices that are as large as possible given the current validation constraints.
 func NewMaxResourceSlices() map[string]*resourceapi.ResourceSlice {
 	slices := map[string]*resourceapi.ResourceSlice{
-		"basic":                             newBasicResourceSlice(resourceapi.ResourceSliceMaxDevices),
-		"with-taints-and-consumes-counters": newResourceSliceWithTaintsAndConsumesCounters(),
-		"with-shared-counters":              newSharedCountersResourceSlice(),
+		"basic": newBasicResourceSlice(resourceapi.ResourceSliceMaxDevices),
+		// advanced combines all device-level features (taints, consumes counters
+		// with compatibility groups, list values, and binding conditions) into the
+		// largest possible device-based slice.
+		// Compatibility groups grow this maximal slice by ~16,640 B (1,190,621 B -> ~1,207,261 B, +1.4%),
+		// binding conditions by another ~163,840 B (~1,207,262 B -> ~1,371,101 B, +13.6%),
+		// which stays within the object size budget.
+		"advanced": newAdvancedResourceSlice(),
+		// shared-counters is a distinct slice kind: SharedCounters and Devices are
+		// mutually exclusive per slice, so it cannot be merged into "advanced".
+		"shared-counters": newSharedCountersResourceSlice(),
 	}
 	return slices
 }
 
 func newResourceSliceWithTaintsAndConsumesCounters() *resourceapi.ResourceSlice {
-	slice := newBasicResourceSlice(resourceapi.ResourceSliceMaxDevicesWithTaintsOrConsumesCounters)
+	slice := newBasicResourceSlice(resourceapi.ResourceSliceMaxDevicesWithAdvancedFeatures)
 	for i := range slice.Spec.Devices {
-		for j := 0; j < resourceapi.DeviceTaintsMaxLength; j++ {
+		for range resourceapi.DeviceTaintsMaxLength {
 			slice.Spec.Devices[i].Taints = append(slice.Spec.Devices[i].Taints,
 				resourceapi.DeviceTaint{
 					Key:       maxLabelName(i),
@@ -55,14 +111,14 @@ func newResourceSliceWithTaintsAndConsumesCounters() *resourceapi.ResourceSlice 
 		}
 		slice.Spec.Devices[i].ConsumesCounters = func() []resourceapi.DeviceCounterConsumption {
 			var consumesCounters []resourceapi.DeviceCounterConsumption
-			for i := 0; i < resourceapi.ResourceSliceMaxDeviceCounterConsumptionsPerDevice; i++ {
+			for i := range resourceapi.ResourceSliceMaxDeviceCounterConsumptionsPerDevice {
 				consumesCounters = append(consumesCounters, resourceapi.DeviceCounterConsumption{
 					CounterSet: maxDNSLabel(i),
-					Counters: func() map[string]resourceapi.Counter {
-						counters := make(map[string]resourceapi.Counter)
-						for i := 0; i < resourceapi.ResourceSliceMaxCountersPerDeviceCounterConsumption; i++ {
-							counters[maxDNSLabel(i)] = resourceapi.Counter{
-								Value: resource.MustParse("80Gi"),
+					Counters: func() map[string]resourceapi.CounterRequirement {
+						counters := make(map[string]resourceapi.CounterRequirement)
+						for i := range resourceapi.ResourceSliceMaxCountersPerDeviceCounterConsumption {
+							counters[maxDNSLabel(i)] = resourceapi.CounterRequirement{
+								Value: new(resource.MustParse("80Gi")),
 							}
 						}
 						return counters
@@ -79,13 +135,13 @@ func newBasicResourceSlice(numDevices int) *resourceapi.ResourceSlice {
 	slice := commonResourceSlice()
 	slice.Spec.PerDeviceNodeSelection = ptr.To(true)
 	var devices []resourceapi.Device
-	for i := 0; i < numDevices; i++ {
+	for i := range numDevices {
 		devices = append(devices, resourceapi.Device{
 			Name: maxDNSLabel(i),
 			// Use attributes rather than capacity since it is more expensive.
 			Attributes: func() map[resourceapi.QualifiedName]resourceapi.DeviceAttribute {
 				attributes := make(map[resourceapi.QualifiedName]resourceapi.DeviceAttribute)
-				for i := 0; i < resourceapi.ResourceSliceMaxAttributesAndCapacitiesPerDevice; i++ {
+				for i := range resourceapi.ResourceSliceMaxAttributesAndCapacitiesPerDevice {
 					attributes[maxResourceQualifiedName(i)] = resourceapi.DeviceAttribute{
 						StringValue: ptr.To(maxDNSLabel(i)),
 					}
@@ -103,12 +159,12 @@ func newSharedCountersResourceSlice() *resourceapi.ResourceSlice {
 	slice := commonResourceSlice()
 	slice.Spec.NodeName = ptr.To(maxSubDomain(0))
 	var counterSets []resourceapi.CounterSet
-	for i := 0; i < resourceapi.ResourceSliceMaxCounterSets; i++ {
+	for i := range resourceapi.ResourceSliceMaxCounterSets {
 		counterSets = append(counterSets, resourceapi.CounterSet{
 			Name: maxDNSLabel(i),
 			Counters: func() map[string]resourceapi.Counter {
 				counters := make(map[string]resourceapi.Counter)
-				for i := 0; i < resourceapi.ResourceSliceMaxCountersPerCounterSet; i++ {
+				for i := range resourceapi.ResourceSliceMaxCountersPerCounterSet {
 					counters[maxDNSLabel(i)] = resourceapi.Counter{
 						Value: resource.MustParse("80Gi"),
 					}
@@ -119,6 +175,65 @@ func newSharedCountersResourceSlice() *resourceapi.ResourceSlice {
 	}
 	slice.Spec.SharedCounters = counterSets
 	return slice
+}
+
+// newAdvancedResourceSlice builds the maximal device-feature slice: taints,
+// consumes counters, compatibility groups, and list values combined.
+func newAdvancedResourceSlice() *resourceapi.ResourceSlice {
+	slice := newResourceSliceWithTaintsAndConsumesCounters()
+	addListValues(slice)
+	addCompatibilityGroups(slice)
+	addBindingConditions(slice)
+	return slice
+}
+
+// addCompatibilityGroups declares the maximum number of compatibility groups
+// on each device counter consumption.
+func addCompatibilityGroups(slice *resourceapi.ResourceSlice) {
+	for i := range slice.Spec.Devices {
+		for j := range slice.Spec.Devices[i].ConsumesCounters {
+			groups := make([]string, 0, resourceapi.DeviceCompatibilityGroupsMaxSize)
+			for k := range resourceapi.DeviceCompatibilityGroupsMaxSize {
+				groups = append(groups, maxDNSLabel(k))
+			}
+			slice.Spec.Devices[i].ConsumesCounters[j].CompatibilityGroups = groups
+		}
+	}
+}
+
+// addBindingConditions declares the maximum number of binding conditions on
+// each device. Both lists have to be set together and must not overlap.
+func addBindingConditions(slice *resourceapi.ResourceSlice) {
+	conditions := make([]string, 0, resourceapi.BindingConditionsMaxSize)
+	for i := range resourceapi.BindingConditionsMaxSize {
+		conditions = append(conditions, maxQualifiedName(i))
+	}
+	failureConditions := make([]string, 0, resourceapi.BindingFailureConditionsMaxSize)
+	for i := range resourceapi.BindingFailureConditionsMaxSize {
+		failureConditions = append(failureConditions, maxQualifiedName(resourceapi.BindingConditionsMaxSize+i))
+	}
+	for i := range slice.Spec.Devices {
+		slice.Spec.Devices[i].BindingConditions = conditions
+		slice.Spec.Devices[i].BindingFailureConditions = failureConditions
+	}
+}
+
+func addListValues(slice *resourceapi.ResourceSlice) {
+	for i, device := range slice.Spec.Devices {
+		// Make each attribute a list of strings (adds some encoding overhead).
+		// The first list gets as many additional strings as allowed by the overall value limit.
+		numAdditionalValues := resourceapi.ResourceSliceMaxAttributeValuesPerDevice - resourceapi.ResourceSliceMaxAttributesAndCapacitiesPerDevice
+		for k, v := range device.Attributes {
+			v.StringValues = []string{*v.StringValue}
+			v.StringValue = nil
+			for range numAdditionalValues {
+				v.StringValues = append(v.StringValues, v.StringValues[0])
+			}
+			numAdditionalValues = 0
+			device.Attributes[k] = v
+		}
+		slice.Spec.Devices[i] = device
+	}
 }
 
 func commonResourceSlice() *resourceapi.ResourceSlice {
@@ -146,7 +261,7 @@ func commonResourceSlice() *resourceapi.ResourceSlice {
 // maxKeyValueMap produces a map for labels or annotations.
 func maxKeyValueMap(n int) map[string]string {
 	m := make(map[string]string)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		m[maxQualifiedName(i)] = maxLabelValue(0)
 	}
 	return m

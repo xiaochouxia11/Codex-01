@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -175,6 +176,10 @@ func ProbeVolumePlugins(config volume.VolumeConfig) []volume.VolumePlugin {
 //	volume.RegisterPlugin(&FakePlugin{"fake-name"})
 type FakeVolumePlugin struct {
 	sync.RWMutex
+	// GlobalVolumes is what ListGlobalVolumes reports.
+	GlobalVolumes []volume.GlobalVolume
+	// ListGlobalVolumesErr makes ListGlobalVolumes fail.
+	ListGlobalVolumesErr   error
 	PluginName             string
 	Host                   volume.VolumeHost
 	Config                 volume.VolumeConfig
@@ -199,6 +204,10 @@ type FakeVolumePlugin struct {
 	// Add callbacks as needed
 	WaitForAttachHook func(spec *volume.Spec, devicePath string, pod *v1.Pod, spectimeout time.Duration) (string, error)
 	UnmountDeviceHook func(globalMountPath string) error
+	SetUpHook         func(plugin volume.VolumePlugin, mounterArgs volume.MounterArgs) error
+
+	// Inject error to NewUnmounterError
+	NewUnmounterError error
 
 	Mounters             []*FakeVolume
 	Unmounters           []*FakeVolume
@@ -216,6 +225,7 @@ var _ volume.ProvisionableVolumePlugin = &FakeVolumePlugin{}
 var _ volume.AttachableVolumePlugin = &FakeVolumePlugin{}
 var _ volume.DeviceMountableVolumePlugin = &FakeVolumePlugin{}
 var _ volume.NodeExpandableVolumePlugin = &FakeVolumePlugin{}
+var _ volume.GlobalVolumeListerPlugin = &FakeVolumePlugin{}
 
 func (plugin *FakeVolumePlugin) getFakeVolume(list *[]*FakeVolume) *FakeVolume {
 	if list != nil {
@@ -226,12 +236,14 @@ func (plugin *FakeVolumePlugin) getFakeVolume(list *[]*FakeVolume) *FakeVolume {
 			defer volume.Unlock()
 			volume.WaitForAttachHook = plugin.WaitForAttachHook
 			volume.UnmountDeviceHook = plugin.UnmountDeviceHook
+			volume.SetUpHook = plugin.SetUpHook
 			return volume
 		}
 	}
 	volume := &FakeVolume{
 		WaitForAttachHook: plugin.WaitForAttachHook,
 		UnmountDeviceHook: plugin.UnmountDeviceHook,
+		SetUpHook:         plugin.SetUpHook,
 	}
 	volume.VolumesAttached = make(map[string]sets.Set[string])
 	volume.DeviceMountState = make(map[string]string)
@@ -321,6 +333,9 @@ func (plugin *FakeVolumePlugin) GetMounters() (Mounters []*FakeVolume) {
 func (plugin *FakeVolumePlugin) NewUnmounter(volName string, podUID types.UID) (volume.Unmounter, error) {
 	plugin.Lock()
 	defer plugin.Unlock()
+	if plugin.NewUnmounterError != nil {
+		return nil, plugin.NewUnmounterError
+	}
 	fakeVolume := plugin.getFakeVolume(&plugin.Unmounters)
 	fakeVolume.Lock()
 	defer fakeVolume.Unlock()
@@ -486,6 +501,17 @@ func (plugin *FakeVolumePlugin) ConstructBlockVolumeSpec(podUID types.UID, volum
 
 func (plugin *FakeVolumePlugin) GetDeviceMountRefs(deviceMountPath string) ([]string, error) {
 	return []string{}, nil
+}
+
+// ListGlobalVolumes reports whatever the test put in GlobalVolumes, so that
+// reconstruction of mounts with no pod directory can be exercised.
+func (plugin *FakeVolumePlugin) ListGlobalVolumes() ([]volume.GlobalVolume, error) {
+	plugin.RLock()
+	defer plugin.RUnlock()
+	if plugin.ListGlobalVolumesErr != nil {
+		return nil, plugin.ListGlobalVolumesErr
+	}
+	return plugin.GlobalVolumes, nil
 }
 
 // Expandable volume support
@@ -689,6 +715,7 @@ type FakeVolume struct {
 	// Add callbacks as needed
 	WaitForAttachHook func(spec *volume.Spec, devicePath string, pod *v1.Pod, spectimeout time.Duration) (string, error)
 	UnmountDeviceHook func(globalMountPath string) error
+	SetUpHook         func(plugin volume.VolumePlugin, mounterArgs volume.MounterArgs) error
 
 	SetUpCallCount              int
 	TearDownCallCount           int
@@ -738,6 +765,9 @@ func (fv *FakeVolume) SetUp(mounterArgs volume.MounterArgs) error {
 	defer fv.Unlock()
 	err := fv.setupInternal(mounterArgs)
 	fv.SetUpCallCount++
+	if fv.SetUpHook != nil {
+		return fv.SetUpHook(fv.Plugin, mounterArgs)
+	}
 	return err
 }
 
@@ -1735,10 +1765,5 @@ func MetricsEqualIgnoreTimestamp(a *volume.Metrics, b *volume.Metrics) bool {
 }
 
 func ContainsAccessMode(modes []v1.PersistentVolumeAccessMode, mode v1.PersistentVolumeAccessMode) bool {
-	for _, m := range modes {
-		if m == mode {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(modes, mode)
 }

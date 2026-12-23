@@ -25,6 +25,8 @@ import (
 	"strings"
 	"time"
 
+	libcontainercgroups "github.com/opencontainers/cgroups"
+
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
@@ -80,6 +82,17 @@ func (cm *containerManagerImpl) enforceNodeAllocatableCgroups(logger klog.Logger
 	cgroupConfig := &CgroupConfig{
 		Name:               cm.cgroupRoot,
 		ResourceParameters: cm.getCgroupConfig(nodeAllocatable, false),
+	}
+
+	// Stale memory.min/memory.low from a previously enabled MemoryQoS state can
+	// persist across kubelet restarts. Reset to 0 so rollback takes effect.
+	if !utilfeature.DefaultFeatureGate.Enabled(kubefeatures.MemoryQoS) && libcontainercgroups.IsCgroup2UnifiedMode() {
+		rp := cgroupConfig.ResourceParameters
+		if rp.Unified == nil {
+			rp.Unified = make(map[string]string)
+		}
+		rp.Unified[Cgroup2MemoryMin] = "0"
+		rp.Unified[Cgroup2MemoryLow] = "0"
 	}
 
 	// Using ObjectReference for events as the node maybe not cached; refer to #42701 for detail.
@@ -193,9 +206,9 @@ func (cm *containerManagerImpl) getCgroupConfig(rl v1.ResourceList, compressible
 	// doesn't know about it and deletes it, and then kubelet doesn't continue because the cgroup isn't configured as expected).
 	// An alternative is to delegate the `cpuset` cgroup to the kubelet, but that would require some plumbing in libcontainer,
 	// and this is sufficient.
-	// Only do so on None policy, as Static policy will do its own updating of the cpuset.
-	// Please see the comment on policy none's GetAllocatableCPUs
-	if cm.cpuManager.GetAllocatableCPUs().IsEmpty() {
+	// Only do so when the configured CPU manager does not support exclusive assignment;
+	// a policy that supports exclusive assignment manages cpusets itself.
+	if !cm.cpuManager.CanAllocateExclusively(v1.ResourceCPU) {
 		rc.CPUSet = cm.cpuManager.GetAllCPUs()
 	}
 
@@ -244,6 +257,8 @@ func getCgroupConfigInternal(rl v1.ResourceList, compressibleResourcesOnly bool)
 // Note that not all resources that are available on the node are included in the returned list of resources.
 // Returns a ResourceList.
 func (cm *containerManagerImpl) GetNodeAllocatableAbsolute() v1.ResourceList {
+	cm.RLock()
+	defer cm.RUnlock()
 	return cm.getNodeAllocatableAbsoluteImpl(cm.capacity)
 }
 
@@ -267,7 +282,7 @@ func (cm *containerManagerImpl) getNodeAllocatableAbsoluteImpl(capacity v1.Resou
 }
 
 // getNodeAllocatableInternalAbsolute is similar to getNodeAllocatableAbsolute except that
-// it also includes internal resources (currently process IDs).  It is intended for setting
+// it also includes internal resources (currently process IDs and swap).  It is intended for setting
 // up top level cgroups only.
 func (cm *containerManagerImpl) getNodeAllocatableInternalAbsolute() v1.ResourceList {
 	return cm.getNodeAllocatableAbsoluteImpl(cm.internalCapacity)
@@ -275,6 +290,8 @@ func (cm *containerManagerImpl) getNodeAllocatableInternalAbsolute() v1.Resource
 
 // GetNodeAllocatableReservation returns amount of compute or storage resource that have to be reserved on this node from scheduling.
 func (cm *containerManagerImpl) GetNodeAllocatableReservation() v1.ResourceList {
+	cm.RLock()
+	defer cm.RUnlock()
 	evictionReservation := hardEvictionReservation(cm.HardEvictionThresholds, cm.capacity)
 	result := make(v1.ResourceList)
 	for k := range cm.capacity {
@@ -298,6 +315,8 @@ func (cm *containerManagerImpl) GetNodeAllocatableReservation() v1.ResourceList 
 // validateNodeAllocatable ensures that the user specified Node Allocatable Configuration doesn't reserve more than the node capacity.
 // Returns error if the configuration is invalid, nil otherwise.
 func (cm *containerManagerImpl) validateNodeAllocatable() error {
+	cm.RLock()
+	defer cm.RUnlock()
 	var errors []string
 	nar := cm.GetNodeAllocatableReservation()
 	for k, v := range nar {

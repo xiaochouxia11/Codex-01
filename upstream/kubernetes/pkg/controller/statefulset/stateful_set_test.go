@@ -40,9 +40,9 @@ import (
 	core "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
+	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/controller"
 	"k8s.io/kubernetes/pkg/controller/history"
-	"k8s.io/kubernetes/test/utils/ktesting"
 )
 
 var parentKind = apps.SchemeGroupVersion.WithKind("StatefulSet")
@@ -558,14 +558,19 @@ func TestGetPodsForStatefulSetAdopt(t *testing.T) {
 	pod4 := newStatefulSetPod(set, 4)
 	pod4.OwnerReferences = nil
 	pod4.Name = "x" + pod4.Name
+	// A leading-zero ordinal must stay unclaimed so it cannot hide the canonical Pod.
+	pod5 := newStatefulSetPod(set, 1)
+	pod5.OwnerReferences = nil
+	pod5.Name = set.Name + "-01"
 
 	_, ctx := ktesting.NewTestContext(t)
-	ssc, _, om, _ := newFakeStatefulSetController(ctx, set, pod1, pod2, pod3, pod4)
+	ssc, _, om, _ := newFakeStatefulSetController(ctx, set, pod1, pod2, pod3, pod4, pod5)
 
 	om.podsIndexer.Add(pod1)
 	om.podsIndexer.Add(pod2)
 	om.podsIndexer.Add(pod3)
 	om.podsIndexer.Add(pod4)
+	om.podsIndexer.Add(pod5) //nolint:errcheck
 	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
 	if err != nil {
 		t.Fatal(err)
@@ -578,7 +583,7 @@ func TestGetPodsForStatefulSetAdopt(t *testing.T) {
 	for _, pod := range pods {
 		got.Insert(pod.Name)
 	}
-	// pod2 should be claimed, pod3 and pod4 ignored
+	// pod2 should be claimed, pod3, pod4, and pod5 ignored.
 	want := sets.NewString(pod1.Name, pod2.Name)
 	if !got.Equal(want) {
 		t.Errorf("getPodsForStatefulSet() = %v, want %v", got, want)
@@ -643,11 +648,15 @@ func TestGetPodsForStatefulSetRelease(t *testing.T) {
 	pod4 := newStatefulSetPod(set, 4)
 	pod4.OwnerReferences = nil
 	pod4.Labels = nil
+	// A leading-zero ordinal must be released so it cannot hide the canonical Pod.
+	pod5 := newStatefulSetPod(set, 1)
+	pod5.Name = set.Name + "-01"
 
 	om.podsIndexer.Add(pod1)
 	om.podsIndexer.Add(pod2)
 	om.podsIndexer.Add(pod3)
 	om.podsIndexer.Add(pod4)
+	om.podsIndexer.Add(pod5) //nolint:errcheck
 	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
 	if err != nil {
 		t.Fatal(err)
@@ -661,7 +670,7 @@ func TestGetPodsForStatefulSetRelease(t *testing.T) {
 		got.Insert(pod.Name)
 	}
 
-	// Expect only pod1 (pod2 and pod3 should be released, pod4 ignored).
+	// Expect only pod1 (pod2, pod3, and pod5 should be released, pod4 ignored).
 	want := sets.NewString(pod1.Name)
 	if !got.Equal(want) {
 		t.Errorf("getPodsForStatefulSet() = %v, want %v", got, want)
@@ -719,12 +728,14 @@ func TestOrphanedPodsWithPVCDeletePolicy(t *testing.T) {
 			om.podsIndexer.Add(pod)
 			claims := getPersistentVolumeClaims(set, pod)
 			for _, claim := range claims {
-				om.CreateClaim(&claim)
+				if err := om.CreateClaim(&claim, set); err != nil {
+					t.Errorf("Failed to create claim %s: %v", claim.Name, err)
+				}
 			}
 		}
 
 		for i := range pods {
-			if _, err := om.setPodReadyCondition(set, i, true); err != nil {
+			if _, err := om.setPodReadyCondition(set, i, true, time.Now()); err != nil {
 				t.Errorf("%d: %v", i, err)
 			}
 			if _, err := om.setPodRunning(set, i); err != nil {
@@ -911,11 +922,11 @@ func TestStaleOwnerRefOnScaleup(t *testing.T) {
 }
 
 func TestStatefulSetAvailabilityCheck(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
+	tCtx := ktesting.Init(t)
 
 	set := setMinReadySeconds(newStatefulSet(4), int32(5)) // 5 seconds
 	set = setupPodManagementPolicy(apps.ParallelPodManagement, set)
-	ssc, _, om, _ := newFakeStatefulSetController(ctx, set)
+	ssc, _, om, _ := newFakeStatefulSetController(tCtx, set)
 	if err := om.setsIndexer.Add(set); err != nil {
 		t.Fatalf("could not add set to the cache: %v", err)
 	}
@@ -939,7 +950,7 @@ func TestStatefulSetAvailabilityCheck(t *testing.T) {
 			t.Fatalf("%d: %v", i, err)
 		}
 	}
-	err := ssc.syncStatefulSet(ctx, set, pods)
+	err := ssc.syncStatefulSet(tCtx, set, pods)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -963,9 +974,7 @@ func TestStatefulSetAvailabilityCheck(t *testing.T) {
 	}
 
 	// RS should be re-queued after 700ms to recompute .status.availableReplicas (200ms extra for the test).
-	ktesting.Eventually(ctx, func(tCtx ktesting.TContext) int {
-		return ssc.queue.Len()
-	}).WithTimeout(900*time.Millisecond).
+	tCtx.Eventually(ssc.queue.Len).WithTimeout(900*time.Millisecond).
 		WithPolling(10*time.Millisecond).
 		Should(gomega.Equal(1), " StatefulSet should be re-queued to recompute .status.availableReplicas")
 }
@@ -1043,7 +1052,7 @@ func scaleUpStatefulSetControllerBounded(logger klog.Logger, set *apps.StatefulS
 		fakeWorker(ssc)
 		pod = getPodAtOrdinal(pods, ord)
 		prev = *pod
-		if pods, err = om.setPodReadyCondition(set, ord, true); err != nil {
+		if pods, err = om.setPodReadyCondition(set, ord, true, time.Now()); err != nil {
 			return err
 		}
 		pod = getPodAtOrdinal(pods, ord)

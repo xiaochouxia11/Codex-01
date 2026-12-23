@@ -36,15 +36,24 @@ func (a FeatureGateAdapter) Enabled(key string) bool {
 
 // discoverNodeDeclaredFeatures determines the final set of node features to be declared by using the discovery library.
 func (kl *Kubelet) discoverNodeDeclaredFeatures() []string {
-	staticConfig := nodedeclaredfeatures.StaticConfiguration{
-		CPUManagerPolicy: kl.containerManager.GetNodeConfig().CPUManagerPolicy,
-	}
-
 	adaptedFG := FeatureGateAdapter{FeatureGate: utilfeature.DefaultFeatureGate}
+
+	runtimeFeatures := nodedeclaredfeatures.RuntimeFeatures{}
+	if features := kl.runtimeState.runtimeFeatures(); features != nil {
+		runtimeFeatures.UserNamespacesHostNetwork = features.UserNamespacesHostNetwork
+		runtimeFeatures.MountOptions = features.MountOptions
+		runtimeFeatures.SeccompProfileOCI = features.SeccompProfileOCI
+		runtimeFeatures.CgroupMountMode = features.CgroupMountMode
+		runtimeFeatures.PodNetworkIsolated = features.PodNetworkIsolated
+	}
+	// Only the default runtime handler is considered, as declared features are per node.
+	// For other handlers, the kubelet fails container creation if they lack the support.
+	runtimeFeatures.CgroupNamespaces = runtimeHandlerSupportsCgroupNamespaces("", kl.runtimeState.runtimeHandlers())
+
 	cfg := &nodedeclaredfeatures.NodeConfiguration{
-		FeatureGates: adaptedFG,
-		StaticConfig: staticConfig,
-		Version:      kl.version,
+		FeatureGates:    adaptedFG,
+		Version:         kl.version,
+		RuntimeFeatures: runtimeFeatures,
 	}
 	return kl.nodeDeclaredFeaturesFramework.DiscoverNodeFeatures(cfg)
 }

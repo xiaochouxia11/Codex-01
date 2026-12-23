@@ -32,7 +32,7 @@ import (
 // For a given service there may be multiple EndpointSlice objects, selected by
 // labels, which must be joined to produce the full set of endpoints.
 type EndpointSlice struct {
-	metav1.TypeMeta `json:",inline"`
+	metav1.TypeMeta `json:""`
 
 	// Standard object's metadata.
 	// +optional
@@ -52,7 +52,9 @@ type EndpointSlice struct {
 
 	// endpoints is a list of unique endpoints in this slice. Each slice may
 	// include a maximum of 1000 endpoints.
+	// +optional
 	// +listType=atomic
+	// +k8s:optional
 	Endpoints []Endpoint `json:"endpoints" protobuf:"bytes,2,rep,name=endpoints"`
 
 	// ports specifies the list of network ports exposed by each endpoint in
@@ -96,6 +98,7 @@ type Endpoint struct {
 	Addresses []string `json:"addresses" protobuf:"bytes,1,rep,name=addresses"`
 
 	// conditions contains information about the current status of the endpoint.
+	// +optional
 	Conditions EndpointConditions `json:"conditions,omitempty" protobuf:"bytes,2,opt,name=conditions"`
 
 	// hostname of this endpoint. This field may be used by consumers of
@@ -147,31 +150,33 @@ type EndpointConditions struct {
 	// unknown state as ready. For compatibility reasons, ready should never be
 	// "true" for terminating endpoints.
 	// +optional
-	Ready *bool `json:"ready,omitempty" protobuf:"bytes,1,name=ready"`
+	Ready *bool `json:"ready,omitempty" protobuf:"varint,1,name=ready"`
 
 	// serving is identical to ready except that it is set regardless of the
 	// terminating state of endpoints. This condition should be set to true for
 	// a ready endpoint that is terminating. If nil, consumers should defer to
 	// the ready condition.
 	// +optional
-	Serving *bool `json:"serving,omitempty" protobuf:"bytes,2,name=serving"`
+	Serving *bool `json:"serving,omitempty" protobuf:"varint,2,name=serving"`
 
 	// terminating indicates that this endpoint is terminating. A nil value
 	// indicates an unknown state. Consumers should interpret this unknown state
 	// to mean that the endpoint is not terminating.
 	// +optional
-	Terminating *bool `json:"terminating,omitempty" protobuf:"bytes,3,name=terminating"`
+	Terminating *bool `json:"terminating,omitempty" protobuf:"varint,3,name=terminating"`
 }
 
 // EndpointHints provides hints describing how an endpoint should be consumed.
 type EndpointHints struct {
 	// forZones indicates the zone(s) this endpoint should be consumed by to
 	// enable topology aware routing. May contain a maximum of 8 entries.
+	// +optional
 	// +listType=atomic
 	ForZones []ForZone `json:"forZones,omitempty" protobuf:"bytes,1,name=forZones"`
 
 	// forNodes indicates the node(s) this endpoint should be consumed by when
 	// using topology aware routing. May contain a maximum of 8 entries.
+	// +optional
 	// +listType=atomic
 	ForNodes []ForNode `json:"forNodes,omitempty" protobuf:"bytes,2,name=forNodes"`
 }
@@ -179,12 +184,14 @@ type EndpointHints struct {
 // ForZone provides information about which zones should consume this endpoint.
 type ForZone struct {
 	// name represents the name of the zone.
+	// +required
 	Name string `json:"name" protobuf:"bytes,1,name=name"`
 }
 
 // ForNode provides information about which nodes should consume this endpoint.
 type ForNode struct {
 	// name represents the name of the node.
+	// +required
 	Name string `json:"name" protobuf:"bytes,1,name=name"`
 }
 
@@ -197,17 +204,20 @@ type EndpointPort struct {
 	// * must consist of lower case alphanumeric characters or '-'.
 	// * must start and end with an alphanumeric character.
 	// Default is empty string.
+	// +optional
 	Name *string `json:"name,omitempty" protobuf:"bytes,1,name=name"`
 
 	// protocol represents the IP protocol for this port.
 	// Must be UDP, TCP, or SCTP.
 	// Default is TCP.
+	// +optional
 	Protocol *v1.Protocol `json:"protocol,omitempty" protobuf:"bytes,2,name=protocol"`
 
 	// port represents the port number of the endpoint.
 	// If this is not specified, ports are not restricted and must be
 	// interpreted in the context of the specific consumer.
-	Port *int32 `json:"port,omitempty" protobuf:"bytes,3,opt,name=port"`
+	// +optional
+	Port *int32 `json:"port,omitempty" protobuf:"varint,3,opt,name=port"`
 
 	// appProtocol represents the application protocol for this port.
 	// This field follows standard Kubernetes label syntax.
@@ -227,7 +237,7 @@ type EndpointPort struct {
 
 // EndpointSliceList represents a list of endpoint slices
 type EndpointSliceList struct {
-	metav1.TypeMeta `json:",inline"`
+	metav1.TypeMeta `json:""`
 
 	// Standard list metadata.
 	// +optional

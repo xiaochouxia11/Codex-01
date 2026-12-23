@@ -17,16 +17,43 @@ limitations under the License.
 package features
 
 import (
-	"k8s.io/component-helpers/nodedeclaredfeatures"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/cgroupnamespaces"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/cgroupoptions"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/dranodeallocatableresources"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/draoptionalnodeoperations"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/dynamiccontainers"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/dynamicvolumes"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/extendwebsocketstokubelet"
 	"k8s.io/component-helpers/nodedeclaredfeatures/features/inplacepodresize"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/networkisolatedpods"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/perpodpidlimit"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/podcertificatesmldsa"
 	"k8s.io/component-helpers/nodedeclaredfeatures/features/restartallcontainers"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/securityprofileoci"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/usernamespaceshostnetwork"
+	"k8s.io/component-helpers/nodedeclaredfeatures/features/volumebindmountoptions"
+	"k8s.io/component-helpers/nodedeclaredfeatures/types"
 )
 
 // AllFeatures is the central registry for all declared features.
 // New features are added to this list to be automatically included in both
 // discovery and inference logic.
-var AllFeatures = []nodedeclaredfeatures.Feature{
+var AllFeatures = []types.Feature{
 	restartallcontainers.Feature,
-	inplacepodresize.GuaranteedQoSPodCPUResizeFeature,
 	inplacepodresize.PodLevelResourcesResizeFeature,
+	extendwebsocketstokubelet.Feature,
+	inplacepodresize.NonSidecarInitContainerResizeFeature,
+	inplacepodresize.MemoryBackedVolumesResizeFeature,
+	perpodpidlimit.Feature,
+	usernamespaceshostnetwork.Feature,
+	dranodeallocatableresources.Feature,
+	volumebindmountoptions.Feature,
+	draoptionalnodeoperations.Feature,
+	podcertificatesmldsa.Feature,
+	securityprofileoci.Feature,
+	dynamiccontainers.Feature,
+	cgroupoptions.Feature,
+	networkisolatedpods.Feature,
+	cgroupnamespaces.Feature,
+	dynamicvolumes.Feature,
 }

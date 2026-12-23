@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"k8s.io/apimachinery/pkg/util/sets"
+	internalmetrics "k8s.io/component-base/metrics/internal"
 )
 
 func TestDefaultStabilityLevel(t *testing.T) {
@@ -53,7 +54,6 @@ func TestDefaultStabilityLevel(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			var stability = tc.inputValue
 
@@ -225,4 +225,76 @@ func TestResetLabelValueAllowLists(t *testing.T) {
 
 	ResetLabelValueAllowLists()
 	assert.Empty(t, labelValueAllowLists)
+}
+
+func TestToPromHistogramOptsWithNativeHistograms(t *testing.T) {
+	originalEnabled := internalmetrics.NativeHistogramsEnabled()
+	defer func() {
+		internalmetrics.SetNativeHistogramsEnabled(originalEnabled)
+	}()
+
+	tests := []struct {
+		name                                string
+		enableNativeHistograms              bool
+		buckets                             []float64
+		expectedBuckets                     []float64
+		expectedNativeHistogramBucketFactor float64
+		expectedNativeHistogramMaxBuckets   uint32
+	}{
+		{
+			name:                                "native histograms disabled with explicit buckets",
+			enableNativeHistograms:              false,
+			buckets:                             []float64{0.1, 0.5, 1, 2, 5},
+			expectedBuckets:                     []float64{0.1, 0.5, 1, 2, 5},
+			expectedNativeHistogramBucketFactor: 0,
+			expectedNativeHistogramMaxBuckets:   0,
+		},
+		{
+			name:                                "native histograms enabled with explicit buckets",
+			enableNativeHistograms:              true,
+			buckets:                             []float64{0.1, 0.5, 1, 2, 5},
+			expectedBuckets:                     []float64{0.1, 0.5, 1, 2, 5},
+			expectedNativeHistogramBucketFactor: 1.1,
+			expectedNativeHistogramMaxBuckets:   160,
+		},
+		{
+			name:                                "native histograms disabled with nil buckets",
+			enableNativeHistograms:              false,
+			buckets:                             nil,
+			expectedBuckets:                     nil,
+			expectedNativeHistogramBucketFactor: 0,
+			expectedNativeHistogramMaxBuckets:   0,
+		},
+		{
+			name:                                "native histograms enabled with nil buckets defaults to DefBuckets",
+			enableNativeHistograms:              true,
+			buckets:                             nil,
+			expectedBuckets:                     DefBuckets,
+			expectedNativeHistogramBucketFactor: 1.1,
+			expectedNativeHistogramMaxBuckets:   160,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			internalmetrics.SetNativeHistogramsEnabled(tc.enableNativeHistograms)
+
+			opts := &HistogramOpts{
+				Namespace: "test",
+				Name:      "histogram",
+				Help:      "test histogram",
+				Buckets:   tc.buckets,
+			}
+
+			promOpts := opts.toPromHistogramOpts()
+
+			assert.InDelta(t, tc.expectedNativeHistogramBucketFactor, promOpts.NativeHistogramBucketFactor, 0.0,
+				"NativeHistogramBucketFactor mismatch")
+			assert.Equal(t, tc.expectedNativeHistogramMaxBuckets, promOpts.NativeHistogramMaxBucketNumber,
+				"NativeHistogramMaxBucketNumber mismatch")
+
+			// Verify classic buckets are preserved or defaulted to DefBuckets when native histograms are enabled
+			assert.Equal(t, tc.expectedBuckets, promOpts.Buckets, "Classic buckets mismatch")
+		})
+	}
 }

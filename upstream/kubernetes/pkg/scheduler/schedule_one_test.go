@@ -34,15 +34,18 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 
 	v1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/version"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
@@ -53,6 +56,8 @@ import (
 	clientcache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/events"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	componentmetrics "k8s.io/component-base/metrics"
+	compresource "k8s.io/component-helpers/resource"
 	"k8s.io/component-helpers/storage/volume"
 	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/ktesting"
@@ -68,19 +73,30 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	apicalls "k8s.io/kubernetes/pkg/scheduler/framework/api_calls"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/defaultbinder"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/defaultpreemption"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/deferredpodscheduling"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/dynamicresources"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/imagelocality"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/interpodaffinity"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodeaffinity"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodename"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodeports"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/noderesources"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodeunschedulable"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/podtopologyspread"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/queuesort"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/tainttoleration"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumerestrictions"
+	"k8s.io/kubernetes/pkg/scheduler/framework/preemption"
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 	"k8s.io/kubernetes/pkg/scheduler/profile"
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
 	tf "k8s.io/kubernetes/pkg/scheduler/testing/framework"
 	schedutil "k8s.io/kubernetes/pkg/scheduler/util"
+	"k8s.io/kubernetes/pkg/scheduler/util/assumecache"
 	"k8s.io/utils/ptr"
 )
 
@@ -367,6 +383,30 @@ func newFakeNodeSelectorDependOnPodAnnotation(_ context.Context, _ runtime.Objec
 	return &fakeNodeSelectorDependOnPodAnnotation{}, nil
 }
 
+var blockingPreBindStartCh = make(chan struct{}, 1)
+
+var _ fwk.PreBindPlugin = &BlockingPreBindPlugin{}
+
+type BlockingPreBindPlugin struct {
+	handle fwk.Handle
+}
+
+func (p *BlockingPreBindPlugin) Name() string { return "BlockingPreBindPlugin" }
+
+func (p *BlockingPreBindPlugin) PreBind(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) *fwk.Status {
+	go func() { blockingPreBindStartCh <- struct{}{} }()
+	<-ctx.Done()
+	return fwk.AsStatus(ctx.Err())
+}
+
+func (p *BlockingPreBindPlugin) PreBindPreFlight(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) (*fwk.PreBindPreFlightResult, *fwk.Status) {
+	return &fwk.PreBindPreFlightResult{}, nil
+}
+
+func NewBlockingPreBindPlugin(_ context.Context, _ runtime.Object, h fwk.Handle) (fwk.Plugin, error) {
+	return &BlockingPreBindPlugin{handle: h}, nil
+}
+
 type TestPlugin struct {
 	name string
 }
@@ -505,8 +545,8 @@ func TestSchedulerMultipleProfilesScheduling(t *testing.T) {
 	defer stopFn()
 
 	// Run scheduler.
-	informerFactory.Start(ctx.Done())
-	informerFactory.WaitForCacheSync(ctx.Done())
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
 	if err = sched.WaitForHandlersSync(ctx); err != nil {
 		t.Fatalf("Handlers failed to sync: %v: ", err)
 	}
@@ -597,8 +637,8 @@ func TestSchedulerGuaranteeNonNilNodeInSchedulingCycle(t *testing.T) {
 	}
 
 	// Run scheduler.
-	informerFactory.Start(ctx.Done())
-	informerFactory.WaitForCacheSync(ctx.Done())
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
 	go sched.Run(ctx)
 
 	var deleteNodeIndex int
@@ -637,8 +677,8 @@ func TestSchedulerGuaranteeNonNilNodeInSchedulingCycle(t *testing.T) {
 	// 1) One is responsible for deleting several nodes in each round;
 	// 2) Another is creating several pods in each round to trigger scheduling;
 	// Those two goroutines will stop until ctx.Done() is called, which means all waiting pods are scheduled at least once.
-	go wait.Until(deleteNodesOneRound, 10*time.Millisecond, ctx.Done())
-	go wait.Until(createPodsOneRound, 9*time.Millisecond, ctx.Done())
+	go wait.UntilWithContext(ctx, func(context.Context) { deleteNodesOneRound() }, 10*time.Millisecond)
+	go wait.UntilWithContext(ctx, func(context.Context) { createPodsOneRound() }, 9*time.Millisecond)
 
 	// Capture the events to wait all pods to be scheduled at least once.
 	allWaitSchedulingPods := sets.New[string]()
@@ -694,7 +734,7 @@ func TestSchedulerScheduleOne(t *testing.T) {
 		pod        types.UID
 	}
 
-	table := []struct {
+	type testItem struct {
 		name                     string
 		sendPod                  *v1.Pod
 		registerPluginFuncs      []tf.RegisterPluginFunc
@@ -715,7 +755,14 @@ func TestSchedulerScheduleOne(t *testing.T) {
 		nominatedNodeNameForExpectationEnabled *bool
 		// If nil, the test case is run with both enabled and disabled
 		asyncAPICallsEnabled *bool
-	}{
+		// If nil, the test case is run with both true and false
+		scheduleAsPodGroup *bool
+		// postSchedulingCycle is run after ScheduleOne function returns
+		// (synchronous part of scheduling is done and binding goroutine is launched)
+		// and before blocking execution on waiting for event with eventReason
+		postSchedulingCycle func(context.Context, *Scheduler)
+	}
+	table := []testItem{
 		{
 			name:                  "schedule pod failed",
 			sendPod:               testPod,
@@ -791,9 +838,11 @@ func TestSchedulerScheduleOne(t *testing.T) {
 			podToAdmit:                             &podToAdmit{pluginName: "FakePermit", pod: testPod.UID},
 			mockScheduleResult:                     scheduleResultOk,
 			nominatedNodeNameForExpectationEnabled: ptr.To(false),
-			expectAssumedPod:                       assignedTestPod,
-			expectBind:                             fakeBinding,
-			eventReason:                            "Scheduled",
+			// PodGroup scheduling cycle treats Wait status from Permit as unschedulable.
+			scheduleAsPodGroup: ptr.To(false),
+			expectAssumedPod:   assignedTestPod,
+			expectBind:         fakeBinding,
+			eventReason:        "Scheduled",
 		},
 		{
 			name:    "nominated node name is set, permit plugin is working in wait on permit phase",
@@ -808,9 +857,11 @@ func TestSchedulerScheduleOne(t *testing.T) {
 			// So, it's safe to run this test with asyncAPICallsEnabled = false only.
 			asyncAPICallsEnabled:                   ptr.To(false),
 			nominatedNodeNameForExpectationEnabled: ptr.To(true),
-			expectAssumedPod:                       assignedTestPod,
-			expectBind:                             fakeBinding,
-			eventReason:                            "Scheduled",
+			// PodGroup scheduling cycle treats Wait status from Permit as unschedulable.
+			scheduleAsPodGroup: ptr.To(false),
+			expectAssumedPod:   assignedTestPod,
+			expectBind:         fakeBinding,
+			eventReason:        "Scheduled",
 		},
 		{
 			name:    "prebindpreflight failed with status code error",
@@ -891,6 +942,30 @@ func TestSchedulerScheduleOne(t *testing.T) {
 			eventReason:             "FailedScheduling",
 		},
 		{
+			name:    "prebind pod cancelled during prebind (external preemption)",
+			sendPod: testPod,
+			registerPluginFuncs: []tf.RegisterPluginFunc{
+				tf.RegisterPreBindPlugin("BlockingPreBindPlugin", NewBlockingPreBindPlugin),
+			},
+			mockScheduleResult: scheduleResultOk,
+			postSchedulingCycle: func(ctx context.Context, sched *Scheduler) {
+				<-blockingPreBindStartCh // Wait for plugin to start
+				// Trigger preemption from "outside"
+				if bp := sched.Profiles[testSchedulerName].GetPodInPreBind(testPod.UID); bp != nil {
+					bp.CancelPod("context cancelled externally")
+				}
+			},
+			asyncAPICallsEnabled:                   ptr.To(false),
+			nominatedNodeNameForExpectationEnabled: ptr.To(true),
+			expectAssumedPod:                       assignedTestPod,
+			expectErrorPod:                         assignedTestPod,
+			expectForgetPod:                        assignedTestPod,
+			expectNominatedNodeName:                "",
+			expectPodInBackoffQ:                    testPod,
+			expectError:                            fmt.Errorf(`running PreBind plugin "BlockingPreBindPlugin": context cancelled externally`),
+			eventReason:                            "FailedScheduling",
+		},
+		{
 			name:                "binding failed",
 			sendPod:             testPod,
 			injectBindError:     bindingErr,
@@ -939,239 +1014,1402 @@ func TestSchedulerScheduleOne(t *testing.T) {
 			}(),
 			// Depending on the timing, if asyncAPICallsEnabled, the NNN update might not be sent yet while checking the expectNominatedNodeName.
 			// So, asyncAPICallsEnabled is set to false.
+			// TODO(Argh4k): create a method on APIDispatcher to wait for all API calls to finish to ease testing.
 			asyncAPICallsEnabled:    ptr.To(false),
 			expectNominatedNodeName: "",
 			eventReason:             "FailedScheduling",
 		},
 	}
 
-	// Test with QueueingHints and NominatedNodeNameForExpectation feature gates
-	for _, qHintEnabled := range []bool{true, false} {
-		for _, item := range table {
-			asyncAPICallsEnabled := []bool{true, false}
-			if item.asyncAPICallsEnabled != nil {
-				asyncAPICallsEnabled = []bool{*item.asyncAPICallsEnabled}
+	type schedFeatures struct {
+		asyncAPICallsEnabled                   bool
+		nominatedNodeNameForExpectationEnabled bool
+	}
+
+	withSchedulingGroup := func(pod *v1.Pod, group *v1.PodSchedulingGroup) *v1.Pod {
+		if pod == nil {
+			return nil
+		}
+		newPod := pod.DeepCopy()
+		newPod.Spec.SchedulingGroup = group
+		return newPod
+	}
+
+	testFunc := func(t *testing.T, item testItem, scheduleAsPodGroup bool, features schedFeatures) {
+		logger, ctx := ktesting.NewTestContext(t)
+		var gotError error
+		var gotPod *v1.Pod
+		var gotForgetPod *v1.Pod
+		var gotAssumedPod *v1.Pod
+		var gotBinding *v1.Binding
+		var gotNominatingInfo *fwk.NominatingInfo
+
+		var clientObjs []runtime.Object
+		var podGroup *schedulingv1beta1.PodGroup
+		if scheduleAsPodGroup {
+			group := &v1.PodSchedulingGroup{
+				PodGroupName: new("pg"),
 			}
-			for _, asyncAPICallsEnabled := range asyncAPICallsEnabled {
-				nominatedNodeNameForExpectationEnabled := []bool{true, false}
-				if item.nominatedNodeNameForExpectationEnabled != nil {
-					nominatedNodeNameForExpectationEnabled = []bool{*item.nominatedNodeNameForExpectationEnabled}
+			// When scheduling a pod as a pod group, set scheduling group to all relevant pods.
+			item.sendPod = withSchedulingGroup(item.sendPod, group)
+			item.expectErrorPod = withSchedulingGroup(item.expectErrorPod, group)
+			item.expectPodInBackoffQ = withSchedulingGroup(item.expectPodInBackoffQ, group)
+			if item.expectPodInUnschedulable != nil {
+				// Pods from a pod group skip unschedulableEntities structure and land directly in the backoffQ.
+				item.expectPodInBackoffQ = withSchedulingGroup(item.expectPodInUnschedulable, group)
+				item.expectPodInUnschedulable = nil
+			}
+
+			podGroup = &schedulingv1beta1.PodGroup{
+				ObjectMeta: metav1.ObjectMeta{Name: "pg", Namespace: item.sendPod.Namespace},
+			}
+			clientObjs = []runtime.Object{item.sendPod, podGroup}
+		} else {
+			clientObjs = []runtime.Object{item.sendPod}
+		}
+		client := clientsetfake.NewClientset(clientObjs...)
+		informerFactory := informers.NewSharedInformerFactory(client, 0)
+		client.PrependReactor("create", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			if action.GetSubresource() != "binding" {
+				return false, nil, nil
+			}
+			gotBinding = action.(clienttesting.CreateAction).GetObject().(*v1.Binding)
+			return true, gotBinding, item.injectBindError
+		})
+
+		var apiDispatcher *apidispatcher.APIDispatcher
+		if features.asyncAPICallsEnabled {
+			apiDispatcher = apidispatcher.New(client, 16, apicalls.Relevances)
+			apiDispatcher.Run(logger)
+			defer apiDispatcher.Close()
+		}
+
+		internalCache := internalcache.New(ctx, apiDispatcher, scheduleAsPodGroup, false)
+
+		if scheduleAsPodGroup {
+			internalCache.AddPodGroupMember(item.sendPod)
+			internalCache.AddGenericPodGroup(fwk.NewGenericPodGroup(podGroup))
+		}
+		cache := &fakecache.Cache{
+			Cache: internalCache,
+			ForgetFunc: func(pod *v1.Pod) {
+				gotForgetPod = pod
+			},
+			AssumeFunc: func(pod *v1.Pod) {
+				gotAssumedPod = pod
+			},
+			IsAssumedPodFunc: func(pod *v1.Pod) bool {
+				if pod == nil || gotAssumedPod == nil {
+					return false
 				}
-				for _, nominatedNodeNameForExpectationEnabled := range nominatedNodeNameForExpectationEnabled {
-					if (asyncAPICallsEnabled || nominatedNodeNameForExpectationEnabled) && !qHintEnabled {
-						// If the QHint feature gate is disabled, NominatedNodeNameForExpectation and SchedulerAsyncAPICalls cannot be enabled
-						// because that means users set the emulation version to 1.33 or later.
-						continue
-					}
-					t.Run(fmt.Sprintf("%s (Queueing hints enabled: %v, Async API calls enabled: %v, NominatedNodeNameForExpectation enabled: %v)", item.name, qHintEnabled, asyncAPICallsEnabled, nominatedNodeNameForExpectationEnabled), func(t *testing.T) {
-						if !qHintEnabled {
-							featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.33"))
-							featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SchedulerQueueingHints, false)
+				return pod.UID == gotAssumedPod.UID
+			},
+		}
+		mu := &sync.Mutex{}
+		updatedNominatedNodeName := item.sendPod.Status.NominatedNodeName
+		client.PrependReactor("patch", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			if action.GetSubresource() != "status" {
+				return false, nil, nil
+			}
+			patchAction := action.(clienttesting.PatchAction)
+			patch := patchAction.GetPatch()
+			patchMap := map[string]map[string]json.RawMessage{}
+			if err := json.Unmarshal(patch, &patchMap); err != nil {
+				t.Fatalf("Failed to unmarshal patch %q: %v", patch, err)
+			}
+			statusMap, ok := patchMap["status"]
+			if !ok {
+				t.Fatalf("patch doesn't include status: %q", patch)
+			}
+			nnn, ok := statusMap["nominatedNodeName"]
+			if !ok {
+				return false, nil, nil
+			}
+			mu.Lock()
+			updatedNominatedNodeName = strings.Trim(string(nnn), "\"")
+			if updatedNominatedNodeName == "null" {
+				// NNN has to be cleared with this patch.
+				updatedNominatedNodeName = ""
+			}
+			mu.Unlock()
+			return false, nil, nil
+		})
+
+		schedFramework, err := tf.NewFramework(ctx,
+			append(item.registerPluginFuncs,
+				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+			),
+			testSchedulerName,
+			frameworkruntime.WithClientSet(client),
+			frameworkruntime.WithAPIDispatcher(apiDispatcher),
+			frameworkruntime.WithEventRecorder(eventBroadcaster.NewRecorder(scheme.Scheme, testSchedulerName)),
+			frameworkruntime.WithWaitingPods(frameworkruntime.NewWaitingPodsMap()),
+			frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
+			frameworkruntime.WithInformerFactory(informerFactory),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ar := metrics.NewMetricsAsyncRecorder(10, 1*time.Second, ctx.Done())
+		queue := internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar), internalqueue.WithAPIDispatcher(apiDispatcher))
+		schedFramework.SetPodNominator(queue)
+		if features.asyncAPICallsEnabled {
+			schedFramework.SetAPICacher(apicache.New(queue, cache))
+		}
+
+		sched := &Scheduler{
+			Cache:                                  cache,
+			client:                                 client,
+			NextEntity:                             queue.Pop,
+			SchedulingQueue:                        queue,
+			Profiles:                               profile.Map{testSchedulerName: schedFramework},
+			APIDispatcher:                          apiDispatcher,
+			nodeInfoSnapshot:                       internalcache.NewEmptySnapshot(),
+			nominatedNodeNameForExpectationEnabled: features.nominatedNodeNameForExpectationEnabled,
+		}
+		initTestAlgorithm(t, sched)
+		informerFactory.StartWithContext(ctx)
+		informerFactory.WaitForCacheSyncWithContext(ctx)
+
+		if scheduleAsPodGroup {
+			queue.AddGenericPodGroup(logger, fwk.NewGenericPodGroup(podGroup))
+		}
+		queue.Add(ctx, item.sendPod)
+
+		sched.SchedulePod = func(ctx context.Context, fwk framework.Framework, state fwk.CycleState, podInfo *framework.QueuedPodInfo) (ScheduleResult, error) {
+			return item.mockScheduleResult, item.injectSchedulingError
+		}
+		sched.FailureHandler = func(ctx context.Context, fwk framework.Framework, p *framework.QueuedPodInfo, status *fwk.Status, ni *fwk.NominatingInfo, start time.Time) {
+			gotPod = p.Pod
+			gotError = status.AsError()
+			gotNominatingInfo = ni
+
+			sched.handleSchedulingFailure(ctx, fwk, p, status, ni, start)
+		}
+		called := make(chan struct{})
+		stopFunc, err := eventBroadcaster.StartEventWatcher(func(obj runtime.Object) {
+			e, _ := obj.(*eventsv1.Event)
+			if e.Reason != item.eventReason {
+				t.Errorf("got event %v, want %v", e.Reason, item.eventReason)
+			}
+			close(called)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sched.ScheduleOne(ctx)
+
+		if item.postSchedulingCycle != nil {
+			item.postSchedulingCycle(ctx, sched)
+		}
+
+		if item.podToAdmit != nil {
+			for {
+				if waitingPod := sched.Profiles[testSchedulerName].GetWaitingPod(item.podToAdmit.pod); waitingPod != nil {
+					waitingPod.Allow(item.podToAdmit.pluginName)
+					break
+				}
+			}
+		}
+
+		<-called
+
+		// TODO(Argh4k): Re-enable this assumption for item.expectError != nil once solution to
+		// https://github.com/kubernetes/kubernetes/issues/137125 is agreed upon and implemented.
+		// Right now, handleSchedulingFailure does not guarantee that all updates
+		// to nominated nodes will be send out as patch calls as its:
+		// - refreshes pod with data from informer cache that can be not up to date
+		// - with async calls enabled the previous update to NNN can still be sitting in async queue
+		mu.Lock()
+		// Cases with expected error are tested below
+		if item.expectError == nil && item.expectNominatedNodeName != updatedNominatedNodeName {
+			t.Errorf("Expected nominated node name %q, got %q", item.expectNominatedNodeName, updatedNominatedNodeName)
+		}
+		mu.Unlock()
+
+		// When a pod is scheduled as a pod group, it is assumed first in the snapshot,
+		// meaning that assumed and forgotten pods obtained from cache would be nil in some cases.
+		// It also sometimes differently sets nodeName on an error pod,
+		// which is irrelevant for the actual correctness.
+		if !scheduleAsPodGroup {
+			if diff := cmp.Diff(item.expectAssumedPod, gotAssumedPod); diff != "" {
+				t.Errorf("Unexpected assumed pod (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(item.expectErrorPod, gotPod); diff != "" {
+				t.Errorf("Unexpected error pod (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(item.expectForgetPod, gotForgetPod); diff != "" {
+				t.Errorf("Unexpected forget pod (-want,+got):\n%s", diff)
+			}
+		}
+		if item.expectError == nil || gotError == nil {
+			if !errors.Is(gotError, item.expectError) {
+				t.Errorf("Unexpected error. Wanted %v, got %v", item.expectError, gotError)
+			}
+		} else if item.expectError.Error() != gotError.Error() {
+			t.Errorf("Unexpected error. Wanted %v, got %v", item.expectError.Error(), gotError.Error())
+		}
+		if item.expectError != nil {
+			expectedNominatingInfo := &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: ""}
+			if diff := cmp.Diff(expectedNominatingInfo, gotNominatingInfo); diff != "" {
+				t.Errorf("Unexpected nominatingInfo (-want,+got):\n%s", diff)
+			}
+		}
+		if diff := cmp.Diff(item.expectBind, gotBinding); diff != "" {
+			t.Errorf("Unexpected binding (-want,+got):\n%s", diff)
+		}
+		// We have to use wait here because the Pod goes to the binding cycle in some test cases
+		// and the inflight pods might not be empty immediately at this point in such case.
+		if err := wait.PollUntilContextTimeout(ctx, time.Millisecond*200, wait.ForeverTestTimeout, false, func(ctx context.Context) (bool, error) {
+			return len(queue.InFlightPods()) == 0, nil
+		}); err != nil {
+			t.Errorf("in-flight pods should be always empty after SchedulingOne. It has %v Pods", len(queue.InFlightPods()))
+		}
+		podsInBackoffQ := queue.PodsInBackoffQ()
+		if item.expectPodInBackoffQ != nil {
+			if scheduleAsPodGroup {
+				// For pod groups, the pod might be in pending pod group pods instead of backoffQ.
+				// We can check if it's still in the scheduling queue via GetPod.
+				_, ok := queue.GetPod(ctx, item.expectPodInBackoffQ.Name, item.expectPodInBackoffQ.Namespace, item.expectPodInBackoffQ.Spec.SchedulingGroup)
+				if !ok {
+					t.Errorf("Expected to find pod in scheduling queue, but it's not there.\nWant: %v", item.expectPodInBackoffQ)
+				}
+			} else if !podListContainsPod(podsInBackoffQ, item.expectPodInBackoffQ) {
+				t.Errorf("Expected to find pod in backoffQ, but it's not there.\nWant: %v,\ngot: %v", item.expectPodInBackoffQ, podsInBackoffQ)
+			}
+		} else {
+			if len(podsInBackoffQ) > 0 {
+				t.Errorf("Expected backoffQ to be empty, but it's not.\nGot: %v", podsInBackoffQ)
+			}
+		}
+		unschedulablePods := queue.UnschedulablePods()
+		if item.expectPodInUnschedulable != nil {
+			if !podListContainsPod(unschedulablePods, item.expectPodInUnschedulable) {
+				t.Errorf("Expected to find pod in unschedulable, but it's not there.\nWant: %v,\ngot: %v", item.expectPodInUnschedulable, unschedulablePods)
+			}
+		} else {
+			if len(unschedulablePods) > 0 {
+				t.Errorf("Expected unschedulable pods to be empty, but it's not.\nGot: %v", unschedulablePods)
+			}
+		}
+		stopFunc()
+	}
+
+	// Test with AsyncAPICalls and NominatedNodeNameForExpectation feature gates
+	for _, item := range table {
+		asyncAPICallsEnabled := []bool{true, false}
+		if item.asyncAPICallsEnabled != nil {
+			asyncAPICallsEnabled = []bool{*item.asyncAPICallsEnabled}
+		}
+		for _, asyncAPICallsEnabled := range asyncAPICallsEnabled {
+			nominatedNodeNameForExpectationEnabled := []bool{true, false}
+			if item.nominatedNodeNameForExpectationEnabled != nil {
+				nominatedNodeNameForExpectationEnabled = []bool{*item.nominatedNodeNameForExpectationEnabled}
+			}
+			for _, nominatedNodeNameForExpectationEnabled := range nominatedNodeNameForExpectationEnabled {
+				scheduleAsPodGroup := []bool{true, false}
+				if item.scheduleAsPodGroup != nil {
+					scheduleAsPodGroup = []bool{*item.scheduleAsPodGroup}
+				}
+				// Test scheduling scenarios treating the pod as individual or part of a pod group.
+				for _, scheduleAsPodGroup := range scheduleAsPodGroup {
+					t.Run(fmt.Sprintf("%s (AsyncAPICalls: %v, NominatedNodeNameForExpectation: %v, Schedule as PodGroup: %v)", item.name,
+						asyncAPICallsEnabled, nominatedNodeNameForExpectationEnabled, scheduleAsPodGroup), func(t *testing.T) {
+						if scheduleAsPodGroup {
+							// When scheduling pod as a pod group, GenericWorkload feature gate has to be enabled.
+							featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
 						}
-						logger, ctx := ktesting.NewTestContext(t)
-						var gotError error
-						var gotPod *v1.Pod
-						var gotForgetPod *v1.Pod
-						var gotAssumedPod *v1.Pod
-						var gotBinding *v1.Binding
-						var gotNominatingInfo *fwk.NominatingInfo
-
-						client := clientsetfake.NewClientset(item.sendPod)
-						informerFactory := informers.NewSharedInformerFactory(client, 0)
-						client.PrependReactor("create", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
-							if action.GetSubresource() != "binding" {
-								return false, nil, nil
-							}
-							gotBinding = action.(clienttesting.CreateAction).GetObject().(*v1.Binding)
-							return true, gotBinding, item.injectBindError
-						})
-
-						var apiDispatcher *apidispatcher.APIDispatcher
-						if asyncAPICallsEnabled {
-							apiDispatcher = apidispatcher.New(client, 16, apicalls.Relevances)
-							apiDispatcher.Run(logger)
-							defer apiDispatcher.Close()
-						}
-
-						internalCache := internalcache.New(ctx, apiDispatcher)
-						cache := &fakecache.Cache{
-							Cache: internalCache,
-							ForgetFunc: func(pod *v1.Pod) {
-								gotForgetPod = pod
-							},
-							AssumeFunc: func(pod *v1.Pod) {
-								gotAssumedPod = pod
-							},
-							IsAssumedPodFunc: func(pod *v1.Pod) bool {
-								if pod == nil || gotAssumedPod == nil {
-									return false
-								}
-								return pod.UID == gotAssumedPod.UID
-							},
-						}
-						mu := &sync.Mutex{}
-						updatedNominatedNodeName := item.sendPod.Status.NominatedNodeName
-						client.PrependReactor("patch", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
-							if action.GetSubresource() != "status" {
-								return false, nil, nil
-							}
-							patchAction := action.(clienttesting.PatchAction)
-							patch := patchAction.GetPatch()
-							patchMap := map[string]map[string]json.RawMessage{}
-							if err := json.Unmarshal(patch, &patchMap); err != nil {
-								t.Fatalf("Failed to unmarshal patch %q: %v", patch, err)
-							}
-							statusMap, ok := patchMap["status"]
-							if !ok {
-								t.Fatalf("patch doesn't include status: %q", patch)
-							}
-							nnn, ok := statusMap["nominatedNodeName"]
-							if !ok {
-								return false, nil, nil
-							}
-							mu.Lock()
-							updatedNominatedNodeName = strings.Trim(string(nnn), "\"")
-							if updatedNominatedNodeName == "null" {
-								// NNN has to be cleared with this patch.
-								updatedNominatedNodeName = ""
-							}
-							mu.Unlock()
-							return false, nil, nil
-						})
-
-						schedFramework, err := tf.NewFramework(ctx,
-							append(item.registerPluginFuncs,
-								tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
-								tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
-							),
-							testSchedulerName,
-							frameworkruntime.WithClientSet(client),
-							frameworkruntime.WithAPIDispatcher(apiDispatcher),
-							frameworkruntime.WithEventRecorder(eventBroadcaster.NewRecorder(scheme.Scheme, testSchedulerName)),
-							frameworkruntime.WithWaitingPods(frameworkruntime.NewWaitingPodsMap()),
-							frameworkruntime.WithInformerFactory(informerFactory),
-						)
-						if err != nil {
-							t.Fatal(err)
-						}
-
-						ar := metrics.NewMetricsAsyncRecorder(10, 1*time.Second, ctx.Done())
-						queue := internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar), internalqueue.WithAPIDispatcher(apiDispatcher))
-						if asyncAPICallsEnabled {
-							schedFramework.SetAPICacher(apicache.New(queue, cache))
-						}
-
-						sched := &Scheduler{
-							Cache:                                  cache,
-							client:                                 client,
-							NextPod:                                queue.Pop,
-							SchedulingQueue:                        queue,
-							Profiles:                               profile.Map{testSchedulerName: schedFramework},
-							APIDispatcher:                          apiDispatcher,
+						testFunc(t, item, scheduleAsPodGroup, schedFeatures{
+							asyncAPICallsEnabled:                   asyncAPICallsEnabled,
 							nominatedNodeNameForExpectationEnabled: nominatedNodeNameForExpectationEnabled,
-						}
-						queue.Add(logger, item.sendPod)
-
-						sched.SchedulePod = func(ctx context.Context, fwk framework.Framework, state fwk.CycleState, pod *v1.Pod) (ScheduleResult, error) {
-							return item.mockScheduleResult, item.injectSchedulingError
-						}
-						sched.FailureHandler = func(ctx context.Context, fwk framework.Framework, p *framework.QueuedPodInfo, status *fwk.Status, ni *fwk.NominatingInfo, start time.Time) {
-							gotPod = p.Pod
-							gotError = status.AsError()
-							gotNominatingInfo = ni
-
-							sched.handleSchedulingFailure(ctx, fwk, p, status, ni, start)
-						}
-						called := make(chan struct{})
-						stopFunc, err := eventBroadcaster.StartEventWatcher(func(obj runtime.Object) {
-							e, _ := obj.(*eventsv1.Event)
-							if e.Reason != item.eventReason {
-								t.Errorf("got event %v, want %v", e.Reason, item.eventReason)
-							}
-							close(called)
 						})
-						if err != nil {
-							t.Fatal(err)
-						}
-						informerFactory.Start(ctx.Done())
-						informerFactory.WaitForCacheSync(ctx.Done())
-						sched.nodeInfoSnapshot = internalcache.NewEmptySnapshot()
-						sched.ScheduleOne(ctx)
-
-						if item.podToAdmit != nil {
-							for {
-								if waitingPod := sched.Profiles[testSchedulerName].GetWaitingPod(item.podToAdmit.pod); waitingPod != nil {
-									waitingPod.Allow(item.podToAdmit.pluginName)
-									break
-								}
-							}
-						}
-
-						<-called
-
-						mu.Lock()
-						if item.expectNominatedNodeName != updatedNominatedNodeName {
-							t.Errorf("Expected nominated node name %q, got %q", item.expectNominatedNodeName, updatedNominatedNodeName)
-						}
-						mu.Unlock()
-
-						if diff := cmp.Diff(item.expectAssumedPod, gotAssumedPod); diff != "" {
-							t.Errorf("Unexpected assumed pod (-want,+got):\n%s", diff)
-						}
-						if diff := cmp.Diff(item.expectErrorPod, gotPod); diff != "" {
-							t.Errorf("Unexpected error pod (-want,+got):\n%s", diff)
-						}
-						if diff := cmp.Diff(item.expectForgetPod, gotForgetPod); diff != "" {
-							t.Errorf("Unexpected forget pod (-want,+got):\n%s", diff)
-						}
-						if item.expectError == nil || gotError == nil {
-							if !errors.Is(gotError, item.expectError) {
-								t.Errorf("Unexpected error. Wanted %v, got %v", item.expectError, gotError)
-							}
-						} else if item.expectError.Error() != gotError.Error() {
-							t.Errorf("Unexpected error. Wanted %v, got %v", item.expectError.Error(), gotError.Error())
-						}
-						if item.expectError != nil {
-							expectedNominatingInfo := &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: ""}
-							if diff := cmp.Diff(expectedNominatingInfo, gotNominatingInfo); diff != "" {
-								t.Errorf("Unexpected nominatingInfo (-want,+got):\n%s", diff)
-							}
-						}
-						if diff := cmp.Diff(item.expectBind, gotBinding); diff != "" {
-							t.Errorf("Unexpected binding (-want,+got):\n%s", diff)
-						}
-						// We have to use wait here because the Pod goes to the binding cycle in some test cases
-						// and the inflight pods might not be empty immediately at this point in such case.
-						if err := wait.PollUntilContextTimeout(ctx, time.Millisecond*200, wait.ForeverTestTimeout, false, func(ctx context.Context) (bool, error) {
-							return len(queue.InFlightPods()) == 0, nil
-						}); err != nil {
-							t.Errorf("in-flight pods should be always empty after SchedulingOne. It has %v Pods", len(queue.InFlightPods()))
-						}
-						podsInBackoffQ := queue.PodsInBackoffQ()
-						if item.expectPodInBackoffQ != nil {
-							if !podListContainsPod(podsInBackoffQ, item.expectPodInBackoffQ) {
-								t.Errorf("Expected to find pod in backoffQ, but it's not there.\nWant: %v,\ngot: %v", item.expectPodInBackoffQ, podsInBackoffQ)
-							}
-						} else {
-							if len(podsInBackoffQ) > 0 {
-								t.Errorf("Expected backoffQ to be empty, but it's not.\nGot: %v", podsInBackoffQ)
-							}
-						}
-						unschedulablePods := queue.UnschedulablePods()
-						if item.expectPodInUnschedulable != nil {
-							if !podListContainsPod(unschedulablePods, item.expectPodInUnschedulable) {
-								t.Errorf("Expected to find pod in unschedulable, but it's not there.\nWant: %v,\ngot: %v", item.expectPodInUnschedulable, unschedulablePods)
-							}
-						} else {
-							if len(unschedulablePods) > 0 {
-								t.Errorf("Expected unschedulable pods to be empty, but it's not.\nGot: %v", unschedulablePods)
-							}
-						}
-						stopFunc()
 					})
 				}
 			}
 		}
+	}
+}
+
+// unreserveAndForgetFromSnapshot restores the nomination that Assume had removed, working off the
+// Pod snapshot taken at Pop. It runs before the failure handler and outside the requeue path, so
+// neither the UID check in handleSchedulingFailure nor the one in
+// AddUnschedulablePodIfNotPresent can stop it from re-recording a nomination for a Pod that was
+// deleted and recreated meanwhile. Such an entry would be permanent, because the nominator is
+// keyed by UID and no future event for this name will ever carry the old one.
+func TestUnreserveAndForgetSkipsNominationForRecreatedPod(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	assumedPod := st.MakePod().Name("foo").Namespace("ns").UID("old-uid").Node("node1").NominatedNodeName("node1").SchedulerName(testSchedulerName).Obj()
+	// The replacement is still pending, so the nominator's existing liveness checks - the Pod
+	// exists, and it is not scheduled yet - both pass. Only the UID tells them apart.
+	recreatedPod := assumedPod.DeepCopy()
+	recreatedPod.UID = "new-uid"
+	recreatedPod.Spec.NodeName = ""
+
+	client := clientsetfake.NewClientset(recreatedPod)
+	informerFactory := informers.NewSharedInformerFactory(client, 0)
+	eventBroadcaster := events.NewBroadcaster(&events.EventSinkImpl{Interface: client.EventsV1()})
+
+	ar := metrics.NewMetricsAsyncRecorder(10, time.Second, ctx.Done())
+	queue := internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar))
+
+	schedFramework, err := tf.NewFramework(ctx,
+		[]tf.RegisterPluginFunc{
+			tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+			tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+		},
+		testSchedulerName,
+		frameworkruntime.WithClientSet(client),
+		frameworkruntime.WithEventRecorder(eventBroadcaster.NewRecorder(scheme.Scheme, testSchedulerName)),
+		frameworkruntime.WithInformerFactory(informerFactory),
+		frameworkruntime.WithPodNominator(queue),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot := internalcache.NewEmptySnapshot()
+	alg := &SchedulingAlgorithm{
+		nodeInfoSnapshot: snapshot,
+	}
+
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
+
+	podInfo := mustNewPodInfo(t, assumedPod)
+	if err := snapshot.AssumePod(podInfo); err != nil {
+		t.Fatalf("AssumePod: %v", err)
+	}
+
+	state := framework.NewCycleState()
+	state.SetPodGroupCycleState(state)
+
+	if err := alg.unreserveAndForgetFromSnapshot(ctx, state, schedFramework, &framework.QueuedPodInfo{PodInfo: podInfo}, "node1"); err != nil {
+		t.Fatalf("unreserveAndForgetFromSnapshot: %v", err)
+	}
+
+	if got := queue.NominatedPodsForNode(logger, "node1"); len(got) != 0 {
+		t.Errorf("expected the previous instance to stay out of the nominator, got %v", got)
+	}
+}
+
+func TestHandleSchedulingFailureSkipsRecreatedPod(t *testing.T) {
+	tests := []struct {
+		name         string
+		recreatedPod *v1.Pod
+	}{
+		{
+			name:         "recreated pod is still pending",
+			recreatedPod: st.MakePod().Name("foo").Namespace("ns").UID("new-uid").SchedulerName(testSchedulerName).Obj(),
+		},
+		{
+			// The UID check used to be nested inside the else branch of the NodeName check, so
+			// a recreated Pod that had already been bound skipped it entirely. The failure
+			// handler then fell through to a namespace/name-addressed status patch and stamped
+			// the previous instance's PodScheduled=False onto the recreated Pod.
+			name:         "recreated pod is already bound",
+			recreatedPod: st.MakePod().Name("foo").Namespace("ns").UID("new-uid").Node("node1").SchedulerName(testSchedulerName).Obj(),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			oldPod := st.MakePod().Name("foo").Namespace("ns").UID("old-uid").NominatedNodeName("node1").SchedulerName(testSchedulerName).Obj()
+
+			client := clientsetfake.NewClientset(oldPod)
+			informerFactory := informers.NewSharedInformerFactory(client, 0)
+			eventBroadcaster := events.NewBroadcaster(&events.EventSinkImpl{Interface: client.EventsV1()})
+
+			schedFramework, err := tf.NewFramework(ctx,
+				[]tf.RegisterPluginFunc{
+					tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+					tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+				},
+				testSchedulerName,
+				frameworkruntime.WithClientSet(client),
+				frameworkruntime.WithEventRecorder(eventBroadcaster.NewRecorder(scheme.Scheme, testSchedulerName)),
+				frameworkruntime.WithInformerFactory(informerFactory),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ar := metrics.NewMetricsAsyncRecorder(10, time.Second, ctx.Done())
+			queue := internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar))
+			sched := &Scheduler{
+				client:          client,
+				SchedulingQueue: queue,
+			}
+
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
+
+			queue.Add(ctx, oldPod)
+			popped, err := queue.Pop(logger)
+			if err != nil {
+				t.Fatalf("Pop: %v", err)
+			}
+			if got := queue.InFlightPods(); !podListContainsPod(got, oldPod) {
+				t.Fatalf("expected popped pod to be in-flight before failure handling, got %v", got)
+			}
+
+			if err := client.CoreV1().Pods(oldPod.Namespace).Delete(ctx, oldPod.Name, metav1.DeleteOptions{}); err != nil {
+				t.Fatalf("Delete old pod: %v", err)
+			}
+			if _, err := client.CoreV1().Pods(tt.recreatedPod.Namespace).Create(ctx, tt.recreatedPod, metav1.CreateOptions{}); err != nil {
+				t.Fatalf("Create recreated pod: %v", err)
+			}
+			podLister := informerFactory.Core().V1().Pods().Lister()
+			if err := wait.PollUntilContextTimeout(ctx, time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (bool, error) {
+				p, err := podLister.Pods(tt.recreatedPod.Namespace).Get(tt.recreatedPod.Name)
+				return err == nil && p.UID == tt.recreatedPod.UID, nil
+			}); err != nil {
+				t.Fatalf("informer cache did not observe recreated pod: %v", err)
+			}
+			if got := queue.NominatedPodsForNode(logger, "node1"); len(got) != 1 || got[0].GetPod().UID != oldPod.UID {
+				t.Fatalf("expected old pod to remain nominated on node1 before failure handling, got %v", got)
+			}
+
+			nominatingInfo := &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: "node1"}
+			poppedPod := popped.(*framework.QueuedPodInfo)
+			sched.handleSchedulingFailure(ctx, schedFramework, poppedPod, fwk.NewStatus(fwk.Unschedulable, "no fit"), nominatingInfo, time.Now())
+
+			if err := wait.PollUntilContextTimeout(ctx, time.Millisecond, wait.ForeverTestTimeout, false, func(context.Context) (bool, error) {
+				return len(queue.InFlightPods()) == 0, nil
+			}); err != nil {
+				t.Fatalf("in-flight pod was not cleared: %v", queue.InFlightPods())
+			}
+			if got := queue.PodsInBackoffQ(); len(got) != 0 {
+				t.Fatalf("expected recreated pod to stay out of backoffQ, got %v", got)
+			}
+			if got := queue.UnschedulablePods(); len(got) != 0 {
+				t.Fatalf("expected recreated pod to stay out of unschedulablePods, got %v", got)
+			}
+			if got := queue.NominatedPodsForNode(logger, "node1"); len(got) != 0 {
+				t.Fatalf("expected recreated pod to stay out of nominated pods, got %v", got)
+			}
+
+			updatedPod, err := client.CoreV1().Pods(tt.recreatedPod.Namespace).Get(ctx, tt.recreatedPod.Name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("Get pod: %v", err)
+			}
+			if diff := cmp.Diff(tt.recreatedPod.Status, updatedPod.Status); diff != "" {
+				t.Fatalf("expected recreated pod status to remain unchanged (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+type onRequeueSchedulingQueue struct {
+	internalqueue.SchedulingQueue
+	onRequeue func()
+}
+
+func (q *onRequeueSchedulingQueue) AddUnschedulablePodIfNotPresent(ctx context.Context, pod *framework.QueuedPodInfo, podSchedulingCycle int64) error {
+	if q.onRequeue != nil {
+		q.onRequeue()
+	}
+	return q.SchedulingQueue.AddUnschedulablePodIfNotPresent(ctx, pod, podSchedulingCycle)
+}
+
+// TestHandleSchedulingFailureSkipsSupersededPodFromQueue exercises the TOCTOU window where
+// the Pod is recreated after handleSchedulingFailure's podLister.Get read succeeds but before
+// AddUnschedulablePodIfNotPresent acquires the queue lock.
+func TestHandleSchedulingFailureSkipsSupersededPodFromQueue(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	oldPod := st.MakePod().Name("foo").Namespace("ns").UID("old-uid").NominatedNodeName("node1").SchedulerName(testSchedulerName).Obj()
+	recreatedPod := st.MakePod().Name("foo").Namespace("ns").UID("new-uid").SchedulerName(testSchedulerName).Obj()
+
+	client := clientsetfake.NewClientset(oldPod)
+	informerFactory := informers.NewSharedInformerFactory(client, 0)
+	eventRecorder := events.NewFakeRecorder(10)
+
+	schedFramework, err := tf.NewFramework(ctx,
+		[]tf.RegisterPluginFunc{
+			tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+			tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+		},
+		testSchedulerName,
+		frameworkruntime.WithClientSet(client),
+		frameworkruntime.WithEventRecorder(eventRecorder),
+		frameworkruntime.WithInformerFactory(informerFactory),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ar := metrics.NewMetricsAsyncRecorder(10, time.Second, ctx.Done())
+	realQueue := internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar))
+	wrappedQueue := &onRequeueSchedulingQueue{
+		SchedulingQueue: realQueue,
+		onRequeue: func() {
+			// Replace oldPod in both the fake client and informer store right before
+			// PriorityQueue.AddUnschedulablePodIfNotPresent acquires p.lock.
+			if err := client.CoreV1().Pods(oldPod.Namespace).Delete(ctx, oldPod.Name, metav1.DeleteOptions{}); err != nil {
+				t.Errorf("Delete old pod: %v", err)
+			}
+			if _, err := client.CoreV1().Pods(recreatedPod.Namespace).Create(ctx, recreatedPod, metav1.CreateOptions{}); err != nil {
+				t.Errorf("Create recreated pod: %v", err)
+			}
+			if err := informerFactory.Core().V1().Pods().Informer().GetStore().Update(recreatedPod); err != nil {
+				t.Errorf("store.Update recreated pod: %v", err)
+			}
+		},
+	}
+	sched := &Scheduler{
+		client:          client,
+		SchedulingQueue: wrappedQueue,
+	}
+
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
+
+	realQueue.Add(ctx, oldPod)
+	popped, err := realQueue.Pop(logger)
+	if err != nil {
+		t.Fatalf("Pop: %v", err)
+	}
+	if got := realQueue.NominatedPodsForNode(logger, "node1"); len(got) != 1 || got[0].GetPod().UID != oldPod.UID {
+		t.Fatalf("expected old pod to remain nominated on node1 before failure handling, got %v", got)
+	}
+
+	nominatingInfo := &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: "node1"}
+	poppedPod := popped.(*framework.QueuedPodInfo)
+	sched.handleSchedulingFailure(ctx, schedFramework, poppedPod, fwk.NewStatus(fwk.Unschedulable, "no fit"), nominatingInfo, time.Now())
+
+	if got := realQueue.InFlightPods(); len(got) != 0 {
+		t.Errorf("expected in-flight pod to be cleared, got %v", got)
+	}
+	if got := realQueue.PodsInBackoffQ(); len(got) != 0 {
+		t.Errorf("expected superseded pod to stay out of backoffQ, got %v", got)
+	}
+	if got := realQueue.UnschedulablePods(); len(got) != 0 {
+		t.Errorf("expected superseded pod to stay out of unschedulablePods, got %v", got)
+	}
+	if got := realQueue.NominatedPodsForNode(logger, "node1"); len(got) != 0 {
+		t.Errorf("expected superseded pod nomination to be removed, got %v", got)
+	}
+	select {
+	case ev := <-eventRecorder.Events:
+		t.Errorf("expected no FailedScheduling event for superseded pod, got %q", ev)
+	default:
+	}
+
+	updatedPod, err := client.CoreV1().Pods(recreatedPod.Namespace).Get(ctx, recreatedPod.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get pod: %v", err)
+	}
+	if diff := cmp.Diff(recreatedPod.Status, updatedPod.Status); diff != "" {
+		t.Errorf("expected recreated pod status to remain unchanged (-want,+got):\n%s", diff)
+	}
+}
+
+func TestHandleSchedulingFailureForDeferredResizePod(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, true)
+
+	logger, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	pod := st.MakePod().Name("foo").Namespace("ns").UID("pod-uid").Node("node1").SchedulerName(testSchedulerName).Obj()
+	pod.Status.Conditions = []v1.PodCondition{
+		{
+			Type:   v1.PodScheduled,
+			Status: v1.ConditionTrue,
+		},
+		{
+			Type:   v1.PodResizePending,
+			Reason: v1.PodReasonDeferred,
+		},
+	}
+
+	node := st.MakeNode().Name("node1").Obj()
+	client := clientsetfake.NewClientset(pod, node)
+	informerFactory := informers.NewSharedInformerFactory(client, 0)
+	eventBroadcaster := events.NewBroadcaster(&events.EventSinkImpl{Interface: client.EventsV1()})
+
+	schedFramework, err := tf.NewFramework(ctx,
+		[]tf.RegisterPluginFunc{
+			tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+			tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+		},
+		testSchedulerName,
+		frameworkruntime.WithClientSet(client),
+		frameworkruntime.WithEventRecorder(eventBroadcaster.NewRecorder(scheme.Scheme, testSchedulerName)),
+		frameworkruntime.WithInformerFactory(informerFactory),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ar := metrics.NewMetricsAsyncRecorder(10, time.Second, ctx.Done())
+	queue := internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar))
+	schedCache := internalcache.New(ctx, nil, false, false /* CompositePodGroup */)
+	schedCache.AddNode(logger, node)
+
+	sched := &Scheduler{
+		client:          client,
+		Cache:           schedCache,
+		SchedulingQueue: queue,
+		inPlacePodVerticalScalingSchedulerPreemptionEnabled: true,
+	}
+
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
+
+	queue.Add(ctx, pod)
+	popped, err := queue.Pop(logger)
+	if err != nil {
+		t.Fatalf("Pop: %v", err)
+	}
+	poppedPod := popped.(*framework.QueuedPodInfo)
+
+	eventCh := make(chan *eventsv1.Event, 1)
+	stopFunc, err := eventBroadcaster.StartEventWatcher(func(obj runtime.Object) {
+		if e, ok := obj.(*eventsv1.Event); ok {
+			select {
+			case eventCh <- e:
+			default:
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopFunc()
+
+	nominatingInfo := &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: "node1"}
+	sched.handleSchedulingFailure(ctx, schedFramework, poppedPod, fwk.NewStatus(fwk.Unschedulable, "no fit"), nominatingInfo, time.Now())
+
+	select {
+	case e := <-eventCh:
+		if e.Reason != "FailedScheduling" {
+			t.Errorf("expected event reason FailedScheduling, got %q", e.Reason)
+		}
+		if e.Type != v1.EventTypeWarning {
+			t.Errorf("expected event type %q, got %q", v1.EventTypeWarning, e.Type)
+		}
+		if e.Note != "no fit" {
+			t.Errorf("expected event note %q, got %q", "no fit", e.Note)
+		}
+	case <-time.After(wait.ForeverTestTimeout):
+		t.Fatal("timed out waiting for FailedScheduling event")
+	}
+
+	// Assert queue status: pod should be added back to the queue
+	_, found := queue.GetPod(ctx, pod.Name, pod.Namespace, nil)
+	if !found {
+		t.Errorf("expected pod to be in queue")
+	}
+	if got := queue.NominatedPodsForNode(logger, "node1"); len(got) != 0 {
+		t.Errorf("expected no nominated pods in queue, got %v", got)
+	}
+
+	// Retrieve the pod from client to verify status updates
+	updatedPod, err := client.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Assert PodScheduled status condition remains True
+	var gotScheduledStatus v1.ConditionStatus
+	for _, cond := range updatedPod.Status.Conditions {
+		if cond.Type == v1.PodScheduled {
+			gotScheduledStatus = cond.Status
+		}
+	}
+	if gotScheduledStatus != v1.ConditionTrue {
+		t.Errorf("expected PodScheduled condition status to remain True, got %v", gotScheduledStatus)
+	}
+
+	// Assert NominatedNodeName remains empty
+	if updatedPod.Status.NominatedNodeName != "" {
+		t.Errorf("expected NominatedNodeName to remain empty, got %q", updatedPod.Status.NominatedNodeName)
+	}
+}
+
+func TestHandleSchedulingFailureForResolvedDeferredResize(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, true)
+
+	scheduled := v1.PodCondition{Type: v1.PodScheduled, Status: v1.ConditionTrue}
+	deferred := v1.PodCondition{Type: v1.PodResizePending, Status: v1.ConditionTrue, Reason: v1.PodReasonDeferred}
+	evaluated := v1.PodCondition{Type: v1.SchedulerEvaluationCompleted, Status: v1.ConditionTrue, Reason: v1.PodReasonDeferredPodResize}
+	tests := []struct {
+		name string
+		// cachedConditions are the informer pod's conditions when the cycle fails.
+		cachedConditions []v1.PodCondition
+	}{
+		{
+			name:             "no longer deferred",
+			cachedConditions: []v1.PodCondition{scheduled},
+		},
+		{
+			name:             "scheduler evaluation already completed",
+			cachedConditions: []v1.PodCondition{scheduled, deferred, evaluated},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			pod := st.MakePod().Name("foo").Namespace("ns").UID("pod-uid").Node("node1").SchedulerName(testSchedulerName).
+				Conditions([]v1.PodCondition{scheduled, deferred}).Obj()
+			cachedPod := pod.DeepCopy()
+			cachedPod.Status.Conditions = tt.cachedConditions
+
+			node := st.MakeNode().Name("node1").Obj()
+			client := clientsetfake.NewClientset(cachedPod, node)
+			informerFactory := informers.NewSharedInformerFactory(client, 0)
+			// FakeRecorder records synchronously, so an empty channel after the call means no event.
+			recorder := events.NewFakeRecorder(1)
+			schedFramework, err := tf.NewFramework(ctx,
+				[]tf.RegisterPluginFunc{
+					tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+					tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+				},
+				testSchedulerName,
+				frameworkruntime.WithClientSet(client),
+				frameworkruntime.WithEventRecorder(recorder),
+				frameworkruntime.WithInformerFactory(informerFactory),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ar := metrics.NewMetricsAsyncRecorder(10, time.Second, ctx.Done())
+			queue := internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar))
+			sched := &Scheduler{
+				client:          client,
+				Cache:           internalcache.New(ctx, nil, false, false /* CompositePodGroup */),
+				SchedulingQueue: queue,
+				inPlacePodVerticalScalingSchedulerPreemptionEnabled: true,
+			}
+
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
+
+			queue.Add(ctx, pod)
+			popped, err := queue.Pop(logger)
+			if err != nil {
+				t.Fatalf("Pop: %v", err)
+			}
+			nominatingInfo := &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: "node1"}
+			sched.handleSchedulingFailure(ctx, schedFramework, popped.(*framework.QueuedPodInfo), fwk.NewStatus(fwk.Unschedulable, "no fit"), nominatingInfo, time.Now())
+
+			if _, found := queue.GetPod(ctx, pod.Name, pod.Namespace, nil); found {
+				t.Error("expected the pod not to be requeued")
+			}
+			select {
+			case e := <-recorder.Events:
+				t.Errorf("unexpected event for resolved deferred resize: %s", e)
+			default:
+			}
+			for _, action := range client.Actions() {
+				if action.GetVerb() == "patch" {
+					t.Errorf("unexpected patch of a running pod: %v", action)
+				}
+			}
+		})
+	}
+}
+
+func TestBindingCycleForDeferredResizeStaleGeneration(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, true)
+	logger, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	scheduled := v1.PodCondition{Type: v1.PodScheduled, Status: v1.ConditionTrue}
+	deferred := v1.PodCondition{Type: v1.PodResizePending, Status: v1.ConditionTrue, Reason: v1.PodReasonDeferred}
+
+	pod := st.MakePod().Name("foo").Namespace("ns").UID("pod-uid").Node("node1").SchedulerName(testSchedulerName).
+		Conditions([]v1.PodCondition{scheduled, deferred}).Obj()
+	pod.Generation = 1
+
+	cachedPod := pod.DeepCopy()
+	cachedPod.Generation = 2
+
+	node := st.MakeNode().Name("node1").Obj()
+	client := clientsetfake.NewClientset(cachedPod, node)
+	informerFactory := informers.NewSharedInformerFactory(client, 0)
+	recorder := events.NewFakeRecorder(10)
+
+	fts := feature.Features{EnableInPlacePodVerticalScalingSchedulerPreemption: true}
+	schedFramework, err := tf.NewFramework(ctx,
+		[]tf.RegisterPluginFunc{
+			tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+			tf.RegisterPluginAsExtensions(deferredpodscheduling.Name, frameworkruntime.FactoryAdapter(fts, deferredpodscheduling.New), "Bind"),
+			tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+		},
+		testSchedulerName,
+		frameworkruntime.WithClientSet(client),
+		frameworkruntime.WithEventRecorder(recorder),
+		frameworkruntime.WithInformerFactory(informerFactory),
+		frameworkruntime.WithWaitingPods(frameworkruntime.NewWaitingPodsMap()),
+		frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ar := metrics.NewMetricsAsyncRecorder(10, time.Second, ctx.Done())
+	queue := internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar))
+	schedCache := internalcache.New(ctx, nil, false, false /* CompositePodGroup */)
+	schedCache.AddNode(logger, node)
+	if err := schedCache.AddPod(logger, cachedPod); err != nil {
+		t.Fatal(err)
+	}
+
+	sched := &Scheduler{
+		logger:           logger,
+		client:           client,
+		Cache:            schedCache,
+		nodeInfoSnapshot: internalcache.NewEmptySnapshot(),
+		SchedulingQueue:  queue,
+		Profiles:         profile.Map{testSchedulerName: schedFramework},
+		inPlacePodVerticalScalingSchedulerPreemptionEnabled: true,
+	}
+	sched.FailureHandler = sched.handleSchedulingFailure
+	initTestAlgorithm(t, sched)
+
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
+
+	queue.Add(ctx, pod)
+	popped, err := queue.Pop(logger)
+	if err != nil {
+		t.Fatalf("Pop: %v", err)
+	}
+	poppedPod := popped.(*framework.QueuedPodInfo)
+
+	sched.runBindingCycle(ctx, framework.NewCycleState(), schedFramework, ScheduleResult{SuggestedHost: "node1"}, poppedPod, time.Now(), framework.NewPodsToActivate())
+
+	activePods := queue.PodsInActiveQ()
+	if len(activePods) != 1 || activePods[0].UID != pod.UID || activePods[0].Generation != 2 {
+		t.Fatalf("expected updated pod (generation 2) in activeQ, got %+v", activePods)
+	}
+	if inFlight := queue.InFlightPods(); len(inFlight) != 0 {
+		t.Errorf("expected no in-flight pods after stale generation handling, got %+v", inFlight)
+	}
+	requeued, found := queue.GetPod(ctx, pod.Name, pod.Namespace, nil)
+	if !found {
+		t.Fatal("expected pod to be requeued")
+	}
+	if requeued.ConsecutiveErrorsCount != 0 {
+		t.Errorf("ConsecutiveErrorsCount = %d, want 0", requeued.ConsecutiveErrorsCount)
+	}
+	select {
+	case evt := <-recorder.Events:
+		t.Errorf("unexpected event emitted: %s", evt)
+	default:
+	}
+	for _, action := range client.Actions() {
+		if action.GetVerb() == "patch" {
+			t.Errorf("unexpected status patch for stale generation: %v", action)
+		}
+	}
+}
+
+func TestBindingCycleForDeferredResizeConcurrentUpdate(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, true)
+	logger, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	scheduled := v1.PodCondition{Type: v1.PodScheduled, Status: v1.ConditionTrue}
+	deferred := v1.PodCondition{Type: v1.PodResizePending, Status: v1.ConditionTrue, Reason: v1.PodReasonDeferred}
+
+	pod := st.MakePod().Name("foo").Namespace("ns").UID("pod-uid").Node("node1").SchedulerName(testSchedulerName).
+		Conditions([]v1.PodCondition{scheduled, deferred}).Obj()
+	pod.Generation = 1
+
+	node := st.MakeNode().Name("node1").Obj()
+	client := clientsetfake.NewClientset(pod, node)
+	informerFactory := informers.NewSharedInformerFactory(client, 0)
+	recorder := events.NewFakeRecorder(10)
+
+	fts := feature.Features{EnableInPlacePodVerticalScalingSchedulerPreemption: true}
+	schedFramework, err := tf.NewFramework(ctx,
+		[]tf.RegisterPluginFunc{
+			tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+			tf.RegisterPluginAsExtensions(deferredpodscheduling.Name, frameworkruntime.FactoryAdapter(fts, deferredpodscheduling.New), "Bind"),
+			tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+		},
+		testSchedulerName,
+		frameworkruntime.WithClientSet(client),
+		frameworkruntime.WithEventRecorder(recorder),
+		frameworkruntime.WithInformerFactory(informerFactory),
+		frameworkruntime.WithWaitingPods(frameworkruntime.NewWaitingPodsMap()),
+		frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ar := metrics.NewMetricsAsyncRecorder(10, time.Second, ctx.Done())
+	queue := internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar))
+	schedCache := internalcache.New(ctx, nil, false, false /* CompositePodGroup */)
+	schedCache.AddNode(logger, node)
+	if err := schedCache.AddPod(logger, pod); err != nil {
+		t.Fatal(err)
+	}
+
+	sched := &Scheduler{
+		logger:           logger,
+		client:           client,
+		Cache:            schedCache,
+		nodeInfoSnapshot: internalcache.NewEmptySnapshot(),
+		SchedulingQueue:  queue,
+		Profiles:         profile.Map{testSchedulerName: schedFramework},
+		inPlacePodVerticalScalingSchedulerPreemptionEnabled: true,
+	}
+	sched.FailureHandler = sched.handleSchedulingFailure
+	initTestAlgorithm(t, sched)
+
+	patchIntercepted := false
+	client.PrependReactor("patch", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		patchIntercepted = true
+		// Simulate a concurrent pod update arriving while DeferredPodScheduling.Bind is in progress.
+		updatedPod := pod.DeepCopy()
+		updatedPod.Labels = map[string]string{"updated": "true"}
+		sched.updatePod(pod, updatedPod)
+		if activePods := queue.PodsInActiveQ(); len(activePods) != 0 {
+			t.Errorf("concurrent updatePod during Bind pushed pod into activeQ while in flight: %+v", activePods)
+		}
+		if inFlight := queue.InFlightPods(); len(inFlight) != 1 {
+			t.Errorf("expected pod to remain in inFlightPods during Bind, got %+v", inFlight)
+		}
+		return false, nil, nil
+	})
+
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
+
+	queue.Add(ctx, pod)
+	popped, err := queue.Pop(logger)
+	if err != nil {
+		t.Fatalf("Pop: %v", err)
+	}
+	poppedPod := popped.(*framework.QueuedPodInfo)
+
+	sched.runBindingCycle(ctx, framework.NewCycleState(), schedFramework, ScheduleResult{SuggestedHost: "node1"}, poppedPod, time.Now(), framework.NewPodsToActivate())
+
+	if !patchIntercepted {
+		t.Fatal("expected DeferredPodScheduling.Bind status patch to run")
+	}
+	if activePods := queue.PodsInActiveQ(); len(activePods) != 0 {
+		t.Errorf("expected activeQ to be empty after Bind completed, got %+v", activePods)
+	}
+	if inFlight := queue.InFlightPods(); len(inFlight) != 0 {
+		t.Errorf("expected no in-flight pods after Bind completed, got %+v", inFlight)
+	}
+	if _, found := queue.GetPod(ctx, pod.Name, pod.Namespace, nil); found {
+		t.Error("expected pod not to be in any scheduling queue after Bind completed")
+	}
+}
+
+type resizeRelevantPreBindPlugin struct {
+	tf.FakePreBindPlugin
+	preFlightCalled bool
+}
+
+func (pl *resizeRelevantPreBindPlugin) IsRelevantForPodResize() bool {
+	return true
+}
+
+func (pl *resizeRelevantPreBindPlugin) PreBindPreFlight(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) (*fwk.PreBindPreFlightResult, *fwk.Status) {
+	pl.preFlightCalled = true
+	return pl.FakePreBindPlugin.PreBindPreFlight(ctx, state, pod, nodeName)
+}
+
+func TestBindingCycleForDeferredResizeSkipsNominatedNodeName(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, true)
+	logger, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	scheduled := v1.PodCondition{Type: v1.PodScheduled, Status: v1.ConditionTrue}
+	deferred := v1.PodCondition{Type: v1.PodResizePending, Status: v1.ConditionTrue, Reason: v1.PodReasonDeferred}
+
+	pod := st.MakePod().Name("foo").Namespace("ns").UID("pod-uid").Node("node1").SchedulerName(testSchedulerName).
+		Conditions([]v1.PodCondition{scheduled, deferred}).Obj()
+	pod.Generation = 1
+
+	node := st.MakeNode().Name("node1").Obj()
+	client := clientsetfake.NewClientset(pod, node)
+	informerFactory := informers.NewSharedInformerFactory(client, 0)
+	recorder := events.NewFakeRecorder(10)
+
+	preBindPlugin := &resizeRelevantPreBindPlugin{}
+	fts := feature.Features{EnableInPlacePodVerticalScalingSchedulerPreemption: true}
+	schedFramework, err := tf.NewFramework(ctx,
+		[]tf.RegisterPluginFunc{
+			tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+			tf.RegisterPreBindPlugin(preBindPlugin.Name(), func(context.Context, runtime.Object, fwk.Handle) (fwk.Plugin, error) {
+				return preBindPlugin, nil
+			}),
+			tf.RegisterPluginAsExtensions(deferredpodscheduling.Name, frameworkruntime.FactoryAdapter(fts, deferredpodscheduling.New), "Bind"),
+			tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+		},
+		testSchedulerName,
+		frameworkruntime.WithClientSet(client),
+		frameworkruntime.WithEventRecorder(recorder),
+		frameworkruntime.WithInformerFactory(informerFactory),
+		frameworkruntime.WithWaitingPods(frameworkruntime.NewWaitingPodsMap()),
+		frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ar := metrics.NewMetricsAsyncRecorder(10, time.Second, ctx.Done())
+	queue := internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar))
+	schedCache := internalcache.New(ctx, nil, false, false /* CompositePodGroup */)
+	schedCache.AddNode(logger, node)
+	if err := schedCache.AddPod(logger, pod); err != nil {
+		t.Fatal(err)
+	}
+
+	sched := &Scheduler{
+		logger:                                 logger,
+		client:                                 client,
+		Cache:                                  schedCache,
+		nodeInfoSnapshot:                       internalcache.NewEmptySnapshot(),
+		SchedulingQueue:                        queue,
+		Profiles:                               profile.Map{testSchedulerName: schedFramework},
+		nominatedNodeNameForExpectationEnabled: true,
+		inPlacePodVerticalScalingSchedulerPreemptionEnabled: true,
+	}
+	sched.FailureHandler = sched.handleSchedulingFailure
+	initTestAlgorithm(t, sched)
+
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
+
+	queue.Add(ctx, pod)
+	popped, err := queue.Pop(logger)
+	if err != nil {
+		t.Fatalf("Pop: %v", err)
+	}
+	poppedPod := popped.(*framework.QueuedPodInfo)
+
+	sched.runBindingCycle(ctx, framework.NewCycleState(), schedFramework, ScheduleResult{SuggestedHost: "node1"}, poppedPod, time.Now(), framework.NewPodsToActivate())
+
+	if preBindPlugin.preFlightCalled {
+		t.Error("expected PreBindPreFlight to be skipped for deferred resize pod")
+	}
+	updatedPod, err := client.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Get pod: %v", err)
+	}
+	if updatedPod.Status.NominatedNodeName != "" {
+		t.Errorf("Status.NominatedNodeName = %q, want empty", updatedPod.Status.NominatedNodeName)
+	}
+	if !schedutil.IsPodResizeSchedulerEvaluationCompleted(updatedPod) {
+		t.Error("expected SchedulerEvaluationCompleted condition to be set")
+	}
+}
+
+// callRecordingQueue records the order of the calls with which
+// handleSchedulingFailure nominates a pod and adds it back to the queue.
+type callRecordingQueue struct {
+	internalqueue.SchedulingQueue
+	calls []string
+}
+
+func (q *callRecordingQueue) AddNominatedPod(logger klog.Logger, pi fwk.PodInfo, nominatingInfo *fwk.NominatingInfo) {
+	q.calls = append(q.calls, "AddNominatedPod")
+	q.SchedulingQueue.AddNominatedPod(logger, pi, nominatingInfo)
+}
+
+func (q *callRecordingQueue) AddUnschedulablePodIfNotPresent(ctx context.Context, pInfo *framework.QueuedPodInfo, podSchedulingCycle int64) error {
+	q.calls = append(q.calls, "AddUnschedulablePodIfNotPresent")
+	return q.SchedulingQueue.AddUnschedulablePodIfNotPresent(ctx, pInfo, podSchedulingCycle)
+}
+
+// TestHandleSchedulingFailureNominatesBeforeRequeue checks that with the
+// DRAPreemption feature gate, handleSchedulingFailure updates the nomination
+// of the pod before it adds the pod back to the queue. In the other order, the
+// scheduling goroutine can pop the pod and nominate it again before a binding
+// goroutine applies the result of the failed attempt, which would overwrite
+// the newer nomination.
+func TestHandleSchedulingFailureNominatesBeforeRequeue(t *testing.T) {
+	for _, draPreemption := range []bool{false, true} {
+		t.Run(fmt.Sprintf("DRAPreemption=%v", draPreemption), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAPreemption, draPreemption)
+			logger, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			pod := st.MakePod().Name("foo").Namespace("ns").UID("pod-uid").SchedulerName(testSchedulerName).Obj()
+			client := clientsetfake.NewClientset(pod)
+			informerFactory := informers.NewSharedInformerFactory(client, 0)
+			eventBroadcaster := events.NewBroadcaster(&events.EventSinkImpl{Interface: client.EventsV1()})
+			ar := metrics.NewMetricsAsyncRecorder(10, time.Second, ctx.Done())
+			queue := &callRecordingQueue{SchedulingQueue: internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar))}
+			schedFramework, err := tf.NewFramework(ctx,
+				[]tf.RegisterPluginFunc{
+					tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+					tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+				},
+				testSchedulerName,
+				frameworkruntime.WithClientSet(client),
+				frameworkruntime.WithEventRecorder(eventBroadcaster.NewRecorder(scheme.Scheme, testSchedulerName)),
+				frameworkruntime.WithInformerFactory(informerFactory),
+				frameworkruntime.WithPodNominator(queue.SchedulingQueue),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sched := &Scheduler{client: client, SchedulingQueue: queue}
+
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
+
+			queue.Add(ctx, pod)
+			popped, err := queue.Pop(logger)
+			if err != nil {
+				t.Fatalf("Pop: %v", err)
+			}
+			nominatingInfo := &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: "node1"}
+			sched.handleSchedulingFailure(ctx, schedFramework, popped.(*framework.QueuedPodInfo), fwk.NewStatus(fwk.Unschedulable, "no fit"), nominatingInfo, time.Now())
+
+			wantCalls := []string{"AddUnschedulablePodIfNotPresent", "AddNominatedPod"}
+			if draPreemption {
+				wantCalls = []string{"AddNominatedPod", "AddUnschedulablePodIfNotPresent"}
+			}
+			if diff := cmp.Diff(wantCalls, queue.calls); diff != "" {
+				t.Errorf("Unexpected order of queue calls (-want,+got):\n%s", diff)
+			}
+			if got := queue.NominatedPodsForNode(logger, "node1"); len(got) != 1 {
+				t.Errorf("Nominated pods of node1: got %d, want 1", len(got))
+			}
+		})
+	}
+}
+
+// TestHandleSchedulingFailureOfAssumedPodRequeuesBlockedPods checks that with
+// the DRAPreemption feature gate, the pods blocked by the nomination of a pod
+// are requeued when Reserve or Permit rejected that pod after it got assumed
+// on its nominated node, also when the pod is not added back to the queue
+// because it is gone from the informer cache.
+func TestHandleSchedulingFailureOfAssumedPodRequeuesBlockedPods(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAPreemption, true)
+	logger, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	pod := st.MakePod().Name("foo").Namespace("ns").UID("pod-uid").Priority(highPriority).SchedulerName(testSchedulerName).Obj()
+	blockedPod := st.MakePod().Name("blocked").Namespace("ns").UID("blocked-uid").Priority(lowPriority).SchedulerName(testSchedulerName).Obj()
+	client := clientsetfake.NewClientset(pod, blockedPod)
+	informerFactory := informers.NewSharedInformerFactory(client, 0)
+	podStore := informerFactory.Core().V1().Pods().Informer().GetStore()
+	for _, p := range []*v1.Pod{pod, blockedPod} {
+		if err := podStore.Add(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventBroadcaster := events.NewBroadcaster(&events.EventSinkImpl{Interface: client.EventsV1()})
+	ar := metrics.NewMetricsAsyncRecorder(10, time.Second, ctx.Done())
+	queueingHintMap := internalqueue.QueueingHintMapPerProfile{
+		testSchedulerName: {
+			framework.EventAssignedPodDelete: {
+				{
+					PluginName: "fooPlugin",
+					QueueingHintFn: func(klog.Logger, *v1.Pod, interface{}, interface{}) (fwk.QueueingHint, error) {
+						return fwk.Queue, nil
+					},
+				},
+			},
+		},
+	}
+	queue := internalqueue.NewSchedulingQueue(nil, informerFactory,
+		internalqueue.WithMetricsRecorder(ar),
+		internalqueue.WithQueueingHintMapPerProfile(queueingHintMap))
+	schedFramework, err := tf.NewFramework(ctx,
+		[]tf.RegisterPluginFunc{
+			tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+			tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+		},
+		testSchedulerName,
+		frameworkruntime.WithClientSet(client),
+		frameworkruntime.WithEventRecorder(eventBroadcaster.NewRecorder(scheme.Scheme, testSchedulerName)),
+		frameworkruntime.WithInformerFactory(informerFactory),
+		frameworkruntime.WithPodNominator(queue),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sched := &Scheduler{client: client, SchedulingQueue: queue}
+
+	// blockedPod was rejected while pod was nominated to node1.
+	queue.Add(ctx, blockedPod)
+	popped, err := queue.Pop(logger)
+	if err != nil {
+		t.Fatalf("Pop: %v", err)
+	}
+	blockedPodInfo := popped.(*framework.QueuedPodInfo)
+	blockedPodInfo.UnschedulablePlugins = sets.New("fooPlugin")
+	if err := queue.AddUnschedulablePodIfNotPresent(ctx, blockedPodInfo, queue.SchedulingCycle()); err != nil {
+		t.Fatalf("AddUnschedulablePodIfNotPresent: %v", err)
+	}
+
+	// pod got assumed on its nominated node, then Reserve rejected it.
+	queue.Add(ctx, pod)
+	popped, err = queue.Pop(logger)
+	if err != nil {
+		t.Fatalf("Pop: %v", err)
+	}
+	podInfo := popped.(*framework.QueuedPodInfo)
+	queue.AddNominatedPod(logger, podInfo.PodInfo, &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: "node1"})
+	assumedPodInfo := podInfo.DeepCopy()
+	assumedPodInfo.Pod.Spec.NodeName = "node1"
+	// The pod got deleted in the meantime: the informer cache doesn't have
+	// it anymore, but the event handler has not removed it from the queue yet.
+	if err := podStore.Delete(pod); err != nil {
+		t.Fatal(err)
+	}
+
+	sched.handleSchedulingFailure(ctx, schedFramework, assumedPodInfo, fwk.NewStatus(fwk.Unschedulable, "reserve rejected"), clearNominatedNode, time.Now())
+
+	if got := queue.NominatedPodsForNode(logger, "node1"); len(got) != 0 {
+		t.Errorf("Nominated pods of node1: got %d, want 0", len(got))
+	}
+	if got := queue.UnschedulablePods(); podListContainsPod(got, blockedPod) {
+		t.Errorf("Pod blocked by the nomination was not requeued, unschedulable pods: %v", got)
+	}
+}
+
+func TestHandleSchedulingFailure_PodGroupFitErrorCloned(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
+
+	logger, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	pg := st.MakePodGroup().Name("pg1").Namespace("ns").MinCount(2).Obj()
+	pod1 := st.MakePod().Name("pod1").Namespace("ns").UID("uid1").PodGroupName("pg1").SchedulerName(testSchedulerName).Obj()
+	pod2 := st.MakePod().Name("pod2").Namespace("ns").UID("uid2").PodGroupName("pg1").SchedulerName(testSchedulerName).Obj()
+
+	client := clientsetfake.NewClientset(pod1, pod2)
+	informerFactory := informers.NewSharedInformerFactory(client, 0)
+
+	schedFramework, err := tf.NewFramework(ctx,
+		[]tf.RegisterPluginFunc{
+			tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+			tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+		},
+		testSchedulerName,
+		frameworkruntime.WithClientSet(client),
+		frameworkruntime.WithEventRecorder(events.NewFakeRecorder(100)),
+		frameworkruntime.WithInformerFactory(informerFactory),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ar := metrics.NewMetricsAsyncRecorder(10, time.Second, ctx.Done())
+	queue := internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar))
+	sched := &Scheduler{
+		client:          client,
+		SchedulingQueue: queue,
+	}
+
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
+
+	queue.AddGenericPodGroup(logger, fwk.NewGenericPodGroup(pg))
+	queue.Add(ctx, pod1)
+	queue.Add(ctx, pod2)
+
+	entity, err := queue.Pop(logger)
+	if err != nil {
+		t.Fatalf("Failed to pop pod group: %v", err)
+	}
+	pgInfo := entity.(*framework.QueuedPodGroupInfo)
+
+	var poppedPods []*framework.QueuedPodInfo
+	for pInfo := range pgInfo.ForEachPodInfo() {
+		poppedPods = append(poppedPods, pInfo)
+	}
+	if len(poppedPods) != 2 {
+		t.Fatalf("Expected 2 popped pods, got %d", len(poppedPods))
+	}
+
+	fitError := &podGroupFitError{
+		status:               fwk.NewStatus(fwk.Unschedulable, "pod group unschedulable"),
+		unschedulablePlugins: sets.New("pluginA", "pluginB"),
+		pendingPlugins:       sets.New("pluginC"),
+	}
+	status := fwk.NewStatus(fwk.Unschedulable, "gang unschedulable").WithError(fitError)
+
+	for _, pInfo := range poppedPods {
+		sched.handleSchedulingFailure(ctx, schedFramework, pInfo, status.Clone(), nil, time.Now())
+	}
+
+	queuedPod1, ok := queue.GetPod(ctx, pod1.Name, pod1.Namespace, pod1.Spec.SchedulingGroup)
+	if !ok {
+		t.Fatalf("Failed to get pod1 from the queue")
+	}
+	queuedPod2, ok := queue.GetPod(ctx, pod2.Name, pod2.Namespace, pod2.Spec.SchedulingGroup)
+	if !ok {
+		t.Fatalf("Failed to get pod2 from the queue")
+	}
+
+	wantUnschedulable := sets.New("pluginA", "pluginB")
+	wantPending := sets.New("pluginC")
+
+	if diff := cmp.Diff(wantUnschedulable, queuedPod1.UnschedulablePlugins); diff != "" {
+		t.Fatalf("Unexpected unschedulablePlugins for pod1 (-want, +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(wantPending, queuedPod1.PendingPlugins); diff != "" {
+		t.Fatalf("Unexpected pendingPlugins for pod1 (-want, +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(wantUnschedulable, queuedPod2.UnschedulablePlugins); diff != "" {
+		t.Fatalf("Unexpected unschedulablePlugins for pod2 (-want, +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(wantPending, queuedPod2.PendingPlugins); diff != "" {
+		t.Fatalf("Unexpected pendingPlugins for pod2 (-want, +got):\n%s", diff)
+	}
+
+	// Verify mutations to each plugin sets don't propagate to others.
+	queuedPod1.UnschedulablePlugins.Insert("pluginPod1")
+	queuedPod1.PendingPlugins.Insert("pluginPod1")
+	queuedPod2.UnschedulablePlugins.Insert("pluginPod2")
+	queuedPod2.PendingPlugins.Insert("pluginPod2")
+	fitError.unschedulablePlugins.Insert("pluginFit")
+	fitError.pendingPlugins.Insert("pluginFit")
+
+	if diff := cmp.Diff(sets.New("pluginA", "pluginB", "pluginPod1"), queuedPod1.UnschedulablePlugins); diff != "" {
+		t.Fatalf("Unexpected unschedulablePlugins for pod1 (-want, +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(sets.New("pluginC", "pluginPod1"), queuedPod1.PendingPlugins); diff != "" {
+		t.Fatalf("Unexpected pendingPlugins for pod1 (-want, +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(sets.New("pluginA", "pluginB", "pluginPod2"), queuedPod2.UnschedulablePlugins); diff != "" {
+		t.Fatalf("Unexpected unschedulablePlugins for pod2 (-want, +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(sets.New("pluginC", "pluginPod2"), queuedPod2.PendingPlugins); diff != "" {
+		t.Fatalf("Unexpected pendingPlugins for pod2 (-want, +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(sets.New("pluginA", "pluginB", "pluginFit"), fitError.unschedulablePlugins); diff != "" {
+		t.Fatalf("Unexpected unschedulablePlugins for fitError (-want, +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(sets.New("pluginC", "pluginFit"), fitError.pendingPlugins); diff != "" {
+		t.Fatalf("Unexpected pendingPlugins for fitError (-want, +got):\n%s", diff)
 	}
 }
 
@@ -1391,7 +2629,7 @@ func TestSignatures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			signature := schedFramework.SignPod(ctx, podWithID("foo", ""), true)
+			signature := schedFramework.SignPod(ctx, podWithID("foo", ""))
 			if !bytes.Equal(signature, item.expectedSignature) {
 				t.Fatal(fmt.Errorf("Test %s got signature %s, expected %s", item.name, signature, item.expectedSignature))
 			}
@@ -1554,172 +2792,169 @@ func TestScheduleOneMarksPodAsProcessedBeforePreBind(t *testing.T) {
 		},
 	}
 
-	for _, qHintEnabled := range []bool{true, false} {
-		for _, asyncAPICallsEnabled := range []bool{true, false} {
-			for _, item := range table {
-				t.Run(fmt.Sprintf("%s (Queueing hints enabled: %v, Async API calls enabled: %v)", item.name, qHintEnabled, asyncAPICallsEnabled), func(t *testing.T) {
-					if !qHintEnabled {
-						featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.33"))
-						featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SchedulerQueueingHints, false)
-					}
-					logger, ctx := ktesting.NewTestContext(t)
-					var gotError error
-					var gotPod *v1.Pod
-					var gotAssumedPod *v1.Pod
-					var gotBinding *v1.Binding
-					var gotCallsToFailureHandler int
-					var gotPodIsInFlightAtFailureHandler bool
-					var gotPodIsInFlightAtWaitOnPermit bool
-					var gotPodIsInFlightAtRunPreBindPlugins bool
+	for _, asyncAPICallsEnabled := range []bool{true, false} {
+		for _, item := range table {
+			t.Run(fmt.Sprintf("%s (Async API calls enabled: %v)", item.name, asyncAPICallsEnabled), func(t *testing.T) {
+				logger, ctx := ktesting.NewTestContext(t)
+				var gotError error
+				var gotPod *v1.Pod
+				var gotAssumedPod *v1.Pod
+				var gotBinding *v1.Binding
+				var gotCallsToFailureHandler int
+				var gotPodIsInFlightAtFailureHandler bool
+				var gotPodIsInFlightAtWaitOnPermit bool
+				var gotPodIsInFlightAtRunPreBindPlugins bool
 
-					client := clientsetfake.NewClientset(item.sendPod)
-					client.PrependReactor("create", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
-						if action.GetSubresource() != "binding" {
-							return false, nil, nil
-						}
-						gotBinding = action.(clienttesting.CreateAction).GetObject().(*v1.Binding)
-						return true, gotBinding, item.injectBindError
-					})
-
-					var apiDispatcher *apidispatcher.APIDispatcher
-					if asyncAPICallsEnabled {
-						apiDispatcher = apidispatcher.New(client, 16, apicalls.Relevances)
-						apiDispatcher.Run(logger)
-						defer apiDispatcher.Close()
+				client := clientsetfake.NewClientset(item.sendPod)
+				client.PrependReactor("create", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+					if action.GetSubresource() != "binding" {
+						return false, nil, nil
 					}
-
-					internalCache := internalcache.New(ctx, apiDispatcher)
-					cache := &fakecache.Cache{
-						Cache: internalCache,
-						ForgetFunc: func(pod *v1.Pod) {
-						},
-						AssumeFunc: func(pod *v1.Pod) {
-							gotAssumedPod = pod
-						},
-						IsAssumedPodFunc: func(pod *v1.Pod) bool {
-							if pod == nil || gotAssumedPod == nil {
-								return false
-							}
-							return pod.UID == gotAssumedPod.UID
-						},
-					}
-
-					informerFactory := informers.NewSharedInformerFactory(client, 0)
-					ar := metrics.NewMetricsAsyncRecorder(10, 1*time.Second, ctx.Done())
-					queue := internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar), internalqueue.WithAPIDispatcher(apiDispatcher))
-
-					schedFramework, err := NewFakeFramework(
-						ctx,
-						queue,
-						append(item.registerPluginFuncs,
-							tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
-							tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
-						),
-						testSchedulerName,
-						frameworkruntime.WithClientSet(client),
-						frameworkruntime.WithAPIDispatcher(apiDispatcher),
-						frameworkruntime.WithEventRecorder(eventBroadcaster.NewRecorder(scheme.Scheme, testSchedulerName)),
-						frameworkruntime.WithWaitingPods(frameworkruntime.NewWaitingPodsMap()),
-					)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if asyncAPICallsEnabled {
-						schedFramework.SetAPICacher(apicache.New(queue, cache))
-					}
-
-					schedFramework.waitOnPermitFn = func(_ context.Context, pod *v1.Pod) *fwk.Status {
-						gotPodIsInFlightAtWaitOnPermit = podListContainsPod(schedFramework.queue.InFlightPods(), pod)
-						return item.mockWaitOnPermitResult
-					}
-					schedFramework.runPreBindPluginsFn = func(_ context.Context, _ fwk.CycleState, pod *v1.Pod, _ string) *fwk.Status {
-						gotPodIsInFlightAtRunPreBindPlugins = podListContainsPod(schedFramework.queue.InFlightPods(), pod)
-						return item.mockRunPreBindPluginsResult
-					}
-
-					sched := &Scheduler{
-						Cache:           cache,
-						client:          client,
-						NextPod:         queue.Pop,
-						SchedulingQueue: queue,
-						Profiles:        profile.Map{testSchedulerName: schedFramework},
-						APIDispatcher:   apiDispatcher,
-					}
-					queue.Add(logger, item.sendPod)
-
-					sched.SchedulePod = func(ctx context.Context, fwk framework.Framework, state fwk.CycleState, pod *v1.Pod) (ScheduleResult, error) {
-						return item.mockScheduleResult, item.injectSchedulingError
-					}
-					sched.FailureHandler = func(_ context.Context, fwk framework.Framework, p *framework.QueuedPodInfo, status *fwk.Status, _ *fwk.NominatingInfo, _ time.Time) {
-						gotCallsToFailureHandler++
-						gotPodIsInFlightAtFailureHandler = podListContainsPod(queue.InFlightPods(), p.Pod)
-
-						gotPod = p.Pod
-						gotError = status.AsError()
-
-						msg := truncateMessage(gotError.Error())
-						fwk.EventRecorder().Eventf(p.Pod, nil, v1.EventTypeWarning, "FailedScheduling", "Scheduling", msg)
-
-						queue.Done(p.Pod.UID)
-					}
-					called := make(chan struct{})
-					stopFunc, err := eventBroadcaster.StartEventWatcher(func(obj runtime.Object) {
-						e, _ := obj.(*eventsv1.Event)
-						if e.Reason != item.eventReason {
-							t.Errorf("got event %v, want %v", e.Reason, item.eventReason)
-						}
-						close(called)
-					})
-					if err != nil {
-						t.Fatal(err)
-					}
-					sched.nodeInfoSnapshot = internalcache.NewEmptySnapshot()
-					sched.ScheduleOne(ctx)
-					<-called
-
-					if diff := cmp.Diff(item.expectAssumedPod, gotAssumedPod); diff != "" {
-						t.Errorf("Unexpected assumed pod (-want,+got):\n%s", diff)
-					}
-					if diff := cmp.Diff(item.expectErrorPod, gotPod); diff != "" {
-						t.Errorf("Unexpected error pod (-want,+got):\n%s", diff)
-					}
-					if item.expectError == nil || gotError == nil {
-						if !errors.Is(gotError, item.expectError) {
-							t.Errorf("Unexpected error. Wanted %v, got %v", item.expectError, gotError)
-						}
-					} else if item.expectError.Error() != gotError.Error() {
-						t.Errorf("Unexpected error. Wanted %v, got %v", item.expectError.Error(), gotError.Error())
-					}
-					if diff := cmp.Diff(item.expectBind, gotBinding); diff != "" {
-						t.Errorf("Unexpected binding (-want,+got):\n%s", diff)
-					}
-					if item.expectError != nil && gotCallsToFailureHandler != 1 {
-						t.Errorf("expected 1 call to FailureHandlerFn, got %v", gotCallsToFailureHandler)
-					}
-					if item.expectError == nil && gotCallsToFailureHandler != 0 {
-						t.Errorf("expected 0 calls to FailureHandlerFn, got %v", gotCallsToFailureHandler)
-					}
-					if (item.expectPodIsInFlightAtFailureHandler && qHintEnabled) != gotPodIsInFlightAtFailureHandler {
-						t.Errorf("unexpected pod being in flight in FailureHandlerFn, expected %v but got %v.",
-							item.expectPodIsInFlightAtFailureHandler, gotPodIsInFlightAtFailureHandler)
-					}
-					if (item.expectPodIsInFlightAtWaitOnPermit && qHintEnabled) != gotPodIsInFlightAtWaitOnPermit {
-						t.Errorf("unexpected pod being in flight at start of WaitOnPermit, expected %v but got %v",
-							item.expectPodIsInFlightAtWaitOnPermit, gotPodIsInFlightAtWaitOnPermit)
-					}
-					if gotPodIsInFlightAtRunPreBindPlugins {
-						t.Errorf("unexpected pod being in flight at start of RunPreBindPlugins")
-					}
-					// We have to use wait here
-					// because the Pod goes to the binding cycle in some test cases and the inflight pods might not be empty immediately at this point in such case.
-					if err := wait.PollUntilContextTimeout(ctx, time.Millisecond*200, wait.ForeverTestTimeout, false, func(ctx context.Context) (bool, error) {
-						return len(queue.InFlightPods()) == 0, nil
-					}); err != nil {
-						t.Errorf("in-flight pods should be always empty after SchedulingOne. It has %v Pods", len(queue.InFlightPods()))
-					}
-					stopFunc()
+					gotBinding = action.(clienttesting.CreateAction).GetObject().(*v1.Binding)
+					return true, gotBinding, item.injectBindError
 				})
-			}
+
+				var apiDispatcher *apidispatcher.APIDispatcher
+				if asyncAPICallsEnabled {
+					apiDispatcher = apidispatcher.New(client, 16, apicalls.Relevances)
+					apiDispatcher.Run(logger)
+					defer apiDispatcher.Close()
+				}
+
+				internalCache := internalcache.New(ctx, apiDispatcher, false, false)
+				cache := &fakecache.Cache{
+					Cache: internalCache,
+					ForgetFunc: func(pod *v1.Pod) {
+					},
+					AssumeFunc: func(pod *v1.Pod) {
+						gotAssumedPod = pod
+					},
+					IsAssumedPodFunc: func(pod *v1.Pod) bool {
+						if pod == nil || gotAssumedPod == nil {
+							return false
+						}
+						return pod.UID == gotAssumedPod.UID
+					},
+				}
+
+				informerFactory := informers.NewSharedInformerFactory(client, 0)
+				ar := metrics.NewMetricsAsyncRecorder(10, 1*time.Second, ctx.Done())
+				queue := internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar), internalqueue.WithAPIDispatcher(apiDispatcher))
+
+				schedFramework, err := NewFakeFramework(
+					ctx,
+					queue,
+					append(item.registerPluginFuncs,
+						tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+						tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+					),
+					testSchedulerName,
+					frameworkruntime.WithClientSet(client),
+					frameworkruntime.WithAPIDispatcher(apiDispatcher),
+					frameworkruntime.WithEventRecorder(eventBroadcaster.NewRecorder(scheme.Scheme, testSchedulerName)),
+					frameworkruntime.WithWaitingPods(frameworkruntime.NewWaitingPodsMap()),
+					frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if asyncAPICallsEnabled {
+					schedFramework.SetAPICacher(apicache.New(queue, cache))
+				}
+
+				schedFramework.waitOnPermitFn = func(_ context.Context, pod *v1.Pod) *fwk.Status {
+					gotPodIsInFlightAtWaitOnPermit = podListContainsPod(schedFramework.queue.InFlightPods(), pod)
+					return item.mockWaitOnPermitResult
+				}
+				schedFramework.runPreBindPluginsFn = func(_ context.Context, _ fwk.CycleState, pod *v1.Pod, _ string) *fwk.Status {
+					gotPodIsInFlightAtRunPreBindPlugins = podListContainsPod(schedFramework.queue.InFlightPods(), pod)
+					return item.mockRunPreBindPluginsResult
+				}
+
+				sched := &Scheduler{
+					Cache:            cache,
+					client:           client,
+					NextEntity:       queue.Pop,
+					SchedulingQueue:  queue,
+					Profiles:         profile.Map{testSchedulerName: schedFramework},
+					APIDispatcher:    apiDispatcher,
+					nodeInfoSnapshot: internalcache.NewEmptySnapshot(),
+				}
+				initTestAlgorithm(t, sched)
+				queue.Add(ctx, item.sendPod)
+
+				sched.SchedulePod = func(ctx context.Context, fwk framework.Framework, state fwk.CycleState, podInfo *framework.QueuedPodInfo) (ScheduleResult, error) {
+					return item.mockScheduleResult, item.injectSchedulingError
+				}
+				sched.FailureHandler = func(ctx context.Context, fwk framework.Framework, p *framework.QueuedPodInfo, status *fwk.Status, _ *fwk.NominatingInfo, _ time.Time) {
+					gotCallsToFailureHandler++
+					gotPodIsInFlightAtFailureHandler = podListContainsPod(queue.InFlightPods(), p.Pod)
+
+					gotPod = p.Pod
+					gotError = status.AsError()
+
+					msg := truncateMessage(gotError.Error())
+					fwk.EventRecorder().WithLogger(klog.FromContext(ctx)).Eventf(p.Pod, nil, v1.EventTypeWarning, "FailedScheduling", "Scheduling", msg)
+
+					queue.Done(p.Pod.UID)
+				}
+				called := make(chan struct{})
+				stopFunc, err := eventBroadcaster.StartEventWatcher(func(obj runtime.Object) {
+					e, _ := obj.(*eventsv1.Event)
+					if e.Reason != item.eventReason {
+						t.Errorf("got event %v, want %v", e.Reason, item.eventReason)
+					}
+					close(called)
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				sched.nodeInfoSnapshot = internalcache.NewEmptySnapshot()
+				sched.ScheduleOne(ctx)
+				<-called
+
+				if diff := cmp.Diff(item.expectAssumedPod, gotAssumedPod); diff != "" {
+					t.Errorf("Unexpected assumed pod (-want,+got):\n%s", diff)
+				}
+				if diff := cmp.Diff(item.expectErrorPod, gotPod); diff != "" {
+					t.Errorf("Unexpected error pod (-want,+got):\n%s", diff)
+				}
+				if item.expectError == nil || gotError == nil {
+					if !errors.Is(gotError, item.expectError) {
+						t.Errorf("Unexpected error. Wanted %v, got %v", item.expectError, gotError)
+					}
+				} else if item.expectError.Error() != gotError.Error() {
+					t.Errorf("Unexpected error. Wanted %v, got %v", item.expectError.Error(), gotError.Error())
+				}
+				if diff := cmp.Diff(item.expectBind, gotBinding); diff != "" {
+					t.Errorf("Unexpected binding (-want,+got):\n%s", diff)
+				}
+				if item.expectError != nil && gotCallsToFailureHandler != 1 {
+					t.Errorf("expected 1 call to FailureHandlerFn, got %v", gotCallsToFailureHandler)
+				}
+				if item.expectError == nil && gotCallsToFailureHandler != 0 {
+					t.Errorf("expected 0 calls to FailureHandlerFn, got %v", gotCallsToFailureHandler)
+				}
+				if item.expectPodIsInFlightAtFailureHandler != gotPodIsInFlightAtFailureHandler {
+					t.Errorf("unexpected pod being in flight in FailureHandlerFn, expected %v but got %v.",
+						item.expectPodIsInFlightAtFailureHandler, gotPodIsInFlightAtFailureHandler)
+				}
+				if item.expectPodIsInFlightAtWaitOnPermit != gotPodIsInFlightAtWaitOnPermit {
+					t.Errorf("unexpected pod being in flight at start of WaitOnPermit, expected %v but got %v",
+						item.expectPodIsInFlightAtWaitOnPermit, gotPodIsInFlightAtWaitOnPermit)
+				}
+				if gotPodIsInFlightAtRunPreBindPlugins {
+					t.Errorf("unexpected pod being in flight at start of RunPreBindPlugins")
+				}
+				// We have to use wait here
+				// because the Pod goes to the binding cycle in some test cases and the inflight pods might not be empty immediately at this point in such case.
+				if err := wait.PollUntilContextTimeout(ctx, time.Millisecond*200, wait.ForeverTestTimeout, false, func(ctx context.Context) (bool, error) {
+					return len(queue.InFlightPods()) == 0, nil
+				}); err != nil {
+					t.Errorf("in-flight pods should be always empty after SchedulingOne. It has %v Pods", len(queue.InFlightPods()))
+				}
+				stopFunc()
+			})
 		}
 	}
 }
@@ -1736,6 +2971,9 @@ type FakeFramework struct {
 func NewFakeFramework(ctx context.Context, schedQueue internalqueue.SchedulingQueue, fns []tf.RegisterPluginFunc,
 	profileName string, opts ...frameworkruntime.Option) (*FakeFramework, error) {
 	fwk, err := tf.NewFramework(ctx, fns, profileName, opts...)
+	if fwk != nil {
+		fwk.SetPodNominator(schedQueue)
+	}
 	return &FakeFramework{
 			Framework: fwk,
 			queue:     schedQueue},
@@ -1776,7 +3014,7 @@ func TestSchedulerNoPhantomPodAfterDelete(t *testing.T) {
 				defer apiDispatcher.Close()
 			}
 
-			scache := internalcache.New(ctx, apiDispatcher)
+			scache := internalcache.New(ctx, apiDispatcher, false, false)
 			firstPod := podWithPort("pod.Name", "", 8080)
 			node := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1", UID: types.UID("node1")}}
 			scache.AddNode(logger, &node)
@@ -1865,7 +3103,7 @@ func TestSchedulerFailedSchedulingReasons(t *testing.T) {
 				defer apiDispatcher.Close()
 			}
 
-			scache := internalcache.New(ctx, apiDispatcher)
+			scache := internalcache.New(ctx, apiDispatcher, false, false)
 
 			// Design the baseline for the pods, and we will make nodes that don't fit it later.
 			var cpu = int64(4)
@@ -2100,10 +3338,12 @@ func TestSchedulerWithVolumeBinding(t *testing.T) {
 
 func TestSchedulerBinding(t *testing.T) {
 	table := []struct {
-		podName      string
-		extenders    []fwk.Extender
-		wantBinderID int
-		name         string
+		podName                        string
+		pod                            *v1.Pod
+		enableDeferredResizePreemption bool
+		extenders                      []fwk.Extender
+		wantBinderID                   int
+		name                           string
 	}{
 		{
 			name:    "the extender is not a binder",
@@ -2139,12 +3379,27 @@ func TestSchedulerBinding(t *testing.T) {
 			},
 			wantBinderID: -1, // default binding.
 		},
+		{
+			name:                           "extender binder is skipped for deferred resize pod",
+			pod:                            st.MakePod().Name("pod0").UID("pod0").Node("node").Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+			enableDeferredResizePreemption: true,
+			extenders: []fwk.Extender{
+				&fakeExtender{isBinder: true, interestedPodName: "pod0"},
+			},
+			wantBinderID: -2, // bound via DeferredPodScheduling.Bind (status patch), skipping both extenders and DefaultBinder.
+		},
 	}
 
 	for _, asyncAPICallsEnabled := range []bool{true, false} {
 		for _, test := range table {
 			t.Run(fmt.Sprintf("%s (Async API calls enabled: %v)", test.name, asyncAPICallsEnabled), func(t *testing.T) {
-				pod := st.MakePod().Name(test.podName).Obj()
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, test.enableDeferredResizePreemption)
+				pod := test.pod
+				if pod == nil {
+					pod = st.MakePod().Name(test.podName).Obj()
+				} else {
+					pod = pod.DeepCopy()
+				}
 				defaultBound := false
 				state := framework.NewCycleState()
 				client := clientsetfake.NewClientset(pod)
@@ -2154,6 +3409,10 @@ func TestSchedulerBinding(t *testing.T) {
 					}
 					return false, nil, nil
 				})
+				informerFactory := informers.NewSharedInformerFactory(client, 0)
+				if err := informerFactory.Core().V1().Pods().Informer().GetIndexer().Add(pod); err != nil {
+					t.Fatal(err)
+				}
 				logger, ctx := ktesting.NewTestContext(t)
 				ctx, cancel := context.WithCancel(ctx)
 				defer cancel()
@@ -2165,28 +3424,30 @@ func TestSchedulerBinding(t *testing.T) {
 					defer apiDispatcher.Close()
 				}
 
+				fts := feature.Features{
+					EnableInPlacePodVerticalScalingSchedulerPreemption: test.enableDeferredResizePreemption,
+				}
 				fwk, err := tf.NewFramework(ctx,
 					[]tf.RegisterPluginFunc{
 						tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+						tf.RegisterBindPlugin(deferredpodscheduling.Name, frameworkruntime.FactoryAdapter(fts, deferredpodscheduling.New)),
 						tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
-					}, "", frameworkruntime.WithClientSet(client), frameworkruntime.WithAPIDispatcher(apiDispatcher), frameworkruntime.WithEventRecorder(&events.FakeRecorder{}))
+					}, "", frameworkruntime.WithClientSet(client), frameworkruntime.WithInformerFactory(informerFactory), frameworkruntime.WithAPIDispatcher(apiDispatcher), frameworkruntime.WithEventRecorder(&events.FakeRecorder{}), frameworkruntime.WithExtenders(test.extenders))
 				if err != nil {
 					t.Fatal(err)
 				}
-				cache := internalcache.New(ctx, apiDispatcher)
+				cache := internalcache.New(ctx, apiDispatcher, false, false)
 				if asyncAPICallsEnabled {
-					informerFactory := informers.NewSharedInformerFactory(client, 0)
 					ar := metrics.NewMetricsAsyncRecorder(10, 1*time.Second, ctx.Done())
 					queue := internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar), internalqueue.WithAPIDispatcher(apiDispatcher))
 					fwk.SetAPICacher(apicache.New(queue, cache))
 				}
 
 				sched := &Scheduler{
-					Extenders:                test.extenders,
-					Cache:                    cache,
-					nodeInfoSnapshot:         nil,
-					percentageOfNodesToScore: 0,
-					APIDispatcher:            apiDispatcher,
+					Cache:            cache,
+					nodeInfoSnapshot: nil,
+					APIDispatcher:    apiDispatcher,
+					inPlacePodVerticalScalingSchedulerPreemptionEnabled: test.enableDeferredResizePreemption,
 				}
 				status := sched.bind(ctx, fwk, pod, "node", state)
 				if !status.IsSuccess() {
@@ -2218,6 +3479,7 @@ func TestUpdatePodStatus(t *testing.T) {
 		newPodCondition          *v1.PodCondition
 		currentNominatedNodeName string
 		newNominatingInfo        *fwk.NominatingInfo
+		patchErr                 error
 		expectPatchRequest       bool
 		expectedPatchDataPattern string
 	}{
@@ -2233,7 +3495,7 @@ func TestUpdatePodStatus(t *testing.T) {
 				Message:            "newMessage",
 			},
 			expectPatchRequest:       true,
-			expectedPatchDataPattern: `{"status":{"conditions":\[{"lastProbeTime":"2020-05-13T01:01:01Z","lastTransitionTime":".*","message":"newMessage","reason":"newReason","status":"newStatus","type":"newType"}]}}`,
+			expectedPatchDataPattern: `{"metadata":{"uid":"foo-uid"},"status":{"conditions":\[{"lastProbeTime":"2020-05-13T01:01:01Z","lastTransitionTime":".*","message":"newMessage","reason":"newReason","status":"newStatus","type":"newType"}]}}`,
 		},
 		{
 			name: "Should make patch request to add a new pod condition when there is already one with another type",
@@ -2256,7 +3518,7 @@ func TestUpdatePodStatus(t *testing.T) {
 				Message:            "newMessage",
 			},
 			expectPatchRequest:       true,
-			expectedPatchDataPattern: `{"status":{"\$setElementOrder/conditions":\[{"type":"someOtherType"},{"type":"newType"}],"conditions":\[{"lastProbeTime":"2020-05-13T01:01:01Z","lastTransitionTime":".*","message":"newMessage","reason":"newReason","status":"newStatus","type":"newType"}]}}`,
+			expectedPatchDataPattern: `{"metadata":{"uid":"foo-uid"},"status":{"\$setElementOrder/conditions":\[{"type":"someOtherType"},{"type":"newType"}],"conditions":\[{"lastProbeTime":"2020-05-13T01:01:01Z","lastTransitionTime":".*","message":"newMessage","reason":"newReason","status":"newStatus","type":"newType"}]}}`,
 		},
 		{
 			name: "Should make patch request to update an existing pod condition",
@@ -2279,7 +3541,7 @@ func TestUpdatePodStatus(t *testing.T) {
 				Message:            "newMessage",
 			},
 			expectPatchRequest:       true,
-			expectedPatchDataPattern: `{"status":{"\$setElementOrder/conditions":\[{"type":"currentType"}],"conditions":\[{"lastProbeTime":"2020-05-13T01:01:01Z","lastTransitionTime":".*","message":"newMessage","reason":"newReason","status":"newStatus","type":"currentType"}]}}`,
+			expectedPatchDataPattern: `{"metadata":{"uid":"foo-uid"},"status":{"\$setElementOrder/conditions":\[{"type":"currentType"}],"conditions":\[{"lastProbeTime":"2020-05-13T01:01:01Z","lastTransitionTime":".*","message":"newMessage","reason":"newReason","status":"newStatus","type":"currentType"}]}}`,
 		},
 		{
 			name: "Should make patch request to update an existing pod condition, but the transition time should remain unchanged because the status is the same",
@@ -2302,7 +3564,7 @@ func TestUpdatePodStatus(t *testing.T) {
 				Message:            "newMessage",
 			},
 			expectPatchRequest:       true,
-			expectedPatchDataPattern: `{"status":{"\$setElementOrder/conditions":\[{"type":"currentType"}],"conditions":\[{"lastProbeTime":"2020-05-13T01:01:01Z","message":"newMessage","reason":"newReason","type":"currentType"}]}}`,
+			expectedPatchDataPattern: `{"metadata":{"uid":"foo-uid"},"status":{"\$setElementOrder/conditions":\[{"type":"currentType"}],"conditions":\[{"lastProbeTime":"2020-05-13T01:01:01Z","message":"newMessage","reason":"newReason","type":"currentType"}]}}`,
 		},
 		{
 			name: "Should not make patch request if pod condition already exists and is identical and nominated node name is not set",
@@ -2349,7 +3611,7 @@ func TestUpdatePodStatus(t *testing.T) {
 			},
 			newNominatingInfo:        &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: "node1"},
 			expectPatchRequest:       true,
-			expectedPatchDataPattern: `{"status":{"nominatedNodeName":"node1"}}`,
+			expectedPatchDataPattern: `{"metadata":{"uid":"foo-uid"},"status":{"nominatedNodeName":"node1"}}`,
 		},
 		{
 			name: "Should not update nominated node name when nominatingInfo is nil",
@@ -2374,7 +3636,7 @@ func TestUpdatePodStatus(t *testing.T) {
 			currentNominatedNodeName: "existing-node",
 			newNominatingInfo:        nil,
 			expectPatchRequest:       true,
-			expectedPatchDataPattern: `{"status":{"\$setElementOrder/conditions":\[{"type":"currentType"}],"conditions":\[{"lastProbeTime":"2020-05-13T01:01:01Z","lastTransitionTime":".*","message":"newMessage","reason":"newReason","status":"newStatus","type":"currentType"}]}}`,
+			expectedPatchDataPattern: `{"metadata":{"uid":"foo-uid"},"status":{"\$setElementOrder/conditions":\[{"type":"currentType"}],"conditions":\[{"lastProbeTime":"2020-05-13T01:01:01Z","lastTransitionTime":".*","message":"newMessage","reason":"newReason","status":"newStatus","type":"currentType"}]}}`,
 		},
 		{
 			name: "Should not make patch request when nominatingInfo is nil and pod condition is unchanged",
@@ -2400,6 +3662,21 @@ func TestUpdatePodStatus(t *testing.T) {
 			newNominatingInfo:        nil,
 			expectPatchRequest:       false,
 		},
+		{
+			name:                     "Should ignore NotFound error when pod is already deleted",
+			newNominatingInfo:        &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: "node1"},
+			patchErr:                 apierrors.NewNotFound(v1.Resource("pods"), "foo"),
+			expectPatchRequest:       true,
+			expectedPatchDataPattern: `{"metadata":{"uid":"foo-uid"},"status":{"nominatedNodeName":"node1"}}`,
+		},
+		{
+			name:              "Should ignore Invalid error on metadata.uid when pod was recreated",
+			newNominatingInfo: &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: "node1"},
+			patchErr: apierrors.NewInvalid(v1.SchemeGroupVersion.WithKind("Pod").GroupKind(), "foo",
+				field.ErrorList{field.Invalid(field.NewPath("metadata").Child("uid"), "foo-uid", "field is immutable")}),
+			expectPatchRequest:       true,
+			expectedPatchDataPattern: `{"metadata":{"uid":"foo-uid"},"status":{"nominatedNodeName":"node1"}}`,
+		},
 	}
 	for _, asyncAPICallsEnabled := range []bool{true, false} {
 		for _, test := range tests {
@@ -2413,12 +3690,15 @@ func TestUpdatePodStatus(t *testing.T) {
 					patch := action.(clienttesting.PatchAction)
 					actualPatchData = string(patch.GetPatch())
 					patchCalled <- struct{}{}
+					if test.patchErr != nil {
+						return true, nil, test.patchErr
+					}
 					// For this test, we don't care about the result of the patched pod, just that we got the expected
 					// patch request, so just returning &v1.Pod{} here is OK because scheduler doesn't use the response.
 					return true, &v1.Pod{}, nil
 				})
 
-				pod := st.MakePod().Name("foo").NominatedNodeName(test.currentNominatedNodeName).Conditions(test.currentPodConditions).Obj()
+				pod := st.MakePod().Name("foo").UID("foo-uid").NominatedNodeName(test.currentNominatedNodeName).Conditions(test.currentPodConditions).Obj()
 
 				logger, ctx := ktesting.NewTestContext(t)
 				ctx, cancel := context.WithCancel(ctx)
@@ -2470,7 +3750,6 @@ func Test_SelectHost(t *testing.T) {
 		name             string
 		list             []fwk.NodePluginScores
 		expectedNodeList []fwk.NodePluginScores
-		wantError        error
 	}{
 		{
 			name: "unique properly ordered scores",
@@ -2515,15 +3794,10 @@ func Test_SelectHost(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			var err error
-			var scoreList = []fwk.NodePluginScores{}
-			h := newSortedNodeScores(test.list)
+			var scoreList []fwk.NodePluginScores
+			h := framework.NewSortedScoredNodes(test.list)
 			for range len(test.list) {
-				gotNode := h.PopScore()
-				scoreList = append(scoreList, gotNode)
-			}
-			if !errors.Is(err, test.wantError) {
-				t.Fatalf("unexpected error is returned from selectHost: got: %v want: %v", err, test.wantError)
+				scoreList = append(scoreList, h.Pop())
 			}
 			if !cmp.Equal(test.expectedNodeList, scoreList) {
 				t.Errorf("Unexpected scoreList: %v", scoreList)
@@ -2536,13 +3810,15 @@ func TestFindNodesThatPassExtenders(t *testing.T) {
 	absentStatus := fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "node(s) didn't satisfy plugin(s) [PreFilter]")
 
 	tests := []struct {
-		name                  string
-		extenders             []tf.FakeExtender
-		nodes                 []*v1.Node
-		filteredNodesStatuses *framework.NodeToStatus
-		expectsErr            bool
-		expectedNodes         []*v1.Node
-		expectedStatuses      *framework.NodeToStatus
+		name                           string
+		pod                            *v1.Pod
+		enableDeferredResizePreemption bool
+		extenders                      []tf.FakeExtender
+		nodes                          []*v1.Node
+		filteredNodesStatuses          *framework.NodeToStatus
+		expectsErr                     bool
+		expectedNodes                  []*v1.Node
+		expectedStatuses               *framework.NodeToStatus
 	}{
 		{
 			name: "error",
@@ -2677,21 +3953,51 @@ func TestFindNodesThatPassExtenders(t *testing.T) {
 				"c": fwk.NewStatus(fwk.UnschedulableAndUnresolvable, fmt.Sprintf("FakeExtender: node %q failed and unresolvable", "c")),
 			}, absentStatus),
 		},
+		{
+			name:                           "extenders skipped for deferred resize pod",
+			pod:                            st.MakePod().Name("1").UID("1").Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+			enableDeferredResizePreemption: true,
+			extenders: []tf.FakeExtender{
+				{
+					ExtenderName: "FakeExtender1",
+					Predicates:   []tf.FitPredicate{tf.ErrorPredicateExtender},
+				},
+			},
+			nodes:                 makeNodeList([]string{"a"}),
+			filteredNodesStatuses: framework.NewNodeToStatus(make(map[string]*fwk.Status), absentStatus),
+			expectsErr:            false,
+			expectedNodes:         makeNodeList([]string{"a"}),
+			expectedStatuses:      framework.NewNodeToStatus(make(map[string]*fwk.Status), absentStatus),
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.enableDeferredResizePreemption {
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, true)
+			}
 			_, ctx := ktesting.NewTestContext(t)
 			var extenders []fwk.Extender
 			for ii := range tt.extenders {
 				extenders = append(extenders, &tt.extenders[ii])
 			}
 
-			pod := st.MakePod().Name("1").UID("1").Obj()
-			got, err := findNodesThatPassExtenders(ctx, extenders, pod, tf.BuildNodeInfos(tt.nodes), tt.filteredNodesStatuses)
+			pod := tt.pod
+			if pod == nil {
+				pod = st.MakePod().Name("1").UID("1").Obj()
+			}
+			nodeInfos := tf.BuildNodeInfos(tt.nodes)
+			rankedNodes := make([]framework.NodeWithRank, len(nodeInfos))
+			expectedRanks := make(map[string]int, len(nodeInfos))
+			for i, n := range nodeInfos {
+				rank := i + 1
+				rankedNodes[i] = framework.NodeWithRank{NodeInfo: n, Rank: rank}
+				expectedRanks[n.Node().Name] = rank
+			}
+			got, err := findNodesThatPassExtenders(ctx, extenders, pod, rankedNodes, tt.filteredNodesStatuses)
 			nodes := make([]*v1.Node, len(got))
 			for i := 0; i < len(got); i++ {
-				nodes[i] = got[i].Node()
+				nodes[i] = got[i].NodeInfo.Node()
 			}
 			if tt.expectsErr {
 				if err == nil {
@@ -2704,6 +4010,12 @@ func TestFindNodesThatPassExtenders(t *testing.T) {
 				if diff := cmp.Diff(tt.expectedNodes, nodes); diff != "" {
 					t.Errorf("filtered nodes (-want,+got):\n%s", diff)
 				}
+				for _, r := range got {
+					nodeName := r.NodeInfo.Node().Name
+					if r.Rank != expectedRanks[nodeName] {
+						t.Errorf("node %q rank = %d, want %d", nodeName, r.Rank, expectedRanks[nodeName])
+					}
+				}
 				if diff := nodeToStatusDiff(tt.expectedStatuses, tt.filteredNodesStatuses); diff != "" {
 					t.Errorf("filtered statuses (-want,+got):\n%s", diff)
 				}
@@ -2713,7 +4025,11 @@ func TestFindNodesThatPassExtenders(t *testing.T) {
 }
 
 func TestSchedulerSchedulePod(t *testing.T) {
-	fts := feature.Features{}
+	fts := feature.Features{
+		// Feature gate(s) that are beta (enabled by default) must be explicitly set
+		// to true here to match the default feature gate state.
+		EnableStorageCapacityScoring: true,
+	}
 	tests := []struct {
 		name               string
 		registerPlugins    []tf.RegisterPluginFunc
@@ -2772,6 +4088,7 @@ func TestSchedulerSchedulePod(t *testing.T) {
 			registerPlugins: []tf.RegisterPluginFunc{
 				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
 				tf.RegisterFilterPlugin("MatchFilter", tf.NewMatchFilterPlugin),
+				tf.RegisterScorePlugin("EqualPrioritizerPlugin", tf.NewEqualPrioritizerPlugin(), 1),
 				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
 			},
 			nodes: []*v1.Node{
@@ -2994,6 +4311,7 @@ func TestSchedulerSchedulePod(t *testing.T) {
 					"PreFilter",
 					"Filter",
 				),
+				tf.RegisterScorePlugin("EqualPrioritizerPlugin", tf.NewEqualPrioritizerPlugin(), 1),
 				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
 			},
 			nodes: []*v1.Node{
@@ -3496,7 +4814,7 @@ func TestSchedulerSchedulePod(t *testing.T) {
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
 
-			cache := internalcache.New(ctx, nil)
+			cache := internalcache.New(ctx, nil, false, false)
 			for _, pod := range test.pods {
 				cache.AddPod(logger, pod)
 			}
@@ -3516,33 +4834,34 @@ func TestSchedulerSchedulePod(t *testing.T) {
 				_, _ = cs.CoreV1().PersistentVolumes().Create(ctx, &pv, metav1.CreateOptions{})
 			}
 			snapshot := internalcache.NewSnapshot(test.pods, nodes)
+			var extenders []fwk.Extender
+			for ii := range test.extenders {
+				extenders = append(extenders, &test.extenders[ii])
+			}
 			schedFramework, err := tf.NewFramework(
 				ctx,
 				test.registerPlugins, "",
 				frameworkruntime.WithSnapshotSharedLister(snapshot),
 				frameworkruntime.WithInformerFactory(informerFactory),
 				frameworkruntime.WithPodNominator(internalqueue.NewSchedulingQueue(nil, informerFactory)),
+				frameworkruntime.WithExtenders(extenders),
 			)
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			var extenders []fwk.Extender
-			for ii := range test.extenders {
-				extenders = append(extenders, &test.extenders[ii])
-			}
 			sched := &Scheduler{
-				Cache:                    cache,
-				nodeInfoSnapshot:         snapshot,
-				percentageOfNodesToScore: schedulerapi.DefaultPercentageOfNodesToScore,
-				Extenders:                extenders,
+				Cache:            cache,
+				nodeInfoSnapshot: snapshot,
 			}
+			initTestAlgorithm(t, sched)
 			sched.applyDefaultHandlers()
 
-			informerFactory.Start(ctx.Done())
-			informerFactory.WaitForCacheSync(ctx.Done())
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
 
-			result, err := sched.SchedulePod(ctx, schedFramework, framework.NewCycleState(), test.pod)
+			podInfo := queuedPodInfoForPod(test.pod)
+			result, err := sched.SchedulePod(ctx, schedFramework, framework.NewCycleState(), podInfo)
 			if err != test.wErr {
 				gotFitErr, gotOK := err.(*framework.FitError)
 				wantFitErr, wantOK := test.wErr.(*framework.FitError)
@@ -3595,12 +4914,13 @@ func TestFindFitAllError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, diagnosis, _, _, err := scheduler.findNodesThatFitPod(ctx, schedFramework, framework.NewCycleState(), &v1.Pod{})
+	podInfo := queuedPodInfoForPod(&v1.Pod{})
+	_, diagnosis, _, err := scheduler.algorithm.findNodesThatFitPod(ctx, schedFramework, framework.NewCycleState(), podInfo)
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
 
-	expected := framework.Diagnosis{
+	expected := &framework.Diagnosis{
 		NodeToStatus: framework.NewNodeToStatus(map[string]*fwk.Status{
 			"1": fwk.NewStatus(fwk.Unschedulable, tf.ErrReasonFake).WithPlugin("MatchFilter"),
 			"2": fwk.NewStatus(fwk.Unschedulable, tf.ErrReasonFake).WithPlugin("MatchFilter"),
@@ -3641,7 +4961,8 @@ func TestFindFitSomeError(t *testing.T) {
 	}
 
 	pod := st.MakePod().Name("1").UID("1").Obj()
-	_, diagnosis, _, _, err := scheduler.findNodesThatFitPod(ctx, fwk, framework.NewCycleState(), pod)
+	podInfo := queuedPodInfoForPod(pod)
+	_, diagnosis, _, err := scheduler.algorithm.findNodesThatFitPod(ctx, fwk, framework.NewCycleState(), podInfo)
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
@@ -3736,162 +5057,13 @@ func TestFindFitPredicateCallCounts(t *testing.T) {
 			}
 			schedFramework.AddNominatedPod(logger, podinfo, &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: "1"})
 
-			_, _, _, _, err = scheduler.findNodesThatFitPod(ctx, schedFramework, framework.NewCycleState(), test.pod)
+			podInfo := queuedPodInfoForPod(test.pod)
+			_, _, _, err = scheduler.algorithm.findNodesThatFitPod(ctx, schedFramework, framework.NewCycleState(), podInfo)
 			if err != nil {
-				t.Errorf("unexpected error: %v", err)
+				t.Fatalf("unexpected error: %v", err)
 			}
 			if test.expectedCount != plugin.NumFilterCalled {
 				t.Errorf("predicate was called %d times, expected is %d", plugin.NumFilterCalled, test.expectedCount)
-			}
-		})
-	}
-}
-
-// The point of this test is to show that you:
-//   - get the same priority for a zero-request pod as for a pod with the defaults requests,
-//     both when the zero-request pod is already on the node and when the zero-request pod
-//     is the one being scheduled.
-//   - don't get the same score no matter what we schedule.
-func TestZeroRequest(t *testing.T) {
-	// A pod with no resources. We expect spreading to count it as having the default resources.
-	noResources := v1.PodSpec{
-		Containers: []v1.Container{
-			{},
-		},
-	}
-	noResources1 := noResources
-	noResources1.NodeName = "node1"
-	// A pod with the same resources as a 0-request pod gets by default as its resources (for spreading).
-	small := v1.PodSpec{
-		Containers: []v1.Container{
-			{
-				Resources: v1.ResourceRequirements{
-					Requests: v1.ResourceList{
-						v1.ResourceCPU: resource.MustParse(
-							strconv.FormatInt(schedutil.DefaultMilliCPURequest, 10) + "m"),
-						v1.ResourceMemory: resource.MustParse(
-							strconv.FormatInt(schedutil.DefaultMemoryRequest, 10)),
-					},
-				},
-			},
-		},
-	}
-	small2 := small
-	small2.NodeName = "node2"
-	// A larger pod.
-	large := v1.PodSpec{
-		Containers: []v1.Container{
-			{
-				Resources: v1.ResourceRequirements{
-					Requests: v1.ResourceList{
-						v1.ResourceCPU: resource.MustParse(
-							strconv.FormatInt(schedutil.DefaultMilliCPURequest*3, 10) + "m"),
-						v1.ResourceMemory: resource.MustParse(
-							strconv.FormatInt(schedutil.DefaultMemoryRequest*3, 10)),
-					},
-				},
-			},
-		},
-	}
-	large1 := large
-	large1.NodeName = "node1"
-	large2 := large
-	large2.NodeName = "node2"
-	tests := []struct {
-		pod           *v1.Pod
-		pods          []*v1.Pod
-		nodes         []*v1.Node
-		name          string
-		expectedScore int64
-	}{
-		// The point of these next two tests is to show you get the same priority for a zero-request pod
-		// as for a pod with the defaults requests, both when the zero-request pod is already on the node
-		// and when the zero-request pod is the one being scheduled.
-		{
-			pod:   &v1.Pod{Spec: noResources},
-			nodes: []*v1.Node{makeNode("node1", 1000, schedutil.DefaultMemoryRequest*10), makeNode("node2", 1000, schedutil.DefaultMemoryRequest*10)},
-			name:  "test priority of zero-request pod with node with zero-request pod",
-			pods: []*v1.Pod{
-				{Spec: large1}, {Spec: noResources1},
-				{Spec: large2}, {Spec: small2},
-			},
-			expectedScore: 50,
-		},
-		{
-			pod:   &v1.Pod{Spec: small},
-			nodes: []*v1.Node{makeNode("node1", 1000, schedutil.DefaultMemoryRequest*10), makeNode("node2", 1000, schedutil.DefaultMemoryRequest*10)},
-			name:  "test priority of nonzero-request pod with node with zero-request pod",
-			pods: []*v1.Pod{
-				{Spec: large1}, {Spec: noResources1},
-				{Spec: large2}, {Spec: small2},
-			},
-			expectedScore: 150,
-		},
-		// The point of this test is to verify that we're not just getting the same score no matter what we schedule.
-		{
-			pod:   &v1.Pod{Spec: large},
-			nodes: []*v1.Node{makeNode("node1", 1000, schedutil.DefaultMemoryRequest*10), makeNode("node2", 1000, schedutil.DefaultMemoryRequest*10)},
-			name:  "test priority of larger pod with node with zero-request pod",
-			pods: []*v1.Pod{
-				{Spec: large1}, {Spec: noResources1},
-				{Spec: large2}, {Spec: small2},
-			},
-			expectedScore: 130,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			client := clientsetfake.NewClientset()
-			informerFactory := informers.NewSharedInformerFactory(client, 0)
-
-			snapshot := internalcache.NewSnapshot(test.pods, test.nodes)
-			fts := feature.Features{}
-			pluginRegistrations := []tf.RegisterPluginFunc{
-				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
-				tf.RegisterScorePlugin(noderesources.Name, frameworkruntime.FactoryAdapter(fts, noderesources.NewFit), 1),
-				tf.RegisterScorePlugin(noderesources.BalancedAllocationName, frameworkruntime.FactoryAdapter(fts, noderesources.NewBalancedAllocation), 1),
-				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
-			}
-			_, ctx := ktesting.NewTestContext(t)
-			ctx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			fwk, err := tf.NewFramework(
-				ctx,
-				pluginRegistrations, "",
-				frameworkruntime.WithInformerFactory(informerFactory),
-				frameworkruntime.WithSnapshotSharedLister(snapshot),
-				frameworkruntime.WithClientSet(client),
-				frameworkruntime.WithPodNominator(internalqueue.NewSchedulingQueue(nil, informerFactory)),
-			)
-			if err != nil {
-				t.Fatalf("error creating framework: %+v", err)
-			}
-
-			sched := &Scheduler{
-				nodeInfoSnapshot:         snapshot,
-				percentageOfNodesToScore: schedulerapi.DefaultPercentageOfNodesToScore,
-			}
-			sched.applyDefaultHandlers()
-
-			state := framework.NewCycleState()
-			_, _, _, _, err = sched.findNodesThatFitPod(ctx, fwk, state, test.pod)
-			if err != nil {
-				t.Fatalf("error filtering nodes: %+v", err)
-			}
-			nodeInfos, err := snapshot.NodeInfos().List()
-			if err != nil {
-				t.Fatalf("failed to list node from snapshot: %v", err)
-			}
-			fwk.RunPreScorePlugins(ctx, state, test.pod, nodeInfos)
-			list, err := prioritizeNodes(ctx, nil, fwk, state, test.pod, nodeInfos)
-			if err != nil {
-				t.Errorf("unexpected error: %v", err)
-			}
-			for _, hp := range list {
-				if hp.TotalScore != test.expectedScore {
-					t.Errorf("expected %d for all priorities, got list %#v", test.expectedScore, list)
-				}
 			}
 		})
 	}
@@ -3952,13 +5124,14 @@ func Test_prioritizeNodes(t *testing.T) {
 		},
 	}
 	tests := []struct {
-		name                string
-		pod                 *v1.Pod
-		pods                []*v1.Pod
-		nodes               []*v1.Node
-		pluginRegistrations []tf.RegisterPluginFunc
-		extenders           []tf.FakeExtender
-		want                []fwk.NodePluginScores
+		name                           string
+		pod                            *v1.Pod
+		enableDeferredResizePreemption bool
+		pods                           []*v1.Pod
+		nodes                          []*v1.Node
+		pluginRegistrations            []tf.RegisterPluginFunc
+		extenders                      []tf.FakeExtender
+		want                           []fwk.NodePluginScores
 	}{
 		{
 			name:  "the score from all plugins should be recorded in PluginToNodeScores",
@@ -3974,6 +5147,16 @@ func Test_prioritizeNodes(t *testing.T) {
 			want: []fwk.NodePluginScores{
 				{
 					Name: "node1",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  "NodeResourcesBalancedAllocation",
+							Score: 0,
+						},
+						{
+							Name:  "Node2Prioritizer",
+							Score: 10,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  "Node2Prioritizer",
@@ -3988,6 +5171,16 @@ func Test_prioritizeNodes(t *testing.T) {
 				},
 				{
 					Name: "node2",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  "NodeResourcesBalancedAllocation",
+							Score: 0,
+						},
+						{
+							Name:  "Node2Prioritizer",
+							Score: 100,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  "Node2Prioritizer",
@@ -4036,8 +5229,13 @@ func Test_prioritizeNodes(t *testing.T) {
 			want: []fwk.NodePluginScores{
 				{
 					Name: "node1",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  "NodeResourcesBalancedAllocation",
+							Score: 0,
+						},
+					},
 					Scores: []fwk.PluginScore{
-
 						{
 							Name:  "FakeExtender1",
 							Score: 300,
@@ -4055,6 +5253,12 @@ func Test_prioritizeNodes(t *testing.T) {
 				},
 				{
 					Name: "node2",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  "NodeResourcesBalancedAllocation",
+							Score: 0,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  "FakeExtender1",
@@ -4091,6 +5295,16 @@ func Test_prioritizeNodes(t *testing.T) {
 			want: []fwk.NodePluginScores{
 				{
 					Name: "node1",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  "NodeResourcesBalancedAllocation",
+							Score: 0,
+						},
+						{
+							Name:  "Node2Prioritizer",
+							Score: 10,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  "Node2Prioritizer",
@@ -4105,6 +5319,16 @@ func Test_prioritizeNodes(t *testing.T) {
 				},
 				{
 					Name: "node2",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  "NodeResourcesBalancedAllocation",
+							Score: 0,
+						},
+						{
+							Name:  "Node2Prioritizer",
+							Score: 100,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  "Node2Prioritizer",
@@ -4133,8 +5357,8 @@ func Test_prioritizeNodes(t *testing.T) {
 			},
 			extenders: nil,
 			want: []fwk.NodePluginScores{
-				{Name: "node1", Scores: []fwk.PluginScore{}},
-				{Name: "node2", Scores: []fwk.PluginScore{}},
+				{Name: "node1", RawScores: []fwk.PluginScore{}, Scores: []fwk.PluginScore{}},
+				{Name: "node2", RawScores: []fwk.PluginScore{}, Scores: []fwk.PluginScore{}},
 			},
 		},
 		{
@@ -4162,6 +5386,12 @@ func Test_prioritizeNodes(t *testing.T) {
 			want: []fwk.NodePluginScores{
 				{
 					Name: "node1",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  "ImageLocality",
+							Score: 5,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  "ImageLocality",
@@ -4172,6 +5402,12 @@ func Test_prioritizeNodes(t *testing.T) {
 				},
 				{
 					Name: "node2",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  "ImageLocality",
+							Score: 5,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  "ImageLocality",
@@ -4182,6 +5418,12 @@ func Test_prioritizeNodes(t *testing.T) {
 				},
 				{
 					Name: "node3",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  "ImageLocality",
+							Score: 5,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  "ImageLocality",
@@ -4216,6 +5458,12 @@ func Test_prioritizeNodes(t *testing.T) {
 			want: []fwk.NodePluginScores{
 				{
 					Name: "node1",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  "ImageLocality",
+							Score: 18,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  "ImageLocality",
@@ -4226,6 +5474,12 @@ func Test_prioritizeNodes(t *testing.T) {
 				},
 				{
 					Name: "node2",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  "ImageLocality",
+							Score: 18,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  "ImageLocality",
@@ -4236,6 +5490,12 @@ func Test_prioritizeNodes(t *testing.T) {
 				},
 				{
 					Name: "node3",
+					RawScores: []fwk.PluginScore{
+						{
+							Name:  "ImageLocality",
+							Score: 0,
+						},
+					},
 					Scores: []fwk.PluginScore{
 						{
 							Name:  "ImageLocality",
@@ -4246,23 +5506,57 @@ func Test_prioritizeNodes(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:                           "extender prioritizer is skipped for deferred resize pod",
+			pod:                            st.MakePod().Node("node1").Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+			enableDeferredResizePreemption: true,
+			nodes:                          []*v1.Node{makeNode("node1", 1000, schedutil.DefaultMemoryRequest*10), makeNode("node2", 1000, schedutil.DefaultMemoryRequest*10)},
+			pluginRegistrations: []tf.RegisterPluginFunc{
+				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				tf.RegisterScorePlugin(noderesources.BalancedAllocationName, frameworkruntime.FactoryAdapter(feature.Features{}, noderesources.NewBalancedAllocation), 1),
+				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+			},
+			extenders: []tf.FakeExtender{
+				{
+					ExtenderName: "FakeExtender1",
+					Weight:       1,
+					Prioritizers: []tf.PriorityConfig{
+						{
+							Weight:   3,
+							Function: tf.Node1PrioritizerExtender,
+						},
+					},
+				},
+			},
+			want: []fwk.NodePluginScores{
+				{Name: "node1", RawScores: []fwk.PluginScore{}, Scores: []fwk.PluginScore{}},
+				{Name: "node2", RawScores: []fwk.PluginScore{}, Scores: []fwk.PluginScore{}},
+			},
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			if test.enableDeferredResizePreemption {
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, true)
+			}
 			client := clientsetfake.NewClientset()
 			informerFactory := informers.NewSharedInformerFactory(client, 0)
 
 			_, ctx := ktesting.NewTestContext(t)
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
-			cache := internalcache.New(ctx, nil)
+			cache := internalcache.New(ctx, nil, false, false)
 			for _, node := range test.nodes {
 				cache.AddNode(klog.FromContext(ctx), node)
 			}
 			snapshot := internalcache.NewEmptySnapshot()
 			if err := cache.UpdateSnapshot(klog.FromContext(ctx), snapshot); err != nil {
 				t.Fatal(err)
+			}
+			var extenders []fwk.Extender
+			for ii := range test.extenders {
+				extenders = append(extenders, &test.extenders[ii])
 			}
 			schedFramework, err := tf.NewFramework(
 				ctx,
@@ -4271,23 +5565,24 @@ func Test_prioritizeNodes(t *testing.T) {
 				frameworkruntime.WithSnapshotSharedLister(snapshot),
 				frameworkruntime.WithClientSet(client),
 				frameworkruntime.WithPodNominator(internalqueue.NewSchedulingQueue(nil, informerFactory)),
+				frameworkruntime.WithExtenders(extenders),
 			)
 			if err != nil {
 				t.Fatalf("error creating framework: %+v", err)
 			}
 
 			state := framework.NewCycleState()
-			var extenders []fwk.Extender
-			for ii := range test.extenders {
-				extenders = append(extenders, &test.extenders[ii])
-			}
 			nodeInfos, err := snapshot.NodeInfos().List()
 			if err != nil {
 				t.Fatalf("failed to list node from snapshot: %v", err)
 			}
-			nodesscores, err := prioritizeNodes(ctx, extenders, schedFramework, state, test.pod, nodeInfos)
+			rankedNodes := make([]framework.NodeWithRank, len(nodeInfos))
+			for i, n := range nodeInfos {
+				rankedNodes[i] = framework.NodeWithRank{NodeInfo: n}
+			}
+			nodesscores, err := prioritizeNodes(ctx, schedFramework, state, test.pod, rankedNodes)
 			if err != nil {
-				t.Errorf("unexpected error: %v", err)
+				t.Fatalf("unexpected error: %v", err)
 			}
 			for i := range nodesscores {
 				nodesscores[i].Randomizer = 0
@@ -4300,6 +5595,162 @@ func Test_prioritizeNodes(t *testing.T) {
 
 			if diff := cmp.Diff(test.want, nodesscores); diff != "" {
 				t.Errorf("returned nodes scores (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+type fakeMapScorePlugin struct {
+	name   string
+	scores map[string]int64
+}
+
+func (pl *fakeMapScorePlugin) Name() string {
+	return pl.name
+}
+
+func (pl *fakeMapScorePlugin) Score(_ context.Context, _ fwk.CycleState, _ *v1.Pod, nodeInfo fwk.NodeInfo) (int64, *fwk.Status) {
+	return pl.scores[nodeInfo.Node().Name], nil
+}
+
+func (pl *fakeMapScorePlugin) ScoreExtensions() fwk.ScoreExtensions {
+	return nil
+}
+
+// Verify that scores with identical TotalScore receive unique Randomizer tiebreaker
+// values across successive scheduling cycles so that node selection is non-deterministic.
+func Test_prioritizeNodes_TieBreaker(t *testing.T) {
+	nodes := []*v1.Node{
+		makeNode("node1", 1000, schedutil.DefaultMemoryRequest*10),
+		makeNode("node2", 1000, schedutil.DefaultMemoryRequest*10),
+		makeNode("node3", 1000, schedutil.DefaultMemoryRequest*10),
+		makeNode("node4", 1000, schedutil.DefaultMemoryRequest*10),
+		makeNode("node5", 1000, schedutil.DefaultMemoryRequest*10),
+	}
+
+	tests := []struct {
+		name           string
+		pluginScores   map[string]int64
+		extenderScores map[string]int64
+	}{
+		{
+			name:           "no score plugins or extenders",
+			pluginScores:   nil,
+			extenderScores: nil,
+		},
+		{
+			name:         "score plugins only",
+			pluginScores: map[string]int64{"node1": 10, "node2": 10, "node3": 10, "node4": 10, "node5": 10},
+		},
+		{
+			name:           "extenders only",
+			extenderScores: map[string]int64{"node1": 10, "node2": 10, "node3": 10, "node4": 10, "node5": 10},
+		},
+		{
+			name: "tiebreaker between plugin and extender with complementary scores",
+			pluginScores: map[string]int64{
+				"node1": fwk.MaxScore,
+				"node2": fwk.MaxScore * 4 / 5,
+				"node3": fwk.MaxScore * 3 / 5,
+				"node4": fwk.MaxScore * 1 / 5,
+				"node5": 0,
+			},
+			extenderScores: map[string]int64{
+				"node1": 0,
+				"node2": extenderv1.MaxExtenderPriority * 1 / 5,
+				"node3": extenderv1.MaxExtenderPriority * 2 / 5,
+				"node4": extenderv1.MaxExtenderPriority * 4 / 5,
+				"node5": extenderv1.MaxExtenderPriority,
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			client := clientsetfake.NewClientset()
+			informerFactory := informers.NewSharedInformerFactory(client, 0)
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			cache := internalcache.New(ctx, nil, false, false)
+			for _, node := range nodes {
+				cache.AddNode(klog.FromContext(ctx), node)
+			}
+			snapshot := internalcache.NewEmptySnapshot()
+			if err := cache.UpdateSnapshot(klog.FromContext(ctx), snapshot); err != nil {
+				t.Fatal(err)
+			}
+
+			pluginRegistrations := []tf.RegisterPluginFunc{
+				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+			}
+			if test.pluginScores != nil {
+				const pluginName = "FakeScorePlugin"
+				pluginRegistrations = append(pluginRegistrations, tf.RegisterScorePlugin(
+					pluginName,
+					func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+						return &fakeMapScorePlugin{name: pluginName, scores: test.pluginScores}, nil
+					},
+					1,
+				))
+			}
+			var extenders []fwk.Extender
+			if test.extenderScores != nil {
+				extenders = append(extenders, &tf.FakeExtender{
+					ExtenderName: "FakeExtender",
+					Weight:       1,
+					Prioritizers: []tf.PriorityConfig{
+						{
+							Weight: 1,
+							Function: func(_ *v1.Pod, nodes []fwk.NodeInfo) (*fwk.NodeScoreList, error) {
+								result := fwk.NodeScoreList{}
+								for _, node := range nodes {
+									result = append(result, fwk.NodeScore{Name: node.Node().Name, Score: test.extenderScores[node.Node().Name]})
+								}
+								return &result, nil
+							},
+						},
+					},
+				})
+			}
+
+			schedFramework, err := tf.NewFramework(
+				ctx,
+				pluginRegistrations, "",
+				frameworkruntime.WithInformerFactory(informerFactory),
+				frameworkruntime.WithSnapshotSharedLister(snapshot),
+				frameworkruntime.WithClientSet(client),
+				frameworkruntime.WithExtenders(extenders),
+				frameworkruntime.WithPodNominator(internalqueue.NewSchedulingQueue(nil, informerFactory)),
+			)
+			if err != nil {
+				t.Fatalf("error creating framework: %+v", err)
+			}
+
+			nodeInfos, err := snapshot.NodeInfos().List()
+			if err != nil {
+				t.Fatalf("failed to list node from snapshot: %v", err)
+			}
+			rankedNodes := make([]framework.NodeWithRank, len(nodeInfos))
+			for i, n := range nodeInfos {
+				rankedNodes[i] = framework.NodeWithRank{NodeInfo: n}
+			}
+			selectedNodes := sets.New[string]()
+			// Up to 100 iterations reduces the chance of coincidental tiebreaker repetition across 5 nodes to under (1/5)^99.
+			for range 100 {
+				scores, err := prioritizeNodes(ctx, schedFramework, framework.NewCycleState(), &v1.Pod{}, rankedNodes)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				h := framework.NewSortedScoredNodes(scores)
+				selectedNodes.Insert(h.Pop().Name)
+				if selectedNodes.Len() > 1 {
+					break
+				}
+			}
+			if selectedNodes.Len() <= 1 {
+				t.Errorf("expected randomizer to select different nodes across iterations due to tiebreaking, but only selected: %v", selectedNodes)
 			}
 		})
 	}
@@ -4365,11 +5816,9 @@ func TestNumFeasibleNodesToFind(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sched := &Scheduler{
-				percentageOfNodesToScore: tt.globalPercentage,
-			}
-			if gotNumNodes := sched.numFeasibleNodesToFind(tt.profilePercentage, tt.numAllNodes); gotNumNodes != tt.wantNumNodes {
-				t.Errorf("Scheduler.numFeasibleNodesToFind() = %v, want %v", gotNumNodes, tt.wantNumNodes)
+			alg := &SchedulingAlgorithm{percentageOfNodesToScore: tt.globalPercentage}
+			if gotNumNodes := alg.numFeasibleNodesToFind(tt.profilePercentage, tt.numAllNodes); gotNumNodes != tt.wantNumNodes {
+				t.Errorf("SchedulingAlgorithm.numFeasibleNodesToFind() = %v, want %v", gotNumNodes, tt.wantNumNodes)
 			}
 		})
 	}
@@ -4404,20 +5853,35 @@ func TestFairEvaluationForNodes(t *testing.T) {
 	}
 
 	// To make numAllNodes % nodesToFind != 0
-	sched.percentageOfNodesToScore = 30
-	nodesToFind := int(sched.numFeasibleNodesToFind(fwk.PercentageOfNodesToScore(), int32(numAllNodes)))
+	sched.algorithm.percentageOfNodesToScore = 30
+	nodesToFind := int(sched.algorithm.numFeasibleNodesToFind(fwk.PercentageOfNodesToScore(), int32(numAllNodes)))
 
 	// Iterating over all nodes more than twice
 	for i := 0; i < 2*(numAllNodes/nodesToFind+1); i++ {
-		nodesThatFit, _, _, _, err := sched.findNodesThatFitPod(ctx, fwk, framework.NewCycleState(), &v1.Pod{})
+		podInfo := queuedPodInfoForPod(&v1.Pod{})
+		nodesThatFit, _, _, err := sched.algorithm.findNodesThatFitPod(ctx, fwk, framework.NewCycleState(), podInfo)
 		if err != nil {
-			t.Errorf("unexpected error: %v", err)
+			t.Fatalf("unexpected error: %v", err)
 		}
 		if len(nodesThatFit) != nodesToFind {
 			t.Errorf("got %d nodes filtered, want %d", len(nodesThatFit), nodesToFind)
 		}
-		if sched.nextStartNodeIndex != (i+1)*nodesToFind%numAllNodes {
-			t.Errorf("got %d lastProcessedNodeIndex, want %d", sched.nextStartNodeIndex, (i+1)*nodesToFind%numAllNodes)
+		expectedNextStartNodeIndex := (i + 1) * nodesToFind % numAllNodes
+		if sched.algorithm.nextStartNodeIndex != expectedNextStartNodeIndex {
+			t.Errorf("got %d lastProcessedNodeIndex, want %d", sched.algorithm.nextStartNodeIndex, expectedNextStartNodeIndex)
+		}
+
+		// Interleave a FindAllNodesThatFitPod call between normal cycles and assert nextStartNodeIndex
+		// advances exactly as if the findAll call never happened.
+		allNodesThatFit, _, err := sched.algorithm.FindAllNodesThatFitPod(ctx, framework.NewCycleState(), fwk, podInfo)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(allNodesThatFit) != numAllNodes {
+			t.Errorf("got %d nodes filtered, want %d", len(allNodesThatFit), numAllNodes)
+		}
+		if sched.algorithm.nextStartNodeIndex != expectedNextStartNodeIndex {
+			t.Errorf("got %d lastProcessedNodeIndex, want %d", sched.algorithm.nextStartNodeIndex, expectedNextStartNodeIndex)
 		}
 	}
 }
@@ -4457,7 +5921,7 @@ func TestPreferNominatedNodeFilterCallCounts(t *testing.T) {
 			nodes := makeNodeList([]string{"node1", "node2", "node3"})
 			client := clientsetfake.NewClientset(test.pod)
 			informerFactory := informers.NewSharedInformerFactory(client, 0)
-			cache := internalcache.New(ctx, nil)
+			cache := internalcache.New(ctx, nil, false, false)
 			for _, n := range nodes {
 				cache.AddNode(logger, n)
 			}
@@ -4487,15 +5951,16 @@ func TestPreferNominatedNodeFilterCallCounts(t *testing.T) {
 			}
 
 			sched := &Scheduler{
-				Cache:                    cache,
-				nodeInfoSnapshot:         snapshot,
-				percentageOfNodesToScore: schedulerapi.DefaultPercentageOfNodesToScore,
+				Cache:            cache,
+				nodeInfoSnapshot: snapshot,
 			}
+			initTestAlgorithm(t, sched)
 			sched.applyDefaultHandlers()
 
-			_, _, _, _, err = sched.findNodesThatFitPod(ctx, fwk, framework.NewCycleState(), test.pod)
+			podInfo := queuedPodInfoForPod(test.pod)
+			_, _, _, err = sched.algorithm.findNodesThatFitPod(ctx, fwk, framework.NewCycleState(), podInfo)
 			if err != nil {
-				t.Errorf("unexpected error: %v", err)
+				t.Fatalf("unexpected error: %v", err)
 			}
 			if test.expectedCount != plugin.NumFilterCalled {
 				t.Errorf("predicate was called %d times, expected is %d", plugin.NumFilterCalled, test.expectedCount)
@@ -4536,19 +6001,34 @@ func makeNodeList(nodeNames []string) []*v1.Node {
 	return result
 }
 
+// initTestAlgorithm initializes a Scheduler built as a struct literal the way New
+// does: it builds the scheduling algorithm from the fields already set and points
+// SchedulePod at it. Unlike applyDefaultHandlers it leaves FailureHandler alone,
+// so it is safe for tests that install their own.
+func initTestAlgorithm(t *testing.T, sched *Scheduler) {
+	t.Helper()
+	if err := sched.initAlgorithm(); err != nil {
+		t.Fatalf("Failed to initialize scheduling algorithm: %v", err)
+	}
+	sched.SchedulePod = sched.algorithm.SchedulePod
+}
+
 // makeScheduler makes a simple Scheduler for testing.
 func makeScheduler(ctx context.Context, nodes []*v1.Node) *Scheduler {
 	logger := klog.FromContext(ctx)
-	cache := internalcache.New(ctx, nil)
+	cache := internalcache.New(ctx, nil, false, false)
 	for _, n := range nodes {
 		cache.AddNode(logger, n)
 	}
 
 	sched := &Scheduler{
-		Cache:                    cache,
-		nodeInfoSnapshot:         emptySnapshot,
-		percentageOfNodesToScore: schedulerapi.DefaultPercentageOfNodesToScore,
+		Cache:            cache,
+		nodeInfoSnapshot: emptySnapshot,
 	}
+	if err := sched.initAlgorithm(); err != nil {
+		panic(err)
+	}
+	sched.SchedulePod = sched.algorithm.SchedulePod
 	sched.applyDefaultHandlers()
 	cache.UpdateSnapshot(logger, sched.nodeInfoSnapshot)
 	return sched
@@ -4623,7 +6103,7 @@ func setupTestSchedulerWithOnePodOnNode(ctx context.Context, t *testing.T, clien
 func setupTestScheduler(ctx context.Context, t *testing.T, client clientset.Interface, queuedPodStore *clientcache.FIFO, cache internalcache.Cache, apiDispatcher *apidispatcher.APIDispatcher,
 	informerFactory informers.SharedInformerFactory, broadcaster events.EventBroadcaster, fns ...tf.RegisterPluginFunc) (*Scheduler, chan error) {
 
-	var recorder events.EventRecorder
+	var recorder events.EventRecorderLogger
 	if broadcaster != nil {
 		recorder = broadcaster.NewRecorder(scheme.Scheme, testSchedulerName)
 	} else {
@@ -4647,6 +6127,7 @@ func setupTestScheduler(ctx context.Context, t *testing.T, client clientset.Inte
 		frameworkruntime.WithInformerFactory(informerFactory),
 		frameworkruntime.WithPodNominator(schedulingQueue),
 		frameworkruntime.WithWaitingPods(waitingPods),
+		frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
 		frameworkruntime.WithSnapshotSharedLister(snapshot),
 	)
 	if apiDispatcher != nil {
@@ -4655,11 +6136,10 @@ func setupTestScheduler(ctx context.Context, t *testing.T, client clientset.Inte
 
 	errChan := make(chan error, 1)
 	sched := &Scheduler{
-		Cache:                    cache,
-		client:                   client,
-		nodeInfoSnapshot:         snapshot,
-		percentageOfNodesToScore: schedulerapi.DefaultPercentageOfNodesToScore,
-		NextPod: func(logger klog.Logger) (*framework.QueuedPodInfo, error) {
+		Cache:            cache,
+		client:           client,
+		nodeInfoSnapshot: snapshot,
+		NextEntity: func(logger klog.Logger) (framework.QueuedEntityInfo, error) {
 			return &framework.QueuedPodInfo{PodInfo: mustNewPodInfo(t, pop(queuedPodStore).(*v1.Pod))}, nil
 		},
 		SchedulingQueue: schedulingQueue,
@@ -4667,13 +6147,13 @@ func setupTestScheduler(ctx context.Context, t *testing.T, client clientset.Inte
 		Profiles:        profile.Map{testSchedulerName: schedFramework},
 	}
 
-	sched.SchedulePod = sched.schedulePod
-	sched.FailureHandler = func(_ context.Context, _ framework.Framework, p *framework.QueuedPodInfo, status *fwk.Status, _ *fwk.NominatingInfo, _ time.Time) {
+	initTestAlgorithm(t, sched)
+	sched.FailureHandler = func(ctx context.Context, _ framework.Framework, p *framework.QueuedPodInfo, status *fwk.Status, _ *fwk.NominatingInfo, _ time.Time) {
 		err := status.AsError()
 		errChan <- err
 
 		msg := truncateMessage(err.Error())
-		schedFramework.EventRecorder().Eventf(p.Pod, nil, v1.EventTypeWarning, "FailedScheduling", "Scheduling", msg)
+		schedFramework.EventRecorder().WithLogger(klog.FromContext(ctx)).Eventf(p.Pod, nil, v1.EventTypeWarning, "FailedScheduling", "Scheduling", msg)
 	}
 	return sched, errChan
 }
@@ -4702,7 +6182,7 @@ func setupTestSchedulerWithVolumeBinding(ctx context.Context, t *testing.T, clie
 		t.Cleanup(apiDispatcher.Close)
 	}
 
-	scache := internalcache.New(ctx, apiDispatcher)
+	scache := internalcache.New(ctx, apiDispatcher, false, false)
 	scache.AddNode(logger, &testNode)
 	informerFactory := informers.NewSharedInformerFactory(client, 0)
 	pvcInformer := informerFactory.Core().V1().PersistentVolumeClaims()
@@ -4721,7 +6201,12 @@ func setupTestSchedulerWithVolumeBinding(ctx context.Context, t *testing.T, clie
 		tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
 		tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
 		tf.RegisterPluginAsExtensions(volumebinding.Name, func(ctx context.Context, plArgs runtime.Object, handle fwk.Handle) (fwk.Plugin, error) {
-			return &volumebinding.VolumeBinding{Binder: volumeBinder, PVCLister: pvcInformer.Lister()}, nil
+			plugin, err := volumebinding.New(ctx, &schedulerapi.VolumeBindingArgs{BindTimeoutSeconds: 300}, handle, feature.Features{})
+			if err != nil {
+				return nil, err
+			}
+			plugin.(*volumebinding.VolumeBinding).Binder = volumeBinder
+			return plugin, nil
 		}, "PreFilter", "Filter", "Reserve", "PreBind"),
 	}
 	s, errChan := setupTestScheduler(ctx, t, client, queuedPodStore, scache, apiDispatcher, informerFactory, broadcaster, fns...)
@@ -4752,4 +6237,1117 @@ func pop(queue clientcache.Queue) interface{} {
 		return nil
 	}
 	return obj
+}
+
+func queuedPodInfoForPod(pod *v1.Pod) *framework.QueuedPodInfo {
+	return &framework.QueuedPodInfo{
+		PodInfo: &framework.PodInfo{
+			Pod: pod,
+		},
+	}
+}
+
+func TestEvaluateNominatedNode(t *testing.T) {
+	tests := map[string]struct {
+		allNodes       []*v1.Node
+		placementNodes []string
+		pod            *v1.Pod
+		wantNodeList   []string
+		wantError      bool
+	}{
+		"When NNN is present in both snapshot and placement, returns node": {
+			allNodes: []*v1.Node{
+				st.MakeNode().Name("n1").Obj(),
+				st.MakeNode().Name("n2").Obj(),
+			},
+			placementNodes: []string{"n1"},
+			pod:            st.MakePod().NominatedNodeName("n1").Obj(),
+			wantNodeList:   []string{"n1"},
+		},
+		"When NNN is present in snapshot but not in placement, returns success": {
+			allNodes: []*v1.Node{
+				st.MakeNode().Name("n1").Obj(),
+				st.MakeNode().Name("n2").Obj(),
+			},
+			placementNodes: []string{"n1"},
+			pod:            st.MakePod().NominatedNodeName("n2").Obj(),
+			wantError:      false,
+		},
+		"When NNN is not present in snapshot, returns error": {
+			allNodes: []*v1.Node{
+				st.MakeNode().Name("n1").Obj(),
+				st.MakeNode().Name("n2").Obj(),
+			},
+			placementNodes: []string{"n1"},
+			pod:            st.MakePod().NominatedNodeName("n3").Obj(),
+			wantError:      true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			snapshot := internalcache.NewSnapshot(nil, tt.allNodes)
+			placement := &fwk.Placement{}
+			for _, nodeName := range tt.placementNodes {
+				node, err := snapshot.Get(nodeName)
+				if err != nil {
+					t.Fatalf("Error getting node %s: %v", nodeName, err)
+				}
+				placement.Nodes = append(placement.Nodes, node)
+			}
+			err := snapshot.AssumePlacement(placement)
+			if err != nil {
+				t.Fatalf("AssumePlacement failed: %v", err)
+			}
+			fw, err := tf.NewFramework(
+				ctx,
+				[]tf.RegisterPluginFunc{
+					tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+					tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+				},
+				"",
+				frameworkruntime.WithSnapshotSharedLister(snapshot),
+			)
+			if err != nil {
+				t.Fatalf("NewFramework failed: %v", err)
+			}
+			sched := &Scheduler{
+				Cache:            internalcache.New(ctx, nil, true, false),
+				nodeInfoSnapshot: snapshot,
+			}
+			initTestAlgorithm(t, sched)
+
+			gotNodes, err := sched.algorithm.evaluateNominatedNode(ctx, tt.pod, fw, framework.NewCycleState(), tt.pod.Status.NominatedNodeName, "", &framework.Diagnosis{})
+
+			if (err != nil) != tt.wantError {
+				t.Errorf("Unexpected error, want error: %v, got: %v", tt.wantError, err)
+			}
+			gotNodeNames := make([]string, len(gotNodes))
+			for i, n := range gotNodes {
+				gotNodeNames[i] = n.NodeInfo.Node().Name
+			}
+			if diff := cmp.Diff(tt.wantNodeList, gotNodeNames, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("Unexpected nodes (-want, +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestScheduler_DeferredResizePluginSkipping(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRASchedulerFilterTimeout, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRADeviceBindingConditions, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAResourceClaimDeviceStatus, true)
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StorageCapacityScoring, true)
+
+	// Configure node1, an empty peer node2, and a cached deferred resize pod on node1 so that every
+	// registered irrelevant PreFilter/Filter plugin rejects node1 unless skipped on the resize path.
+	node1 := st.MakeNode().Name("node1").
+		Label(v1.LabelHostname, "node1").
+		Capacity(map[v1.ResourceName]string{
+			v1.ResourcePods:   "10",
+			v1.ResourceCPU:    "1",
+			v1.ResourceMemory: "1Gi",
+		}).
+		Taints([]v1.Taint{{Key: "dedicated", Effect: v1.TaintEffectNoSchedule}}).
+		Unschedulable(true).Obj()
+	node2 := st.MakeNode().Name("node2").
+		Label(v1.LabelHostname, "node2").
+		Capacity(map[v1.ResourceName]string{
+			v1.ResourcePods:   "10",
+			v1.ResourceCPU:    "1",
+			v1.ResourceMemory: "1Gi",
+		}).Obj()
+	pod := st.MakePod().Name("pod1").Namespace("ns1").UID("pod1").Node("node1").
+		Label("app", "web").
+		HostPort(8080).
+		NodeSelector(map[string]string{"zone": "zone-a"}).
+		PodAffinityExists("peer", v1.LabelHostname, st.PodAffinityWithRequiredReq).
+		SpreadConstraint(1, v1.LabelHostname, v1.DoNotSchedule, st.MakeLabelSelector().Exists("app").Obj(), nil, new(v1.NodeInclusionPolicyIgnore), new(v1.NodeInclusionPolicyIgnore), nil).
+		PVC("missing-pvc").
+		PodResourceClaims(v1.PodResourceClaim{Name: "claim", ResourceClaimName: new("missing-claim")}).
+		Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj()
+
+	type irrelevantPlugin struct {
+		name     string
+		register func(fts feature.Features) tf.RegisterPluginFunc
+	}
+	irrelevantPlugins := []irrelevantPlugin{
+		{
+			name: nodeaffinity.Name,
+			register: func(fts feature.Features) tf.RegisterPluginFunc {
+				return tf.RegisterPluginAsExtensions(nodeaffinity.Name, frameworkruntime.FactoryAdapter(fts, nodeaffinity.New), "PreFilter", "Filter")
+			},
+		},
+		{
+			name: podtopologyspread.Name,
+			register: func(fts feature.Features) tf.RegisterPluginFunc {
+				return tf.RegisterPluginAsExtensions(podtopologyspread.Name, frameworkruntime.FactoryAdapter(fts, podtopologyspread.New), "PreFilter", "Filter")
+			},
+		},
+		{
+			name: nodeports.Name,
+			register: func(fts feature.Features) tf.RegisterPluginFunc {
+				return tf.RegisterPluginAsExtensions(nodeports.Name, frameworkruntime.FactoryAdapter(fts, nodeports.New), "PreFilter", "Filter")
+			},
+		},
+		{
+			name: volumebinding.Name,
+			register: func(fts feature.Features) tf.RegisterPluginFunc {
+				return tf.RegisterPluginAsExtensions(volumebinding.Name, frameworkruntime.FactoryAdapter(fts, volumebinding.New), "PreFilter", "Filter")
+			},
+		},
+		{
+			name: volumerestrictions.Name,
+			register: func(fts feature.Features) tf.RegisterPluginFunc {
+				return tf.RegisterPluginAsExtensions(volumerestrictions.Name, frameworkruntime.FactoryAdapter(fts, volumerestrictions.New), "PreFilter", "Filter")
+			},
+		},
+		{
+			name: interpodaffinity.Name,
+			register: func(fts feature.Features) tf.RegisterPluginFunc {
+				return tf.RegisterPluginAsExtensions(interpodaffinity.Name, frameworkruntime.FactoryAdapter(fts, interpodaffinity.New), "PreFilter", "Filter")
+			},
+		},
+		{
+			name: dynamicresources.Name,
+			register: func(fts feature.Features) tf.RegisterPluginFunc {
+				return tf.RegisterPluginAsExtensions(dynamicresources.Name, frameworkruntime.FactoryAdapter(fts, dynamicresources.New), "PreFilter", "Filter")
+			},
+		},
+		{
+			name: tainttoleration.Name,
+			register: func(fts feature.Features) tf.RegisterPluginFunc {
+				return tf.RegisterPluginAsExtensions(tainttoleration.Name, frameworkruntime.FactoryAdapter(fts, tainttoleration.New), "Filter")
+			},
+		},
+		{
+			name: nodeunschedulable.Name,
+			register: func(fts feature.Features) tf.RegisterPluginFunc {
+				return tf.RegisterPluginAsExtensions(nodeunschedulable.Name, frameworkruntime.FactoryAdapter(fts, nodeunschedulable.New), "Filter")
+			},
+		},
+	}
+
+	runCycle := func(t *testing.T, enableFeatureGate bool, extraPlugins ...irrelevantPlugin) (ScheduleResult, fwk.CycleState, *fwk.Status) {
+		t.Helper()
+		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, enableFeatureGate)
+
+		logger, ctx := ktesting.NewTestContext(t)
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		cache := internalcache.New(ctx, nil, false, false /* CompositePodGroup */)
+		cache.AddNode(logger, node1)
+		cache.AddNode(logger, node2)
+		if err := cache.AddPod(logger, pod); err != nil {
+			t.Fatalf("AddPod failed: %v", err)
+		}
+		snapshot := internalcache.NewEmptySnapshot()
+
+		client := clientsetfake.NewClientset(pod, node1, node2)
+		informerFactory := informers.NewSharedInformerFactory(client, 0)
+		claimsCache := assumecache.NewAssumeCache(logger, informerFactory.Resource().V1().ResourceClaims().Informer(), "resource claim", "", nil)
+		draManager := dynamicresources.NewDRAManager(ctx, claimsCache, nil, informerFactory)
+
+		fts := feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate)
+		registerPlugins := []tf.RegisterPluginFunc{
+			tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+			tf.RegisterPluginAsExtensions(nodename.Name, frameworkruntime.FactoryAdapter(fts, nodename.New), "PreFilter", "Filter"),
+			tf.RegisterPluginAsExtensions(noderesources.Name, frameworkruntime.FactoryAdapter(fts, noderesources.NewFit), "PreFilter", "Filter"),
+		}
+		for _, p := range extraPlugins {
+			registerPlugins = append(registerPlugins, p.register(fts))
+		}
+		if enableFeatureGate {
+			registerPlugins = append(registerPlugins, tf.RegisterPluginAsExtensions(deferredpodscheduling.Name, frameworkruntime.FactoryAdapter(fts, deferredpodscheduling.New), "PreFilter", "Filter", "Bind"))
+		}
+		registerPlugins = append(registerPlugins, tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New))
+
+		schedFramework, err := tf.NewFramework(
+			ctx,
+			registerPlugins,
+			testSchedulerName,
+			frameworkruntime.WithClientSet(client),
+			frameworkruntime.WithSnapshotSharedLister(snapshot),
+			frameworkruntime.WithInformerFactory(informerFactory),
+			frameworkruntime.WithSharedDRAManager(draManager),
+			frameworkruntime.WithPodNominator(internalqueue.NewSchedulingQueue(nil, informerFactory)),
+		)
+		if err != nil {
+			t.Fatalf("NewFramework failed: %v", err)
+		}
+
+		sched := &Scheduler{
+			Cache:            cache,
+			nodeInfoSnapshot: snapshot,
+			Profiles:         profile.Map{testSchedulerName: schedFramework},
+			inPlacePodVerticalScalingSchedulerPreemptionEnabled: enableFeatureGate,
+		}
+		initTestAlgorithm(t, sched)
+
+		informerFactory.StartWithContext(ctx)
+		informerFactory.WaitForCacheSyncWithContext(ctx)
+
+		state := framework.NewCycleState()
+		result, _, status := sched.schedulingCycle(ctx, state, schedFramework, queuedPodInfoForPod(pod.DeepCopy()), time.Now(), framework.NewPodsToActivate())
+		return result, state, status
+	}
+
+	t.Run("FG enabled: schedulingCycle skips all irrelevant PreFilter and Filter plugins", func(t *testing.T) {
+		result, state, status := runCycle(t, true, irrelevantPlugins...)
+		if !status.IsSuccess() {
+			t.Fatalf("schedulingCycle failed for deferred resize pod: %v", status)
+		}
+		if result.SuggestedHost != node1.Name {
+			t.Errorf("Got suggested host %q, want %q", result.SuggestedHost, node1.Name)
+		}
+		if skipped := state.GetSkipFilterPlugins(); len(skipped) != 0 {
+			t.Errorf("Expected no plugins in SkipFilterPlugins (irrelevant plugins are excluded from the resize plugin list rather than marked skipped), got %v", skipped.UnsortedList())
+		}
+	})
+
+	for _, p := range irrelevantPlugins {
+		t.Run("FG disabled: "+p.name+" rejects pod when not skipped", func(t *testing.T) {
+			_, _, status := runCycle(t, false, p)
+			if status.Code() != fwk.Unschedulable {
+				t.Fatalf("Expected status code %v from %s, got %v", fwk.Unschedulable, p.name, status)
+			}
+			var fitErr *framework.FitError
+			if !errors.As(status.AsError(), &fitErr) {
+				t.Fatalf("Expected *framework.FitError when %s rejects pod, got %T: %v", p.name, status.AsError(), status.AsError())
+			}
+			if !fitErr.Diagnosis.UnschedulablePlugins.Has(p.name) {
+				t.Errorf("Expected %s in UnschedulablePlugins, got %v", p.name, fitErr.Diagnosis.UnschedulablePlugins.UnsortedList())
+			}
+		})
+	}
+}
+
+func TestScheduler_DeferredResizePostFilterPluginSkipping(t *testing.T) {
+	tests := []struct {
+		name                                                string
+		inPlacePodVerticalScalingSchedulerPreemptionEnabled bool
+		expectedCode                                        fwk.Code
+		expectedReasonPrefix                                string
+	}{
+		{
+			name: "FG enabled: dynamicresources is skipped, preemption runs and fails (unschedulable)",
+			inPlacePodVerticalScalingSchedulerPreemptionEnabled: true,
+			expectedCode:         fwk.Unschedulable,
+			expectedReasonPrefix: "preemption: ",
+		},
+		{
+			name: "FG disabled: dynamicresources is not skipped, fails with Error (missing state)",
+			inPlacePodVerticalScalingSchedulerPreemptionEnabled: false,
+			expectedCode:         fwk.Error,
+			expectedReasonPrefix: "not found",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, tc.inPlacePodVerticalScalingSchedulerPreemptionEnabled)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRASchedulerFilterTimeout, true)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRADeviceBindingConditions, true)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAResourceClaimDeviceStatus, true)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StorageCapacityScoring, true)
+
+			logger, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			// Create a node and a deferred resize pod assigned to that node
+			node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}
+			pod := st.MakePod().Name("pod1").Namespace("ns1").UID("pod1").Node("node1").
+				Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj()
+
+			// Setup Cache, snapshot, and informer factory
+			cache := internalcache.New(ctx, nil, false, false /* CompositePodGroup */)
+			cache.AddNode(logger, node)
+			snapshot := internalcache.NewEmptySnapshot()
+			if err := cache.UpdateSnapshot(logger, snapshot); err != nil {
+				t.Fatalf("Failed to update snapshot: %v", err)
+			}
+
+			informerFactory := informers.NewSharedInformerFactory(clientsetfake.NewSimpleClientset(pod), 0)
+
+			// Register both DynamicResources (irrelevant) and DefaultPreemption (relevant)
+			fts := feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate)
+			registerPlugins := []tf.RegisterPluginFunc{
+				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				tf.RegisterPostFilterPlugin(dynamicresources.Name, frameworkruntime.FactoryAdapter(fts, dynamicresources.New)),
+				tf.RegisterPostFilterPlugin(defaultpreemption.Name, frameworkruntime.FactoryAdapter(fts, defaultpreemption.New)),
+				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+			}
+
+			schedFramework, err := tf.NewFramework(
+				ctx,
+				registerPlugins, "",
+				frameworkruntime.WithSnapshotSharedLister(snapshot),
+				frameworkruntime.WithMutableSnapshotLister(snapshot),
+				frameworkruntime.WithInformerFactory(informerFactory),
+				frameworkruntime.WithPreemptionManager(func(fh fwk.Handle) fwk.PreemptionManager {
+					return preemption.NewPreemptionManager(fh, fts)
+				}),
+			)
+			if err != nil {
+				t.Fatalf("NewFramework failed: %v", err)
+			}
+
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
+
+			state := framework.NewCycleState()
+
+			// Run PostFilter plugins directly
+			_, status := schedFramework.RunPostFilterPlugins(ctx, state, pod, framework.NewDefaultNodeToStatus())
+
+			// Verify the result
+			if status.Code() != tc.expectedCode {
+				t.Errorf("Expected status code %v, got %v (status: %v)", tc.expectedCode, status.Code(), status)
+			}
+			reasons := status.Reasons()
+			if len(reasons) != 1 {
+				t.Fatalf("Expected exactly 1 PostFilter reason, got %d (reasons: %v)", len(reasons), reasons)
+			}
+			if !strings.HasPrefix(reasons[0], tc.expectedReasonPrefix) {
+				t.Errorf("Expected reason to start with %q, got %q", tc.expectedReasonPrefix, reasons[0])
+			}
+		})
+	}
+}
+
+func TestSchedulePodWithOpportunisticBatching(t *testing.T) {
+	tests := []struct {
+		name                        string
+		enableOpportunisticBatching bool
+		wantEvaluatedNodes          int
+	}{
+		{
+			name:                        "scheduling a pod with OpportunisticBatching enabled should evaluate one node",
+			enableOpportunisticBatching: true,
+			wantEvaluatedNodes:          1,
+		},
+		{
+			name:                        "scheduling a pod with OpportunisticBatching disabled should evaluate all nodes",
+			enableOpportunisticBatching: false,
+			wantEvaluatedNodes:          2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.OpportunisticBatching, tt.enableOpportunisticBatching)
+
+			logger, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			cache := internalcache.New(ctx, nil, false, false)
+			nodes := []*v1.Node{
+				st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{v1.ResourceCPU: "1"}).Obj(),
+				st.MakeNode().Name("node2").Capacity(map[v1.ResourceName]string{v1.ResourceCPU: "1"}).Obj(),
+			}
+			for _, node := range nodes {
+				cache.AddNode(logger, node)
+			}
+
+			cs := clientsetfake.NewClientset()
+			informerFactory := informers.NewSharedInformerFactory(cs, 0)
+			snapshot := internalcache.NewSnapshot(nil, nodes)
+
+			registerPlugins := []tf.RegisterPluginFunc{
+				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				tf.RegisterPluginAsExtensions(noderesources.Name, frameworkruntime.FactoryAdapter(feature.Features{}, noderesources.NewFit), "PreFilter", "Filter", "Score"),
+				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+			}
+
+			schedFramework, err := tf.NewFramework(
+				ctx,
+				registerPlugins, "",
+				frameworkruntime.WithSnapshotSharedLister(snapshot),
+				frameworkruntime.WithInformerFactory(informerFactory),
+				frameworkruntime.WithPodNominator(internalqueue.NewSchedulingQueue(nil, informerFactory)),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			sched := &Scheduler{
+				Cache:            cache,
+				nodeInfoSnapshot: snapshot,
+				SchedulingQueue:  internalqueue.NewTestQueue(ctx, nil),
+			}
+			initTestAlgorithm(t, sched)
+			sched.applyDefaultHandlers()
+
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
+
+			// Schedule first pod.
+			pod1 := st.MakePod().Name("pod1").UID("pod1").Namespace(v1.NamespaceDefault).Req(map[v1.ResourceName]string{v1.ResourceCPU: "1"}).Obj()
+			sched.SchedulingQueue.Add(ctx, pod1)
+			entity, err := sched.SchedulingQueue.Pop(logger)
+			if err != nil {
+				t.Fatalf("Pop failed: %v", err)
+			}
+			poppedPod := entity.(*framework.QueuedPodInfo)
+			poppedPod.PodSignature = []byte("test-batch-sig")
+
+			result, err := sched.SchedulePod(ctx, schedFramework, framework.NewCycleState(), poppedPod)
+			if err != nil {
+				t.Fatalf("Failed to schedule pod1: %v", err)
+			}
+			chosenNode := result.SuggestedHost
+			if chosenNode != "node1" && chosenNode != "node2" {
+				t.Fatalf("Expected pod1 to be scheduled to node1 or node2, got: %s", chosenNode)
+			}
+
+			// Add pod1 to cache on the chosenNode (occupies chosenNode) and mark queue done.
+			pod1.Spec.NodeName = chosenNode
+			if err := cache.AddPod(logger, pod1); err != nil {
+				t.Fatalf("Failed to add pod1 to cache: %v", err)
+			}
+			if err := cache.UpdateSnapshot(logger, snapshot); err != nil {
+				t.Fatalf("UpdateSnapshot failed: %v", err)
+			}
+			sched.SchedulingQueue.Done(pod1.UID)
+
+			otherNode := "node2"
+			if chosenNode == "node2" {
+				otherNode = "node1"
+			}
+
+			// Schedule second pod.
+			pod2 := st.MakePod().Name("pod2").UID("pod2").Namespace(v1.NamespaceDefault).Req(map[v1.ResourceName]string{v1.ResourceCPU: "1"}).Obj()
+			sched.SchedulingQueue.Add(ctx, pod2)
+			entity, err = sched.SchedulingQueue.Pop(logger)
+			if err != nil {
+				t.Fatalf("Pop failed: %v", err)
+			}
+			poppedPod = entity.(*framework.QueuedPodInfo)
+			poppedPod.PodSignature = []byte("test-batch-sig")
+
+			result, err = sched.SchedulePod(ctx, schedFramework, framework.NewCycleState(), poppedPod)
+			if err != nil {
+				t.Fatalf("Failed to schedule pod2: %v", err)
+			}
+			if result.SuggestedHost != otherNode {
+				t.Fatalf("Expected pod2 to be scheduled to %s, got: %s", otherNode, result.SuggestedHost)
+			}
+
+			if result.EvaluatedNodes != tt.wantEvaluatedNodes {
+				t.Errorf("Unexpected EvaluatedNodes for pod2, want: %d, got: %d", tt.wantEvaluatedNodes, result.EvaluatedNodes)
+			}
+			sched.SchedulingQueue.Done(pod2.UID)
+		})
+	}
+}
+
+// TestSchedulePodNominatedInMemory checks that with the DRAPreemption feature
+// gate, SchedulePod tries the node that the pod is nominated to in memory
+// first, also when the pod object shows no or another nominated node. Without
+// the feature gate, it uses the nominated node of the pod object.
+func TestSchedulePodNominatedInMemory(t *testing.T) {
+	tests := []struct {
+		name          string
+		draPreemption bool
+		// podNominatedNodeName is what the pod object shows.
+		podNominatedNodeName string
+		// nominations is what the scheduler set in memory, in this order.
+		nominations []string
+		// wantHost is checked if not empty.
+		wantHost           string
+		wantEvaluatedNodes int
+	}{
+		{
+			name:               "nominated in memory, the pod object shows no nominated node",
+			draPreemption:      true,
+			nominations:        []string{"node2"},
+			wantHost:           "node2",
+			wantEvaluatedNodes: 1,
+		},
+		{
+			name:                 "nominated in memory, the pod object shows another nominated node",
+			draPreemption:        true,
+			podNominatedNodeName: "node1",
+			nominations:          []string{"node1", "node2"},
+			wantHost:             "node2",
+			wantEvaluatedNodes:   1,
+		},
+		{
+			name:                 "nomination cleared in memory, the pod object still shows it",
+			draPreemption:        true,
+			podNominatedNodeName: "node1",
+			nominations:          []string{"node1", ""},
+			wantEvaluatedNodes:   2,
+		},
+		{
+			name:                 "without DRAPreemption, the pod object counts",
+			podNominatedNodeName: "node1",
+			nominations:          []string{"node1", "node2"},
+			wantHost:             "node1",
+			wantEvaluatedNodes:   1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.DRAPreemption: tt.draPreemption,
+				// Node hints would also replace the search through all nodes.
+				features.OpportunisticBatching: false,
+			})
+			logger, ctx := ktesting.NewTestContext(t)
+
+			nodes := []*v1.Node{
+				st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{v1.ResourceCPU: "1"}).Obj(),
+				st.MakeNode().Name("node2").Capacity(map[v1.ResourceName]string{v1.ResourceCPU: "1"}).Obj(),
+			}
+			snapshot := internalcache.NewSnapshot(nil, nodes)
+			informerFactory := informers.NewSharedInformerFactory(clientsetfake.NewClientset(), 0)
+			queue := internalqueue.NewSchedulingQueue(nil, informerFactory)
+			schedFramework, err := tf.NewFramework(
+				ctx,
+				[]tf.RegisterPluginFunc{
+					tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+					tf.RegisterPluginAsExtensions(noderesources.Name, frameworkruntime.FactoryAdapter(feature.Features{}, noderesources.NewFit), "PreFilter", "Filter", "Score"),
+					tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+				}, "",
+				frameworkruntime.WithSnapshotSharedLister(snapshot),
+				frameworkruntime.WithInformerFactory(informerFactory),
+				frameworkruntime.WithPodNominator(queue),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sched := &Scheduler{
+				Cache:            internalcache.New(ctx, nil, false, false),
+				nodeInfoSnapshot: snapshot,
+				SchedulingQueue:  queue,
+			}
+			initTestAlgorithm(t, sched)
+
+			pod := st.MakePod().Name("pod").UID("pod").Namespace(v1.NamespaceDefault).Req(map[v1.ResourceName]string{v1.ResourceCPU: "1"}).
+				NominatedNodeName(tt.podNominatedNodeName).Obj()
+			// The nominator only accepts pods which the pod lister knows.
+			if err := informerFactory.Core().V1().Pods().Informer().GetStore().Add(pod); err != nil {
+				t.Fatal(err)
+			}
+			podInfo, err := framework.NewPodInfo(pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, nodeName := range tt.nominations {
+				queue.AddNominatedPod(logger, podInfo, &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: nodeName})
+			}
+
+			result, err := sched.algorithm.SchedulePod(ctx, schedFramework, framework.NewCycleState(), &framework.QueuedPodInfo{PodInfo: podInfo})
+			if err != nil {
+				t.Fatalf("SchedulePod failed: %v", err)
+			}
+			if tt.wantHost != "" && result.SuggestedHost != tt.wantHost {
+				t.Errorf("Unexpected SuggestedHost, want: %s, got: %s", tt.wantHost, result.SuggestedHost)
+			}
+			if result.EvaluatedNodes != tt.wantEvaluatedNodes {
+				t.Errorf("Unexpected EvaluatedNodes, want: %d, got: %d", tt.wantEvaluatedNodes, result.EvaluatedNodes)
+			}
+		})
+	}
+}
+
+func TestGetDifferentUIDPreCheck(t *testing.T) {
+	targetUID := types.UID("target-pod-uid")
+	otherUID := types.UID("other-pod-uid")
+
+	targetPod := st.MakePod().Name("target-pod").UID(string(targetUID)).PodGroupName("pg-with-target").Obj()
+	otherPod1 := st.MakePod().Name("other-pod1").UID(string(otherUID)).PodGroupName("pg-with-target").Obj()
+	otherPod2 := st.MakePod().Name("other-pod2").UID("another-uid").PodGroupName("pg-without-target").Obj()
+	otherPod3 := st.MakePod().Name("other-pod3").UID(string(otherUID)).PodGroupName("pg-without-target").Obj()
+
+	targetPodInfo := &framework.QueuedPodInfo{PodInfo: mustNewPodInfo(t, targetPod)}
+	otherPodInfo1 := &framework.QueuedPodInfo{PodInfo: mustNewPodInfo(t, otherPod1)}
+	otherPodInfo2 := &framework.QueuedPodInfo{PodInfo: mustNewPodInfo(t, otherPod2)}
+	otherPodInfo3 := &framework.QueuedPodInfo{PodInfo: mustNewPodInfo(t, otherPod3)}
+
+	pgWithTarget := st.MakePodGroup().Name("pg-with-target").Obj()
+	pgWithTargetPod := tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pgWithTarget), otherPodInfo1, targetPodInfo)
+
+	pgWithoutTarget := st.MakePodGroup().Name("pg-without-target").Obj()
+	pgWithoutTargetPod := tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(pgWithoutTarget), otherPodInfo2, otherPodInfo3)
+
+	tests := []struct {
+		name     string
+		entity   framework.QueuedEntityInfo
+		expected bool
+	}{
+		{
+			name:     "standalone pod matching UID is filtered out",
+			entity:   targetPodInfo,
+			expected: false,
+		},
+		{
+			name:     "standalone pod not matching UID passes",
+			entity:   otherPodInfo1,
+			expected: true,
+		},
+		{
+			name:     "pod group containing pod with UID is filtered out",
+			entity:   pgWithTargetPod,
+			expected: false,
+		},
+		{
+			name:     "pod group not containing pod with UID passes",
+			entity:   pgWithoutTargetPod,
+			expected: true,
+		},
+	}
+
+	preCheck := getDifferentUIDPreCheck(targetUID)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := preCheck(tt.entity); got != tt.expected {
+				t.Errorf("Unexpected getDifferentUIDPreCheck result for %s: want %v, got %v", tt.name, tt.expected, got)
+			}
+		})
+	}
+}
+
+func TestSchedulingCycle_RefreshesDeferredResizePodFromSnapshot(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, true)
+
+	tests := []struct {
+		name         string
+		queuedPod    *v1.Pod
+		cachedPod    *v1.Pod
+		wantErr      bool
+		wantCPU      string
+		wantMilliCPU int64
+	}{
+		{
+			name: "refreshes stale queued pod and memoized resource from cached deferred pod",
+			queuedPod: st.MakePod().Name("p1").Namespace(v1.NamespaceDefault).UID("p1-uid").Node("node1").
+				Req(map[v1.ResourceName]string{v1.ResourceCPU: "500m"}).
+				Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+			cachedPod: st.MakePod().Name("p1").Namespace(v1.NamespaceDefault).UID("p1-uid").Node("node1").
+				Req(map[v1.ResourceName]string{v1.ResourceCPU: "800m"}).
+				Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+			wantCPU:      "800m",
+			wantMilliCPU: 800,
+		},
+		{
+			name: "fails cycle when deferred resize pod is missing from node cache snapshot",
+			queuedPod: st.MakePod().Name("p1").Namespace(v1.NamespaceDefault).UID("p1-uid").Node("node1").
+				Req(map[v1.ResourceName]string{v1.ResourceCPU: "500m"}).
+				Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			node := st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+				v1.ResourceCPU:    "1000m",
+				v1.ResourceMemory: "2Gi",
+				v1.ResourcePods:   "10",
+			}).Obj()
+
+			cache := internalcache.New(ctx, nil, false, false)
+			cache.AddNode(logger, node)
+			var clientObjs []runtime.Object
+			clientObjs = append(clientObjs, node)
+			if tc.cachedPod != nil {
+				if err := cache.AddPod(logger, tc.cachedPod); err != nil {
+					t.Fatalf("AddPod failed: %v", err)
+				}
+				clientObjs = append(clientObjs, tc.cachedPod)
+			}
+			snapshot := internalcache.NewEmptySnapshot()
+
+			client := clientsetfake.NewClientset(clientObjs...)
+			informerFactory := informers.NewSharedInformerFactory(client, 0)
+			fts := feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate)
+			registerPlugins := []tf.RegisterPluginFunc{
+				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				tf.RegisterPluginAsExtensions(nodename.Name, frameworkruntime.FactoryAdapter(fts, nodename.New), "PreFilter", "Filter"),
+				tf.RegisterPluginAsExtensions(noderesources.Name, frameworkruntime.FactoryAdapter(fts, noderesources.NewFit), "PreFilter", "Filter"),
+				tf.RegisterPluginAsExtensions(deferredpodscheduling.Name, frameworkruntime.FactoryAdapter(fts, deferredpodscheduling.New), "PreFilter", "Filter", "Bind"),
+			}
+
+			schedFramework, err := tf.NewFramework(
+				ctx,
+				registerPlugins,
+				testSchedulerName,
+				frameworkruntime.WithClientSet(client),
+				frameworkruntime.WithSnapshotSharedLister(snapshot),
+				frameworkruntime.WithInformerFactory(informerFactory),
+				frameworkruntime.WithPodNominator(internalqueue.NewSchedulingQueue(nil, informerFactory)),
+			)
+			if err != nil {
+				t.Fatalf("NewFramework failed: %v", err)
+			}
+
+			sched := &Scheduler{
+				Cache:            cache,
+				nodeInfoSnapshot: snapshot,
+				Profiles:         profile.Map{testSchedulerName: schedFramework},
+				inPlacePodVerticalScalingSchedulerPreemptionEnabled: true,
+			}
+			initTestAlgorithm(t, sched)
+
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
+
+			state := framework.NewCycleState()
+			podInfo := queuedPodInfoForPod(tc.queuedPod)
+			// Prime memoized resource calculation before refresh to verify podInfo.Update clears it.
+			_ = podInfo.CalculateResource()
+
+			_, assumedPodInfo, status := sched.schedulingCycle(ctx, state, schedFramework, podInfo, time.Now(), framework.NewPodsToActivate())
+			if tc.wantErr {
+				if status.IsSuccess() {
+					t.Fatalf("expected schedulingCycle to fail, got success")
+				}
+				return
+			}
+			if !status.IsSuccess() {
+				t.Fatalf("expected schedulingCycle to succeed, got status: %v", status)
+			}
+			gotCPU := assumedPodInfo.Pod.Spec.Containers[0].Resources.Requests.Cpu().String()
+			if gotCPU != tc.wantCPU {
+				t.Errorf("expected refreshed pod CPU request %s, got %s", tc.wantCPU, gotCPU)
+			}
+			if gotMilliCPU := assumedPodInfo.CalculateResource().Resource.GetMilliCPU(); gotMilliCPU != tc.wantMilliCPU {
+				t.Errorf("expected refreshed podInfo CalculateResource().Resource.GetMilliCPU() %d, got %d", tc.wantMilliCPU, gotMilliCPU)
+			}
+			if !compresource.IsPodResizeDeferred(assumedPodInfo.Pod) {
+				t.Errorf("expected refreshed pod to retain Deferred condition during scheduling cycle")
+			}
+		})
+	}
+}
+
+func TestSchedulingCycle_DeferredResizeFitsAlongsideOtherDeferredPod(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, true)
+
+	logger, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	node := st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "200m",
+		v1.ResourceMemory: "200",
+		v1.ResourcePods:   "10",
+	}).Obj()
+
+	resizingPod := st.MakePod().Name("p").Namespace(v1.NamespaceDefault).UID("p-uid").Node("node1").
+		Priority(highPriority).
+		Req(map[v1.ResourceName]string{v1.ResourceCPU: "100m", v1.ResourceMemory: "100"}).
+		Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj()
+	resizingPod.Status.ContainerStatuses = []v1.ContainerStatus{
+		{
+			Name:               resizingPod.Spec.Containers[0].Name,
+			AllocatedResources: v1.ResourceList{v1.ResourceCPU: resource.MustParse("50m"), v1.ResourceMemory: resource.MustParse("50")},
+		},
+	}
+
+	// Another pod on node1 has an unfulfilled deferred resize requesting 200m/200,
+	// but only 50m/50 allocated. NodeResourcesFit counts other deferred resize pods at
+	// max(allocated, actual) (100m + 50m = 150m <= 200m), so Filter passes and the pod
+	// proceeds directly to the binding cycle without entering PostFilter.
+	victimPod := st.MakePod().Name("v1").Namespace(v1.NamespaceDefault).UID("v1-uid").Node("node1").
+		Priority(lowPriority).
+		Req(map[v1.ResourceName]string{v1.ResourceCPU: "200m", v1.ResourceMemory: "200"}).
+		Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj()
+	victimPod.Status.ContainerStatuses = []v1.ContainerStatus{
+		{
+			Name:               victimPod.Spec.Containers[0].Name,
+			AllocatedResources: v1.ResourceList{v1.ResourceCPU: resource.MustParse("50m"), v1.ResourceMemory: resource.MustParse("50")},
+		},
+	}
+
+	cache := internalcache.New(ctx, nil, false, false)
+	cache.AddNode(logger, node)
+	if err := cache.AddPod(logger, resizingPod); err != nil {
+		t.Fatalf("AddPod failed: %v", err)
+	}
+	if err := cache.AddPod(logger, victimPod); err != nil {
+		t.Fatalf("AddPod failed: %v", err)
+	}
+	snapshot := internalcache.NewEmptySnapshot()
+
+	client := clientsetfake.NewClientset(resizingPod, victimPod, node)
+	informerFactory := informers.NewSharedInformerFactory(client, 0)
+	fts := feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate)
+	registerPlugins := []tf.RegisterPluginFunc{
+		tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+		tf.RegisterPluginAsExtensions(nodename.Name, frameworkruntime.FactoryAdapter(fts, nodename.New), "PreFilter", "Filter"),
+		tf.RegisterPluginAsExtensions(noderesources.Name, frameworkruntime.FactoryAdapter(fts, noderesources.NewFit), "PreFilter", "Filter"),
+		tf.RegisterPostFilterPlugin(defaultpreemption.Name, frameworkruntime.FactoryAdapter(fts, defaultpreemption.New)),
+		tf.RegisterPluginAsExtensions(deferredpodscheduling.Name, frameworkruntime.FactoryAdapter(fts, deferredpodscheduling.New), "PreFilter", "Filter", "Bind"),
+	}
+
+	schedFramework, err := tf.NewFramework(
+		ctx,
+		registerPlugins,
+		testSchedulerName,
+		frameworkruntime.WithClientSet(client),
+		frameworkruntime.WithSnapshotSharedLister(snapshot),
+		frameworkruntime.WithMutableSnapshotLister(snapshot),
+		frameworkruntime.WithInformerFactory(informerFactory),
+		frameworkruntime.WithPodNominator(internalqueue.NewSchedulingQueue(nil, informerFactory)),
+		frameworkruntime.WithPreemptionManager(func(fh fwk.Handle) fwk.PreemptionManager {
+			return preemption.NewPreemptionManager(fh, fts)
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewFramework failed: %v", err)
+	}
+
+	sched := &Scheduler{
+		Cache:            cache,
+		nodeInfoSnapshot: snapshot,
+		Profiles:         profile.Map{testSchedulerName: schedFramework},
+		inPlacePodVerticalScalingSchedulerPreemptionEnabled: true,
+	}
+	initTestAlgorithm(t, sched)
+
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
+
+	state := framework.NewCycleState()
+	podInfo := queuedPodInfoForPod(resizingPod)
+
+	result, assumedPodInfo, status := sched.schedulingCycle(ctx, state, schedFramework, podInfo, time.Now(), framework.NewPodsToActivate())
+	if !status.IsSuccess() {
+		t.Fatalf("expected schedulingCycle to succeed when all victims are reprieved, got status: %v", status)
+	}
+	if result.SuggestedHost != "node1" {
+		t.Errorf("expected SuggestedHost node1, got %s", result.SuggestedHost)
+	}
+	if assumedPodInfo == nil || assumedPodInfo.Pod.UID != resizingPod.UID {
+		t.Errorf("expected resizing pod to proceed through prepareForBindingCycle, got %v", assumedPodInfo)
+	}
+}
+
+func TestSchedulingCycle_AlgorithmLatencyMetrics(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, true)
+	metrics.Register()
+
+	tests := []struct {
+		name                         string
+		pod                          *v1.Pod
+		addPodToCache                bool
+		wantSchedulingAlgorithmCount uint64
+		wantResizeAlgorithmCount     uint64
+	}{
+		{
+			name: "initial placement pod observes SchedulingAlgorithmLatency and not ResizeSchedulingAlgorithmLatency",
+			pod: st.MakePod().Name("p-initial").Namespace(v1.NamespaceDefault).UID("p-initial-uid").
+				Req(map[v1.ResourceName]string{v1.ResourceCPU: "100m", v1.ResourceMemory: "100"}).Obj(),
+			wantSchedulingAlgorithmCount: 1,
+			wantResizeAlgorithmCount:     0,
+		},
+		{
+			name: "deferred resize pod observes ResizeSchedulingAlgorithmLatency and not SchedulingAlgorithmLatency",
+			pod: st.MakePod().Name("p-resize").Namespace(v1.NamespaceDefault).UID("p-resize-uid").Node("node1").
+				Req(map[v1.ResourceName]string{v1.ResourceCPU: "100m", v1.ResourceMemory: "100"}).
+				Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+			addPodToCache:                true,
+			wantSchedulingAlgorithmCount: 0,
+			wantResizeAlgorithmCount:     1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			testRegistry := componentmetrics.NewKubeRegistry()
+			testRegistry.MustRegister(metrics.SchedulingAlgorithmLatency, metrics.ResizeSchedulingAlgorithmLatency)
+
+			node := st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+				v1.ResourceCPU:    "200m",
+				v1.ResourceMemory: "200",
+				v1.ResourcePods:   "10",
+			}).Obj()
+
+			cache := internalcache.New(ctx, nil, false, false)
+			cache.AddNode(logger, node)
+			if tc.addPodToCache {
+				if err := cache.AddPod(logger, tc.pod); err != nil {
+					t.Fatalf("AddPod failed: %v", err)
+				}
+			}
+			snapshot := internalcache.NewEmptySnapshot()
+
+			client := clientsetfake.NewClientset(tc.pod, node)
+			informerFactory := informers.NewSharedInformerFactory(client, 0)
+			fts := feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate)
+			registerPlugins := []tf.RegisterPluginFunc{
+				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				tf.RegisterPluginAsExtensions(nodename.Name, frameworkruntime.FactoryAdapter(fts, nodename.New), "PreFilter", "Filter"),
+				tf.RegisterPluginAsExtensions(noderesources.Name, frameworkruntime.FactoryAdapter(fts, noderesources.NewFit), "PreFilter", "Filter"),
+				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+				tf.RegisterPluginAsExtensions(deferredpodscheduling.Name, frameworkruntime.FactoryAdapter(fts, deferredpodscheduling.New), "PreFilter", "Filter", "Bind"),
+			}
+
+			schedFramework, err := tf.NewFramework(
+				ctx,
+				registerPlugins,
+				testSchedulerName,
+				frameworkruntime.WithClientSet(client),
+				frameworkruntime.WithSnapshotSharedLister(snapshot),
+				frameworkruntime.WithMutableSnapshotLister(snapshot),
+				frameworkruntime.WithInformerFactory(informerFactory),
+				frameworkruntime.WithPodNominator(internalqueue.NewSchedulingQueue(nil, informerFactory)),
+			)
+			if err != nil {
+				t.Fatalf("NewFramework failed: %v", err)
+			}
+
+			sched := &Scheduler{
+				Cache:            cache,
+				nodeInfoSnapshot: snapshot,
+				Profiles:         profile.Map{testSchedulerName: schedFramework},
+				inPlacePodVerticalScalingSchedulerPreemptionEnabled: true,
+			}
+			initTestAlgorithm(t, sched)
+
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
+
+			getHistogramSampleCount := func(name string) uint64 {
+				mfs, err := testRegistry.Gather()
+				if err != nil {
+					t.Fatalf("Gather() failed: %v", err)
+				}
+				for _, mf := range mfs {
+					if mf.GetName() == name {
+						var count uint64
+						for _, m := range mf.GetMetric() {
+							count += m.GetHistogram().GetSampleCount()
+						}
+						return count
+					}
+				}
+				return 0
+			}
+
+			schedAlgoBefore := getHistogramSampleCount("scheduler_scheduling_algorithm_duration_seconds")
+			resizeAlgoBefore := getHistogramSampleCount("scheduler_resize_scheduling_algorithm_duration_seconds")
+
+			state := framework.NewCycleState()
+			podInfo := queuedPodInfoForPod(tc.pod)
+
+			_, _, status := sched.schedulingCycle(ctx, state, schedFramework, podInfo, time.Now(), framework.NewPodsToActivate())
+			if !status.IsSuccess() {
+				t.Fatalf("expected schedulingCycle to succeed, got status: %v", status)
+			}
+
+			schedAlgoAfter := getHistogramSampleCount("scheduler_scheduling_algorithm_duration_seconds")
+			resizeAlgoAfter := getHistogramSampleCount("scheduler_resize_scheduling_algorithm_duration_seconds")
+
+			if got := schedAlgoAfter - schedAlgoBefore; got != tc.wantSchedulingAlgorithmCount {
+				t.Errorf("SchedulingAlgorithmLatency count delta = %d, want %d", got, tc.wantSchedulingAlgorithmCount)
+			}
+			if got := resizeAlgoAfter - resizeAlgoBefore; got != tc.wantResizeAlgorithmCount {
+				t.Errorf("ResizeSchedulingAlgorithmLatency count delta = %d, want %d", got, tc.wantResizeAlgorithmCount)
+			}
+		})
+	}
+}
+
+// TestRunFailureHandlerPreparesNominations checks that the nomination which
+// the FailureHandler applies reaches AddNomination with what PrepareNomination
+// returned for it, and that nothing is kept after the call, also when the pod
+// got deleted and therefore not nominated.
+func TestRunFailureHandlerPreparesNominations(t *testing.T) {
+	nominated := &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: "node1"}
+	tests := []struct {
+		name           string
+		nominatingInfo *fwk.NominatingInfo
+		deleted        bool
+		wantCalls      []string
+	}{
+		{
+			name:           "nominated by PostFilter",
+			nominatingInfo: nominated,
+			wantCalls: []string{
+				"PrepareNomination ns/foo node1 assigned=",
+				"AddNomination ns/foo node1 assigned= prepared=prepared ns/foo node1",
+			},
+		},
+		{
+			name:           "deleted",
+			nominatingInfo: nominated,
+			deleted:        true,
+			wantCalls:      []string{"PrepareNomination ns/foo node1 assigned="},
+		},
+		{
+			name:           "nomination cleared",
+			nominatingInfo: clearNominatedNode,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAPreemption, true)
+			logger, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			pod := st.MakePod().Name("foo").Namespace("ns").UID("foo").SchedulerName(testSchedulerName).Obj()
+			client := clientsetfake.NewClientset(pod)
+			if tt.deleted {
+				client = clientsetfake.NewClientset()
+			}
+			informerFactory := informers.NewSharedInformerFactory(client, 0)
+			eventBroadcaster := events.NewBroadcaster(&events.EventSinkImpl{Interface: client.EventsV1()})
+			nominationExtensions := &tf.FakeNominationExtensionsPlugin{}
+			schedFramework, err := tf.NewFramework(ctx,
+				[]tf.RegisterPluginFunc{
+					tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+					tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+					tf.RegisterPreFilterPlugin(nominationExtensions.Name(), tf.NewFakeNominationExtensionsPlugin(nominationExtensions)),
+				},
+				testSchedulerName,
+				frameworkruntime.WithClientSet(client),
+				frameworkruntime.WithEventRecorder(eventBroadcaster.NewRecorder(scheme.Scheme, testSchedulerName)),
+				frameworkruntime.WithInformerFactory(informerFactory),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ar := metrics.NewMetricsAsyncRecorder(10, time.Second, ctx.Done())
+			queue := internalqueue.NewSchedulingQueue(nil, informerFactory, internalqueue.WithMetricsRecorder(ar),
+				internalqueue.WithNominationChangeHandler(newNominationChangeHandler(profile.Map{testSchedulerName: schedFramework})))
+			sched := &Scheduler{client: client, SchedulingQueue: queue}
+			sched.FailureHandler = sched.handleSchedulingFailure
+			informerFactory.StartWithContext(ctx)
+			informerFactory.WaitForCacheSyncWithContext(ctx)
+
+			queue.Add(ctx, pod)
+			popped, err := queue.Pop(logger)
+			if err != nil {
+				t.Fatalf("Pop: %v", err)
+			}
+			sched.runFailureHandler(ctx, schedFramework, framework.NewCycleState(), popped.(*framework.QueuedPodInfo), fwk.NewStatus(fwk.Unschedulable, "no fit"), tt.nominatingInfo, time.Now())
+			if diff := cmp.Diff(tt.wantCalls, nominationExtensions.Calls()); diff != "" {
+				t.Errorf("Unexpected NominationExtensions calls (-want,+got):\n%s", diff)
+			}
+
+			schedFramework.RunNominationExtensionsAddNomination(ctx, pod, "node1")
+			calls := nominationExtensions.Calls()
+			if want := "AddNomination ns/foo node1 assigned= prepared=<nil>"; calls[len(calls)-1] != want {
+				t.Errorf("A later nomination got %q, want %q", calls[len(calls)-1], want)
+			}
+		})
+	}
 }

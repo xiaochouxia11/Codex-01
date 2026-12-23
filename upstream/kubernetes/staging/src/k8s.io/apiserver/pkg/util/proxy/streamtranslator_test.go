@@ -38,8 +38,6 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/httpstream"
-	"k8s.io/apimachinery/pkg/util/httpstream/spdy"
 	rcconstants "k8s.io/apimachinery/pkg/util/remotecommand"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/util/proxy/metrics"
@@ -48,6 +46,8 @@ import (
 	"k8s.io/client-go/transport"
 	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/component-base/metrics/testutil"
+	"k8s.io/streaming/pkg/httpstream"
+	"k8s.io/streaming/pkg/httpstream/spdy"
 )
 
 // TestStreamTranslator_LoopbackStdinToStdout returns random data sent on the client's
@@ -142,7 +142,7 @@ func TestStreamTranslator_LoopbackStdinToStdout(t *testing.T) {
 	// Validate the streamtranslator metrics; should be one 200 success.
 	metricNames := []string{"apiserver_stream_translator_requests_total"}
 	expected := `
-# HELP apiserver_stream_translator_requests_total [ALPHA] Total number of requests that were handled by the StreamTranslatorProxy, which processes streaming RemoteCommand/V5
+# HELP apiserver_stream_translator_requests_total [BETA] Total number of requests that were handled by the StreamTranslatorProxy, which processes streaming RemoteCommand/V5
 # TYPE apiserver_stream_translator_requests_total counter
 apiserver_stream_translator_requests_total{code="200"} 1
 `
@@ -242,7 +242,7 @@ func TestStreamTranslator_LoopbackStdinToStderr(t *testing.T) {
 	// Validate the streamtranslator metrics; should be one 200 success.
 	metricNames := []string{"apiserver_stream_translator_requests_total"}
 	expected := `
-# HELP apiserver_stream_translator_requests_total [ALPHA] Total number of requests that were handled by the StreamTranslatorProxy, which processes streaming RemoteCommand/V5
+# HELP apiserver_stream_translator_requests_total [BETA] Total number of requests that were handled by the StreamTranslatorProxy, which processes streaming RemoteCommand/V5
 # TYPE apiserver_stream_translator_requests_total counter
 apiserver_stream_translator_requests_total{code="200"} 1
 `
@@ -357,7 +357,7 @@ func TestStreamTranslator_ErrorStream(t *testing.T) {
 	// Validate the streamtranslator metrics; an exit code error is considered 200 success.
 	metricNames := []string{"apiserver_stream_translator_requests_total"}
 	expected := `
-# HELP apiserver_stream_translator_requests_total [ALPHA] Total number of requests that were handled by the StreamTranslatorProxy, which processes streaming RemoteCommand/V5
+# HELP apiserver_stream_translator_requests_total [BETA] Total number of requests that were handled by the StreamTranslatorProxy, which processes streaming RemoteCommand/V5
 # TYPE apiserver_stream_translator_requests_total counter
 apiserver_stream_translator_requests_total{code="200"} 1
 `
@@ -466,7 +466,7 @@ func TestStreamTranslator_MultipleReadChannels(t *testing.T) {
 	// Validate the streamtranslator metrics; should have one 200 success.
 	metricNames := []string{"apiserver_stream_translator_requests_total"}
 	expected := `
-# HELP apiserver_stream_translator_requests_total [ALPHA] Total number of requests that were handled by the StreamTranslatorProxy, which processes streaming RemoteCommand/V5
+# HELP apiserver_stream_translator_requests_total [BETA] Total number of requests that were handled by the StreamTranslatorProxy, which processes streaming RemoteCommand/V5
 # TYPE apiserver_stream_translator_requests_total counter
 apiserver_stream_translator_requests_total{code="200"} 1
 `
@@ -695,7 +695,7 @@ func TestStreamTranslator_TTYResizeChannel(t *testing.T) {
 	// Validate the streamtranslator metrics; should have one 200 success.
 	metricNames := []string{"apiserver_stream_translator_requests_total"}
 	expected := `
-# HELP apiserver_stream_translator_requests_total [ALPHA] Total number of requests that were handled by the StreamTranslatorProxy, which processes streaming RemoteCommand/V5
+# HELP apiserver_stream_translator_requests_total [BETA] Total number of requests that were handled by the StreamTranslatorProxy, which processes streaming RemoteCommand/V5
 # TYPE apiserver_stream_translator_requests_total counter
 apiserver_stream_translator_requests_total{code="200"} 1
 `
@@ -760,7 +760,7 @@ func TestStreamTranslator_WebSocketServerErrors(t *testing.T) {
 	// Use polling to wait for the metric to be updated asynchronously.
 	metricNames := []string{"apiserver_stream_translator_requests_total"}
 	expected := `
-# HELP apiserver_stream_translator_requests_total [ALPHA] Total number of requests that were handled by the StreamTranslatorProxy, which processes streaming RemoteCommand/V5
+# HELP apiserver_stream_translator_requests_total [BETA] Total number of requests that were handled by the StreamTranslatorProxy, which processes streaming RemoteCommand/V5
 # TYPE apiserver_stream_translator_requests_total counter
 apiserver_stream_translator_requests_total{code="400"} 1
 `
@@ -840,7 +840,7 @@ func TestStreamTranslator_BlockRedirects(t *testing.T) {
 			// Validate the streamtranslator metrics; should have one 500 failure each loop.
 			metricNames := []string{"apiserver_stream_translator_requests_total"}
 			expected := `
-# HELP apiserver_stream_translator_requests_total [ALPHA] Total number of requests that were handled by the StreamTranslatorProxy, which processes streaming RemoteCommand/V5
+# HELP apiserver_stream_translator_requests_total [BETA] Total number of requests that were handled by the StreamTranslatorProxy, which processes streaming RemoteCommand/V5
 # TYPE apiserver_stream_translator_requests_total counter
 apiserver_stream_translator_requests_total{code="500"} 1
 `
@@ -971,20 +971,11 @@ func v4WriteStatusFunc(stream io.Writer) func(status *apierrors.StatusError) err
 	}
 }
 
-func fakeTransport() (*http.Transport, error) {
+func fakeTransport() (http.RoundTripper, error) {
 	cfg := &transport.Config{
 		TLS: transport.TLSConfig{
 			Insecure: true,
-			CAFile:   "",
 		},
 	}
-	rt, err := transport.New(cfg)
-	if err != nil {
-		return nil, err
-	}
-	t, ok := rt.(*http.Transport)
-	if !ok {
-		return nil, fmt.Errorf("unknown transport type: %T", rt)
-	}
-	return t, nil
+	return transport.New(cfg)
 }

@@ -41,6 +41,7 @@ func (f *RealFIFO) getItems() []Delta {
 
 const closedFIFOName = "FIFO WAS CLOSED"
 const isAtomic = "ATOMIC REPLACED OBJ"
+const isBookmark = "BOOKMARK OBJ"
 
 func popN(queue Queue, count int) []interface{} {
 	result := []interface{}{}
@@ -66,6 +67,9 @@ func testRealFIFOPop(f *RealFIFO) testFifoObject {
 		}
 		return testFifoObject{name: isAtomic, val: objs}
 	}
+	if val.(Deltas).Newest().Type == Bookmark {
+		return testFifoObject{name: isBookmark}
+	}
 	return val.(Deltas).Newest().Object.(testFifoObject)
 }
 
@@ -78,7 +82,7 @@ func emptyKnownObjects() KeyListerGetter {
 }
 
 func TestRealFIFO_basic(t *testing.T) {
-	f := NewRealFIFO(testFifoObjectKeyFunc, emptyKnownObjects(), nil)
+	f := NewRealFIFO(testFifoObjectKeyFunc, emptyKnownObjects(), nil) //nolint:logcheck // Intentionally testing old API here.
 	const amount = 500
 	go func() {
 		for i := 0; i < amount; i++ {
@@ -122,7 +126,7 @@ func TestRealFIFO_replaceWithDeleteDeltaIn(t *testing.T) {
 	oldObj := mkFifoObj("foo", 1)
 	newObj := mkFifoObj("foo", 2)
 
-	f := NewRealFIFO(
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		literalListerGetter(func() []testFifoObject {
 			return []testFifoObject{oldObj}
@@ -231,13 +235,20 @@ func TestRealFIFOW_ReplaceMakesDeletionsForObjectsOnlyInQueue(t *testing.T) {
 				{Deleted, DeletedFinalStateUnknown{Key: "foo", Obj: objV2}},
 			},
 		},
+		{
+			name: "Bookmark object should not be added without atomic",
+			operations: func(f *RealFIFO) {
+				f.bookmarkTest(t, "123")
+				f.replaceTest(t, []interface{}{}, "0")
+				f.replaceTest(t, []interface{}{}, "1")
+			},
+			expectedDeltas: Deltas{},
+		},
 	}
 	for _, tt := range table {
-		tt := tt
-
 		t.Run(tt.name, func(t *testing.T) {
 			// Test with a RealFIFO with a backing KnownObjects
-			fWithKnownObjects := NewRealFIFO(
+			fWithKnownObjects := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 				testFifoObjectKeyFunc,
 				literalListerGetter(func() []testFifoObject {
 					return []testFifoObject{}
@@ -273,7 +284,7 @@ func collapseDeltas(ins []interface{}) Deltas {
 // func TestDeltaFIFO_requeueOnPop(t *testing.T) {
 
 func TestRealFIFO_addUpdate(t *testing.T) {
-	f := NewRealFIFO(
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		emptyKnownObjects(),
 		nil,
@@ -370,7 +381,7 @@ func TestRealFIFO_transformer(t *testing.T) {
 		return ret
 	}
 
-	f := NewRealFIFO(
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		emptyKnownObjects(),
 		xfrm,
@@ -431,7 +442,7 @@ func TestRealFIFO_transformer(t *testing.T) {
 }
 
 func TestRealFIFO_enqueueingNoLister(t *testing.T) {
-	f := NewRealFIFO(
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		emptyKnownObjects(),
 		nil,
@@ -457,7 +468,7 @@ func TestRealFIFO_enqueueingNoLister(t *testing.T) {
 }
 
 func TestRealFIFO_enqueueingWithLister(t *testing.T) {
-	f := NewRealFIFO(
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		literalListerGetter(func() []testFifoObject {
 			return []testFifoObject{mkFifoObj("foo", 5), mkFifoObj("bar", 6), mkFifoObj("baz", 7)}
@@ -482,7 +493,7 @@ func TestRealFIFO_enqueueingWithLister(t *testing.T) {
 }
 
 func TestRealFIFO_addReplace(t *testing.T) {
-	f := NewRealFIFO(
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		emptyKnownObjects(),
 		nil,
@@ -526,7 +537,7 @@ func TestRealFIFO_addReplace(t *testing.T) {
 }
 
 func TestRealFIFO_ResyncNonExisting(t *testing.T) {
-	f := NewRealFIFO(
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		literalListerGetter(func() []testFifoObject {
 			return []testFifoObject{mkFifoObj("foo", 5)}
@@ -546,7 +557,7 @@ func TestRealFIFO_ResyncNonExisting(t *testing.T) {
 }
 
 func TestRealFIFO_Resync(t *testing.T) {
-	f := NewRealFIFO(
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		literalListerGetter(func() []testFifoObject {
 			return []testFifoObject{mkFifoObj("foo", 5)}
@@ -564,8 +575,31 @@ func TestRealFIFO_Resync(t *testing.T) {
 	}
 }
 
+func TestRealFIFO_ResyncPropagatesQueueError(t *testing.T) {
+	sentinel := errors.New("computing key failed")
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
+		func(obj interface{}) (string, error) {
+			if fifoObj, ok := obj.(testFifoObject); ok && fifoObj.name == "broken" {
+				return "", sentinel
+			}
+			return testFifoObjectKeyFunc(obj)
+		},
+		literalListerGetter(func() []testFifoObject {
+			return []testFifoObject{mkFifoObj("broken", 5)}
+		}),
+		nil,
+	)
+	err := f.Resync()
+	if err == nil {
+		t.Fatal("expected Resync to return an error when the object cannot be queued")
+	}
+	if !errors.Is(err, sentinel) {
+		t.Errorf("expected the underlying queueing error to be wrapped, got: %v", err)
+	}
+}
+
 func TestRealFIFO_DeleteExistingNonPropagated(t *testing.T) {
-	f := NewRealFIFO(
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		emptyKnownObjects(),
 		nil,
@@ -587,7 +621,7 @@ func TestRealFIFO_ReplaceMakesDeletions(t *testing.T) {
 	// promise about how their deletes are ordered.
 
 	// Try it with a pre-existing Delete
-	f := NewRealFIFO(
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		literalListerGetter(func() []testFifoObject {
 			return []testFifoObject{mkFifoObj("foo", 5), mkFifoObj("bar", 6), mkFifoObj("baz", 7)}
@@ -614,7 +648,7 @@ func TestRealFIFO_ReplaceMakesDeletions(t *testing.T) {
 	}
 
 	// Now try starting with an Add instead of a Delete
-	f = NewRealFIFO(
+	f = NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		literalListerGetter(func() []testFifoObject {
 			return []testFifoObject{mkFifoObj("foo", 5), mkFifoObj("bar", 6), mkFifoObj("baz", 7)}
@@ -643,7 +677,7 @@ func TestRealFIFO_ReplaceMakesDeletions(t *testing.T) {
 	}
 
 	// Now try deleting and recreating the object in the queue, then delete it by a Replace call
-	f = NewRealFIFO(
+	f = NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		literalListerGetter(func() []testFifoObject {
 			return []testFifoObject{mkFifoObj("foo", 5), mkFifoObj("bar", 6), mkFifoObj("baz", 7)}
@@ -674,7 +708,7 @@ func TestRealFIFO_ReplaceMakesDeletions(t *testing.T) {
 	}
 
 	// Now try syncing it first to ensure the delete use the latest version
-	f = NewRealFIFO(
+	f = NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		literalListerGetter(func() []testFifoObject {
 			return []testFifoObject{mkFifoObj("foo", 5), mkFifoObj("bar", 6), mkFifoObj("baz", 7)}
@@ -706,7 +740,7 @@ func TestRealFIFO_ReplaceMakesDeletions(t *testing.T) {
 	}
 
 	// Now try starting without an explicit KeyListerGetter
-	f = NewRealFIFO(
+	f = NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		emptyKnownObjects(),
 		nil,
@@ -731,7 +765,7 @@ func TestRealFIFO_ReplaceMakesDeletions(t *testing.T) {
 // TestRealFIFO_ReplaceMakesDeletionsReplaced is the same as the above test, but
 // ensures that a Replaced DeltaType is emitted.
 func TestRealFIFO_ReplaceMakesDeletionsReplaced(t *testing.T) {
-	f := NewRealFIFO(
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		literalListerGetter(func() []testFifoObject {
 			return []testFifoObject{mkFifoObj("foo", 5), mkFifoObj("bar", 6), mkFifoObj("baz", 7)}
@@ -763,7 +797,7 @@ func TestRealFIFO_ReplaceMakesDeletionsReplaced(t *testing.T) {
 //func TestRealFIFO_ReplaceDeltaType(t *testing.T) {
 
 func TestRealFIFO_UpdateResyncRace(t *testing.T) {
-	f := NewRealFIFO(
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		literalListerGetter(func() []testFifoObject {
 			return []testFifoObject{mkFifoObj("foo", 5)}
@@ -786,7 +820,7 @@ func TestRealFIFO_UpdateResyncRace(t *testing.T) {
 }
 
 func TestRealFIFO_HasSyncedCorrectOnDeletion(t *testing.T) {
-	f := NewRealFIFO(
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		literalListerGetter(func() []testFifoObject {
 			return []testFifoObject{mkFifoObj("foo", 5), mkFifoObj("bar", 6), mkFifoObj("baz", 7)}
@@ -822,7 +856,7 @@ func TestRealFIFO_HasSyncedCorrectOnDeletion(t *testing.T) {
 }
 
 func TestRealFIFO_detectLineJumpers(t *testing.T) {
-	f := NewRealFIFO(
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		emptyKnownObjects(),
 		nil,
@@ -940,7 +974,7 @@ func TestRealFIFO_HasSynced(t *testing.T) {
 	}
 
 	for i, test := range tests {
-		f := NewRealFIFO(
+		f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 			testFifoObjectKeyFunc,
 			emptyKnownObjects(),
 			nil,
@@ -958,7 +992,7 @@ func TestRealFIFO_HasSynced(t *testing.T) {
 // TestRealFIFO_PopShouldUnblockWhenClosed checks that any blocking Pop on an empty queue
 // should unblock and return after Close is called.
 func TestRealFIFO_PopShouldUnblockWhenClosed(t *testing.T) {
-	f := NewRealFIFO(
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		literalListerGetter(func() []testFifoObject {
 			return []testFifoObject{mkFifoObj("foo", 5)}
@@ -1030,7 +1064,7 @@ func TestRealFIFO_PopMultipleDeltaInBatch(t *testing.T) {
 			},
 		},
 		{
-			name: "split due to non-unique#1: update single item for multiple items should have separate batch",
+			name: "non-split due to non-unique#1: update single item for multiple items should be bundled after initial list",
 			initialItems: []testFifoObject{
 				obj1,
 			},
@@ -1041,8 +1075,7 @@ func TestRealFIFO_PopMultipleDeltaInBatch(t *testing.T) {
 			batchSize: unlimitedBatchSize,
 			expectedBatches: [][]Delta{
 				{{Replaced, obj1}},
-				{{Updated, obj1}},
-				{{Updated, obj1}},
+				{{Updated, obj1}, {Updated, obj1}},
 			},
 		},
 		{
@@ -1119,7 +1152,7 @@ func TestRealFIFO_PopMultipleDeltaInBatch(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			f := NewRealFIFO(
+			f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 				testFifoObjectKeyFunc,
 				literalListerGetter(func() []testFifoObject {
 					return tc.initialItems
@@ -1131,7 +1164,7 @@ func TestRealFIFO_PopMultipleDeltaInBatch(t *testing.T) {
 			for i, item := range tc.initialItems {
 				initialItems[i] = item
 			}
-			_ = f.Replace(initialItems, "")
+			_ = f.Replace(initialItems, "123")
 			for _, action := range tc.actions {
 				action(f)
 			}
@@ -1234,8 +1267,7 @@ func TestRealFIFO_PopBrokenItemsInBatch(t *testing.T) {
 				sucessObj1, sucessObj2, failObj3, failObj4,
 			},
 			expectedBatches: [][]Delta{
-				{{testDeltaType, sucessObj1}, {testDeltaType, sucessObj2}, {testDeltaType, failObj3}},
-				{{testDeltaType, failObj4}},
+				{{testDeltaType, sucessObj1}, {testDeltaType, sucessObj2}, {testDeltaType, failObj3}, {testDeltaType, failObj4}},
 			},
 		},
 		{
@@ -1244,8 +1276,7 @@ func TestRealFIFO_PopBrokenItemsInBatch(t *testing.T) {
 				failObj3, sucessObj1, failObj4,
 			},
 			expectedBatches: [][]Delta{
-				{{testDeltaType, failObj3}},
-				{{testDeltaType, sucessObj1}, {testDeltaType, failObj4}},
+				{{testDeltaType, failObj3}, {testDeltaType, sucessObj1}, {testDeltaType, failObj4}},
 			},
 		},
 	}
@@ -1259,7 +1290,7 @@ func TestRealFIFO_PopBrokenItemsInBatch(t *testing.T) {
 				// otherwise success
 				return testFifoObjectKeyFunc(obj)
 			}
-			f := NewRealFIFO(
+			f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 				testBrokenItemKeyFunc,
 				literalListerGetter(func() []testFifoObject {
 					return nil
@@ -1365,13 +1396,25 @@ func TestRealFIFO_ReplaceAtomic(t *testing.T) {
 				}},
 			},
 		},
+		{
+			name: "Bookmark object should not be included in Replace",
+			operations: func(f *RealFIFO) {
+				f.bookmarkTest(t, "123")
+				f.replaceTest(t, []interface{}{}, "1234")
+			},
+			expectedDeltas: Deltas{
+				{Type: Bookmark, Object: BookmarkInfo{ResourceVersion: "123"}},
+				{Type: ReplacedAll, Object: ReplacedAllInfo{
+					ResourceVersion: "1234",
+					Objects:         []interface{}{},
+				}},
+			},
+		},
 	}
 	for _, tt := range table {
-		tt := tt
-
 		t.Run(tt.name, func(t *testing.T) {
 			// Test with a RealFIFO with a backing KnownObjects
-			f := NewRealFIFO(
+			f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 				testFifoObjectKeyFunc,
 				literalListerGetter(func() []testFifoObject {
 					return []testFifoObject{}
@@ -1379,6 +1422,7 @@ func TestRealFIFO_ReplaceAtomic(t *testing.T) {
 				nil,
 			)
 			f.emitAtomicEvents = true
+			f.emitDeltaTypeBookmark = true
 			tt.operations(f)
 			actualDeltasWithKnownObjects := popN(f, len(f.getItems()))
 			actualAsDeltas := collapseDeltas(actualDeltasWithKnownObjects)
@@ -1394,7 +1438,7 @@ func TestRealFIFO_ReplaceAtomic(t *testing.T) {
 }
 
 func TestRealFIFO_ReplaceAtomicPop(t *testing.T) {
-	f := NewRealFIFO(
+	f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 		testFifoObjectKeyFunc,
 		emptyKnownObjects(),
 		nil,
@@ -1469,7 +1513,7 @@ func TestRealFIFO_ResyncAtomic(t *testing.T) {
 	for _, tt := range table {
 		t.Run(tt.name, func(t *testing.T) {
 			// Test with a RealFIFO with a backing KnownObjects
-			f := NewRealFIFO(
+			f := NewRealFIFO( //nolint:logcheck // Intentionally testing old API here.
 				testFifoObjectKeyFunc,
 				literalListerGetter(func() []testFifoObject {
 					return []testFifoObject{}
@@ -1510,5 +1554,12 @@ func (f *RealFIFO) resyncTest(t *testing.T) {
 	err := f.Resync()
 	if err != nil {
 		t.Fatalf("Test error on RealFIFO resync: %s", err)
+	}
+}
+
+func (f *RealFIFO) bookmarkTest(t *testing.T, bookmark string) {
+	err := f.Bookmark(bookmark)
+	if err != nil {
+		t.Fatalf("Test error on RealFIFO bookmark: %s", err)
 	}
 }

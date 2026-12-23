@@ -24,13 +24,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -39,13 +40,16 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/component-base/metrics/testutil"
+	compversion "k8s.io/component-base/version"
 	ndf "k8s.io/component-helpers/nodedeclaredfeatures"
 	ndftesting "k8s.io/component-helpers/nodedeclaredfeatures/testing"
+	"k8s.io/ktesting"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
 	"k8s.io/kubernetes/pkg/kubelet/util/format"
-	"k8s.io/kubernetes/test/utils/ktesting"
 )
+
+var lifecycleUserAgent = fmt.Sprintf("kube-lifecycle/%s.%s", compversion.Get().Major, compversion.Get().Minor)
 
 type fakeContainerCommandRunner struct {
 	Cmd []string
@@ -61,20 +65,22 @@ func (f *fakeContainerCommandRunner) RunInContainer(_ context.Context, id kubeco
 }
 
 func stubPodStatusProvider(podIP string) podStatusProvider {
-	return podStatusProviderFunc(func(uid types.UID, name, namespace string) (*kubecontainer.PodStatus, error) {
-		return &kubecontainer.PodStatus{
-			ID:        uid,
-			Name:      name,
-			Namespace: namespace,
-			IPs:       []string{podIP},
-		}, nil
-	})
+	return &fakePodStatusProvider{podIP: podIP}
 }
 
-type podStatusProviderFunc func(uid types.UID, name, namespace string) (*kubecontainer.PodStatus, error)
+type fakePodStatusProvider struct {
+	podIP string
+}
 
-func (f podStatusProviderFunc) GetPodStatus(_ context.Context, uid types.UID, name, namespace string) (*kubecontainer.PodStatus, error) {
-	return f(uid, name, namespace)
+func (f *fakePodStatusProvider) GetPod(_ context.Context, uid types.UID) (*kubecontainer.Pod, error) {
+	return &kubecontainer.Pod{ID: uid}, nil
+}
+
+func (f *fakePodStatusProvider) GetPodStatus(_ context.Context, pod *kubecontainer.Pod) (*kubecontainer.PodStatus, error) {
+	return &kubecontainer.PodStatus{
+		ID:  pod.ID,
+		IPs: []string{f.podIP},
+	}, nil
 }
 
 func TestRunHandlerExec(t *testing.T) {
@@ -123,6 +129,16 @@ func (f *fakeHTTP) Do(req *http.Request) (*http.Response, error) {
 	return f.resp, f.err
 }
 
+type contextBlockingHTTP struct {
+	started chan context.Context
+}
+
+func (f *contextBlockingHTTP) Do(req *http.Request) (*http.Response, error) {
+	f.started <- req.Context()
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
 func TestRunHandlerHttp(t *testing.T) {
 	_, tCtx := ktesting.NewTestContext(t)
 	fakeHTTPGetter := fakeHTTP{}
@@ -157,6 +173,44 @@ func TestRunHandlerHttp(t *testing.T) {
 	if fakeHTTPGetter.url != "http://foo:8080/bar" {
 		t.Errorf("unexpected url: %s", fakeHTTPGetter.url)
 	}
+}
+
+func TestRunHandlerHTTPCancellation(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	ctx, cancel := context.WithCancel(tCtx)
+	defer cancel()
+	httpDoer := &contextBlockingHTTP{started: make(chan context.Context, 1)}
+	handlerRunner := NewHandlerRunner(httpDoer, &fakeContainerCommandRunner{}, nil, nil)
+	containerID := kubecontainer.ContainerID{Type: "test", ID: "container"}
+	container := v1.Container{
+		Name: "container",
+		Lifecycle: &v1.Lifecycle{PreStop: &v1.LifecycleHandler{HTTPGet: &v1.HTTPGetAction{
+			Host: "127.0.0.1",
+			Port: intstr.FromInt32(8080),
+		}}},
+	}
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "test"}}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := handlerRunner.Run(ctx, containerID, pod, &container, container.Lifecycle.PreStop)
+		done <- err
+	}()
+
+	var requestCtx context.Context
+	select {
+	case requestCtx = <-httpDoer.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("HTTP lifecycle hook did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("HTTP lifecycle hook did not return after its context was cancelled")
+	}
+	require.ErrorIs(t, requestCtx.Err(), context.Canceled)
 }
 
 func TestRunHandlerHttpWithHeaders(t *testing.T) {
@@ -228,7 +282,7 @@ func TestRunHandlerHttps(t *testing.T) {
 	pod.Spec.Containers = []v1.Container{container}
 
 	t.Run("consistent", func(t *testing.T) {
-		container.Lifecycle.PostStart.HTTPGet.Port = intstr.FromString("70")
+		container.Lifecycle.PostStart.HTTPGet.Port = intstr.FromInt32(70)
 		pod.Spec.Containers = []v1.Container{container}
 		_, err := handlerRunner.Run(tCtx, containerID, &pod, &container, container.Lifecycle.PostStart)
 
@@ -250,7 +304,7 @@ func TestRunHandlerHTTPPort(t *testing.T) {
 	}{
 		{
 			Name:     "consistent/with port",
-			Port:     intstr.FromString("70"),
+			Port:     intstr.FromInt32(70),
 			Expected: "https://foo:70/bar",
 		}, {
 			Name:        "consistent/without port",
@@ -322,7 +376,7 @@ func TestRunHTTPHandler(t *testing.T) {
 			PodIP: "",
 			HTTPGet: &v1.HTTPGetAction{
 				Path:        "foo",
-				Port:        intstr.FromString("42"),
+				Port:        intstr.FromInt32(42),
 				Host:        "example.test",
 				Scheme:      "http",
 				HTTPHeaders: []v1.HTTPHeader{},
@@ -333,7 +387,7 @@ func TestRunHTTPHandler(t *testing.T) {
 				NewURL:    "http://example.test:42/foo",
 				NewHeader: http.Header{
 					"Accept":     {"*/*"},
-					"User-Agent": {"kube-lifecycle/."},
+					"User-Agent": {lifecycleUserAgent},
 				},
 			},
 		}, {
@@ -341,7 +395,7 @@ func TestRunHTTPHandler(t *testing.T) {
 			PodIP: "233.252.0.1",
 			HTTPGet: &v1.HTTPGetAction{
 				Path:        "foo",
-				Port:        intstr.FromString("42"),
+				Port:        intstr.FromInt32(42),
 				Scheme:      "http",
 				HTTPHeaders: []v1.HTTPHeader{},
 			},
@@ -351,7 +405,7 @@ func TestRunHTTPHandler(t *testing.T) {
 				NewURL:    "http://233.252.0.1:42/foo",
 				NewHeader: http.Header{
 					"Accept":     {"*/*"},
-					"User-Agent": {"kube-lifecycle/."},
+					"User-Agent": {lifecycleUserAgent},
 				},
 			},
 		}, {
@@ -359,7 +413,7 @@ func TestRunHTTPHandler(t *testing.T) {
 			PodIP: "233.252.0.1",
 			HTTPGet: &v1.HTTPGetAction{
 				Path:        "/foo",
-				Port:        intstr.FromString("42"),
+				Port:        intstr.FromInt32(42),
 				Scheme:      "http",
 				HTTPHeaders: []v1.HTTPHeader{},
 			},
@@ -369,7 +423,7 @@ func TestRunHTTPHandler(t *testing.T) {
 				NewURL:    "http://233.252.0.1:42/foo",
 				NewHeader: http.Header{
 					"Accept":     {"*/*"},
-					"User-Agent": {"kube-lifecycle/."},
+					"User-Agent": {lifecycleUserAgent},
 				},
 			},
 		}, {
@@ -377,7 +431,7 @@ func TestRunHTTPHandler(t *testing.T) {
 			PodIP: "233.252.0.1",
 			HTTPGet: &v1.HTTPGetAction{
 				Path:        "foo",
-				Port:        intstr.FromString("42"),
+				Port:        intstr.FromInt32(42),
 				Scheme:      "http",
 				HTTPHeaders: []v1.HTTPHeader{},
 			},
@@ -387,7 +441,7 @@ func TestRunHTTPHandler(t *testing.T) {
 				NewURL:    "http://233.252.0.1:42/foo",
 				NewHeader: http.Header{
 					"Accept":     {"*/*"},
-					"User-Agent": {"kube-lifecycle/."},
+					"User-Agent": {lifecycleUserAgent},
 				},
 			},
 		}, {
@@ -405,7 +459,7 @@ func TestRunHTTPHandler(t *testing.T) {
 				NewURL:    "http://233.252.0.1:8080/foo",
 				NewHeader: http.Header{
 					"Accept":     {"*/*"},
-					"User-Agent": {"kube-lifecycle/."},
+					"User-Agent": {lifecycleUserAgent},
 				},
 			},
 		}, {
@@ -413,7 +467,7 @@ func TestRunHTTPHandler(t *testing.T) {
 			PodIP: "233.252.0.1",
 			HTTPGet: &v1.HTTPGetAction{
 				Path:        "foo",
-				Port:        intstr.FromString("4430"),
+				Port:        intstr.FromInt32(4430),
 				Scheme:      "https",
 				HTTPHeaders: []v1.HTTPHeader{},
 			},
@@ -423,7 +477,7 @@ func TestRunHTTPHandler(t *testing.T) {
 				NewURL:    "https://233.252.0.1:4430/foo",
 				NewHeader: http.Header{
 					"Accept":     {"*/*"},
-					"User-Agent": {"kube-lifecycle/."},
+					"User-Agent": {lifecycleUserAgent},
 				},
 			},
 		}, {
@@ -431,7 +485,7 @@ func TestRunHTTPHandler(t *testing.T) {
 			PodIP: "233.252.0.1",
 			HTTPGet: &v1.HTTPGetAction{
 				Path:        "foo",
-				Port:        intstr.FromString("80"),
+				Port:        intstr.FromInt32(80),
 				Scheme:      "baz",
 				HTTPHeaders: []v1.HTTPHeader{},
 			},
@@ -441,7 +495,7 @@ func TestRunHTTPHandler(t *testing.T) {
 				NewURL:    "baz://233.252.0.1:80/foo",
 				NewHeader: http.Header{
 					"Accept":     {"*/*"},
-					"User-Agent": {"kube-lifecycle/."},
+					"User-Agent": {lifecycleUserAgent},
 				},
 			},
 		}, {
@@ -449,7 +503,7 @@ func TestRunHTTPHandler(t *testing.T) {
 			PodIP: "233.252.0.1",
 			HTTPGet: &v1.HTTPGetAction{
 				Path:        "foo?k=v",
-				Port:        intstr.FromString("80"),
+				Port:        intstr.FromInt32(80),
 				Scheme:      "http",
 				HTTPHeaders: []v1.HTTPHeader{},
 			},
@@ -459,7 +513,7 @@ func TestRunHTTPHandler(t *testing.T) {
 				NewURL:    "http://233.252.0.1:80/foo?k=v",
 				NewHeader: http.Header{
 					"Accept":     {"*/*"},
-					"User-Agent": {"kube-lifecycle/."},
+					"User-Agent": {lifecycleUserAgent},
 				},
 			},
 		}, {
@@ -467,7 +521,7 @@ func TestRunHTTPHandler(t *testing.T) {
 			PodIP: "233.252.0.1",
 			HTTPGet: &v1.HTTPGetAction{
 				Path:        "foo#frag",
-				Port:        intstr.FromString("80"),
+				Port:        intstr.FromInt32(80),
 				Scheme:      "http",
 				HTTPHeaders: []v1.HTTPHeader{},
 			},
@@ -477,7 +531,7 @@ func TestRunHTTPHandler(t *testing.T) {
 				NewURL:    "http://233.252.0.1:80/foo#frag",
 				NewHeader: http.Header{
 					"Accept":     {"*/*"},
-					"User-Agent": {"kube-lifecycle/."},
+					"User-Agent": {lifecycleUserAgent},
 				},
 			},
 		}, {
@@ -485,7 +539,7 @@ func TestRunHTTPHandler(t *testing.T) {
 			PodIP: "233.252.0.1",
 			HTTPGet: &v1.HTTPGetAction{
 				Path:   "foo",
-				Port:   intstr.FromString("80"),
+				Port:   intstr.FromInt32(80),
 				Scheme: "http",
 				HTTPHeaders: []v1.HTTPHeader{
 					{
@@ -501,7 +555,7 @@ func TestRunHTTPHandler(t *testing.T) {
 				NewHeader: http.Header{
 					"Accept":     {"*/*"},
 					"Foo":        {"bar"},
-					"User-Agent": {"kube-lifecycle/."},
+					"User-Agent": {lifecycleUserAgent},
 				},
 			},
 		}, {
@@ -510,7 +564,7 @@ func TestRunHTTPHandler(t *testing.T) {
 			HTTPGet: &v1.HTTPGetAction{
 				Host:   "example.test",
 				Path:   "foo",
-				Port:   intstr.FromString("80"),
+				Port:   intstr.FromInt32(80),
 				Scheme: "http",
 				HTTPHeaders: []v1.HTTPHeader{
 					{
@@ -525,7 +579,7 @@ func TestRunHTTPHandler(t *testing.T) {
 				NewURL:    "http://example.test:80/foo",
 				NewHeader: http.Header{
 					"Accept":     {"*/*"},
-					"User-Agent": {"kube-lifecycle/."},
+					"User-Agent": {lifecycleUserAgent},
 					"Host":       {"from.header"},
 				},
 			},
@@ -705,6 +759,10 @@ func TestRunHandlerHttpsFailureFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	recorder := &record.FakeRecorder{Events: make(chan string, 10)}
 
@@ -722,7 +780,7 @@ func TestRunHandlerHttpsFailureFallback(t *testing.T) {
 					// set the scheme to https to ensure it falls back to HTTP.
 					Scheme: "https",
 					Host:   "127.0.0.1",
-					Port:   intstr.FromString(port),
+					Port:   intstr.FromInt32(int32(portNumber)),
 					Path:   "bar",
 					HTTPHeaders: []v1.HTTPHeader{
 						{
@@ -785,6 +843,7 @@ func TestIsHTTPResponseError(t *testing.T) {
 }
 
 func TestRunSleepHandler(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	handlerRunner := NewHandlerRunner(&fakeHTTP{}, &fakeContainerCommandRunner{}, nil, nil)
 	containerID := kubecontainer.ContainerID{Type: "test", ID: "abc1234"}
 	containerName := "containerFoo"
@@ -821,8 +880,8 @@ func TestRunSleepHandler(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, tCtx := ktesting.NewTestContext(t)
+		tCtx.SyncTest(tt.name, func(tCtx ktesting.TContext) {
+			t := tCtx.TB()
 			pod.Spec.Containers[0].Lifecycle.PreStop.Sleep = &v1.SleepAction{Seconds: tt.sleepSeconds}
 			ctx, cancel := context.WithTimeout(tCtx, time.Duration(tt.terminationGracePeriodSeconds)*time.Second)
 			defer cancel()
@@ -840,25 +899,56 @@ func TestRunSleepHandler(t *testing.T) {
 }
 
 func TestDeclaredFeaturesAdmitHandler(t *testing.T) {
-	pod := &v1.Pod{
+	tCtx := ktesting.Init(t)
+	basePod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "test-pod",
 		},
 	}
 	createMockFeature := func(t *testing.T, name string, inferForSched bool, maxVersionStr string) *ndftesting.MockFeature {
 		m := ndftesting.NewMockFeature(t)
-		m.EXPECT().Name().Return(name).Maybe()
-		m.EXPECT().InferForScheduling(mock.Anything).Return(inferForSched).Maybe()
+		m.SetName(name)
+		m.SetInferForScheduling(func(podInfo *ndf.PodInfo) bool { return inferForSched })
 		if maxVersionStr != "" {
-			maxVersionStr := version.MustParseSemantic(maxVersionStr)
-			m.EXPECT().MaxVersion().Return(maxVersionStr).Maybe()
+			m.SetMaxVersion(version.MustParseSemantic(maxVersionStr))
 		} else {
-			m.EXPECT().MaxVersion().Return(nil).Maybe()
+			m.SetMaxVersion(nil)
 		}
 		return m
 	}
+	createPodContainerFeature := func(t *testing.T, name string, maxVersionStr string) *ndftesting.MockFeature {
+		m := ndftesting.NewMockFeature(t)
+		m.SetName(name)
+		m.SetInferForScheduling(func(podInfo *ndf.PodInfo) bool {
+			return podInfo.Spec != nil && len(podInfo.Spec.Containers) > 0
+		})
+		if maxVersionStr != "" {
+			m.SetMaxVersion(version.MustParseSemantic(maxVersionStr))
+		} else {
+			m.SetMaxVersion(nil)
+		}
+		return m
+	}
+	createUpdateOnlyFeature := func(t *testing.T, name string, inferForUpdate bool) *ndftesting.MockFeature {
+		m := ndftesting.NewMockFeature(t)
+		m.SetName(name)
+		m.SetInferForScheduling(func(podInfo *ndf.PodInfo) bool { return false })
+		m.SetInferForUpdate(func(oldPodInfo, newPodInfo *ndf.PodInfo) bool { return inferForUpdate })
+		m.SetMaxVersion(nil)
+		return m
+	}
+	podWithContainer := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test-pod",
+		},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{{Name: "c1"}},
+		},
+	}
+
 	testCases := []struct {
 		name                 string
+		attrs                *PodAdmitAttributes
 		nodeDeclaredFeatures []string
 		version              *version.Version
 		registeredFeatures   []ndf.Feature
@@ -867,7 +957,18 @@ func TestDeclaredFeaturesAdmitHandler(t *testing.T) {
 		expectedMessage      string
 	}{
 		{
-			name:                 "Admit: no requirements",
+			name:                 "AddOperation: Admit when no requirements",
+			attrs:                &PodAdmitAttributes{Pod: basePod, Operation: AddOperation},
+			nodeDeclaredFeatures: []string{"FeatureA"},
+			version:              version.MustParseSemantic("1.30.0"),
+			registeredFeatures: []ndf.Feature{
+				createMockFeature(t, "FeatureA", false, ""),
+			},
+			expectedAdmit: true,
+		},
+		{
+			name:                 "AddOperation: Admit when requirements met",
+			attrs:                &PodAdmitAttributes{Pod: basePod, Operation: AddOperation},
 			nodeDeclaredFeatures: []string{"FeatureA"},
 			version:              version.MustParseSemantic("1.30.0"),
 			registeredFeatures: []ndf.Feature{
@@ -876,16 +977,8 @@ func TestDeclaredFeaturesAdmitHandler(t *testing.T) {
 			expectedAdmit: true,
 		},
 		{
-			name:                 "Admit: requirements met",
-			nodeDeclaredFeatures: []string{"FeatureA"},
-			version:              version.MustParseSemantic("1.30.0"),
-			registeredFeatures: []ndf.Feature{
-				createMockFeature(t, "FeatureA", true, ""),
-			},
-			expectedAdmit: true,
-		},
-		{
-			name:                 "Reject: requirements not met",
+			name:                 "AddOperation: Reject when requirements not met",
+			attrs:                &PodAdmitAttributes{Pod: basePod, Operation: AddOperation},
 			nodeDeclaredFeatures: []string{},
 			version:              version.MustParseSemantic("1.30.0"),
 			registeredFeatures: []ndf.Feature{
@@ -896,7 +989,8 @@ func TestDeclaredFeaturesAdmitHandler(t *testing.T) {
 			expectedMessage: "Pod requires node features that are not available: FeatureA",
 		},
 		{
-			name:                 "Admit without feature declared - feature generally available",
+			name:                 "AddOperation: Admit without feature declared when feature generally available",
+			attrs:                &PodAdmitAttributes{Pod: basePod, Operation: AddOperation},
 			nodeDeclaredFeatures: []string{},
 			version:              version.MustParseSemantic("1.35.0"),
 			registeredFeatures: []ndf.Feature{
@@ -904,21 +998,114 @@ func TestDeclaredFeaturesAdmitHandler(t *testing.T) {
 			},
 			expectedAdmit: true,
 		},
+		{
+			name: "UpdateOperation: Admit when feature was already required by AllocatedPod even if node lacks feature",
+			attrs: &PodAdmitAttributes{
+				Pod:       podWithContainer,
+				Operation: UpdateOperation,
+				Update:    &PodUpdate{AllocatedPod: podWithContainer},
+			},
+			nodeDeclaredFeatures: []string{},
+			version:              version.MustParseSemantic("1.30.0"),
+			registeredFeatures: []ndf.Feature{
+				createPodContainerFeature(t, "FeatureA", ""),
+			},
+			expectedAdmit: true,
+		},
+		{
+			name: "UpdateOperation: Reject when update newly requires scheduling feature not on node",
+			attrs: &PodAdmitAttributes{
+				Pod:       podWithContainer,
+				Operation: UpdateOperation,
+				Update:    &PodUpdate{AllocatedPod: basePod},
+			},
+			nodeDeclaredFeatures: []string{},
+			version:              version.MustParseSemantic("1.30.0"),
+			registeredFeatures: []ndf.Feature{
+				createPodContainerFeature(t, "FeatureA", ""),
+			},
+			expectedAdmit:   false,
+			expectedReason:  PodFeatureUnsupported,
+			expectedMessage: "Pod requires node features that are not available: FeatureA",
+		},
+		{
+			name: "UpdateOperation: Admit when update newly requires scheduling feature that is declared on node",
+			attrs: &PodAdmitAttributes{
+				Pod:       podWithContainer,
+				Operation: UpdateOperation,
+				Update:    &PodUpdate{AllocatedPod: basePod},
+			},
+			nodeDeclaredFeatures: []string{"FeatureA"},
+			version:              version.MustParseSemantic("1.30.0"),
+			registeredFeatures: []ndf.Feature{
+				createPodContainerFeature(t, "FeatureA", ""),
+			},
+			expectedAdmit: true,
+		},
+		{
+			name: "UpdateOperation: Reject when update-specific InferForUpdate requirement not met on node",
+			attrs: &PodAdmitAttributes{
+				Pod:       basePod,
+				Operation: UpdateOperation,
+				Update:    &PodUpdate{AllocatedPod: basePod},
+			},
+			nodeDeclaredFeatures: []string{},
+			version:              version.MustParseSemantic("1.30.0"),
+			registeredFeatures: []ndf.Feature{
+				createUpdateOnlyFeature(t, "FeatureUpdateOnly", true),
+			},
+			expectedAdmit:   false,
+			expectedReason:  PodFeatureUnsupported,
+			expectedMessage: "Pod requires node features that are not available: FeatureUpdateOnly",
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			framework, err := ndf.New(tc.registeredFeatures)
-			require.NoError(t, err)
-			handler := NewDeclaredFeaturesAdmitHandler(framework, ndf.NewFeatureSet(tc.nodeDeclaredFeatures...), tc.version)
-			attrs := &PodAdmitAttributes{Pod: pod}
+			framework := ndf.New(tc.registeredFeatures)
+			fs := framework.MustMapSorted(tc.nodeDeclaredFeatures)
+			handler := NewDeclaredFeaturesAdmitHandler(framework, fs, tc.version)
 
-			result := handler.Admit(attrs)
+			result := handler.Admit(tCtx, tc.attrs)
 
 			require.Equal(t, tc.expectedAdmit, result.Admit)
 			if !result.Admit {
 				require.Equal(t, tc.expectedReason, result.Reason)
 				require.Contains(t, result.Message, tc.expectedMessage, "Expected message '%s' to contain '%s'", result.Message, tc.expectedMessage)
+				require.Equal(t, RejectionInfeasible, result.RejectionType)
+			}
+		})
+	}
+}
+
+func TestSecurityProfileOCIAdmitHandler(t *testing.T) {
+	ociPod := &v1.Pod{Spec: v1.PodSpec{
+		Containers: []v1.Container{{Name: "c", SecurityContext: &v1.SecurityContext{SeccompProfile: &v1.SeccompProfile{
+			Type: v1.SeccompProfileTypeOCI,
+			OCI:  &v1.SecurityProfileOCI{Ref: "registry.example.com/profile@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+		}}}},
+	}}
+	plainPod := &v1.Pod{Spec: v1.PodSpec{Containers: []v1.Container{{Name: "c"}}}}
+
+	for _, tc := range []struct {
+		name     string
+		pod      *v1.Pod
+		features *kubecontainer.RuntimeFeatures
+		admit    bool
+	}{
+		{name: "pod without OCI profile", pod: plainPod, admit: true},
+		{name: "runtime supports OCI profiles", pod: ociPod, features: &kubecontainer.RuntimeFeatures{SeccompProfileOCI: true}, admit: true},
+		{name: "runtime without support", pod: ociPod, features: &kubecontainer.RuntimeFeatures{}},
+		{name: "runtime features unknown", pod: ociPod},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := NewSecurityProfileOCIAdmitHandler(func() *kubecontainer.RuntimeFeatures { return tc.features })
+			result := handler.Admit(context.Background(), &PodAdmitAttributes{Pod: tc.pod})
+			if result.Admit != tc.admit {
+				t.Fatalf("Admit() = %v, want %v", result.Admit, tc.admit)
+			}
+			if !tc.admit && result.Reason != SecurityProfileOCIUnsupportedReason {
+				t.Errorf("unexpected reason %q", result.Reason)
 			}
 		})
 	}

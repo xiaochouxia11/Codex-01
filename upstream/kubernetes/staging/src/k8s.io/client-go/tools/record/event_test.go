@@ -135,6 +135,35 @@ func TestBroadcasterShutdown(t *testing.T) {
 	goleak.VerifyNone(t)
 }
 
+// TestStartEventWatcherExitsOnDirectShutdown is a regression test for the
+// hot-loop that occurred when Broadcaster.Shutdown() closed the watcher's
+// result channel before the cancellation context was cancelled.
+//
+// When NewBroadcaster is called without a context, Shutdown() sequentially:
+//
+//  1. Calls e.Broadcaster.Shutdown() → watcher result channels are closed via
+//     closeAll(); all queued events have already been delivered at this point.
+//  2. Calls e.cancel() → cancelationCtx is cancelled.
+//
+// Between steps 1 and 2 there is a window where ResultChan() is closed but
+// cancelationCtx.Done() has not yet fired. The goroutine inside
+// StartEventWatcher must detect the closed channel (ok == false) and return
+// cleanly instead of spinning. goleak.VerifyTestMain (installed in
+// main_test.go) will report a leaked goroutine if the fix regresses.
+func TestStartEventWatcherExitsOnDirectShutdown(t *testing.T) {
+	// No context → haveCtxCancelation is false, so no background Broadcaster
+	// shutdown goroutine; Shutdown() is fully synchronous here.
+	caster := NewBroadcaster(WithSleepDuration(0))
+	caster.StartStructuredLogging(0)
+
+	// Direct shutdown: closes watcher channels first, then cancels context.
+	caster.Shutdown()
+
+	// goleak.VerifyTestMain checks for leaks across the whole test binary, but
+	// explicitly verifying here surfaces any regression in this specific path.
+	goleak.VerifyNone(t)
+}
+
 func TestNonRacyShutdown(t *testing.T) {
 	// Attempt to simulate previously racy conditions, and ensure that no race
 	// occurs: Nominally, calling "Eventf" *followed by* shutdown from the same
@@ -156,6 +185,77 @@ func TestNonRacyShutdown(t *testing.T) {
 
 	wg.Wait()
 	caster.Shutdown()
+}
+
+func TestWithMaxQueuedEvents(t *testing.T) {
+	cases := map[string]struct {
+		opts     []BroadcasterOption
+		expected int
+	}{
+		"default": {
+			expected: defaultMaxQueuedEvents,
+		},
+		"zero falls back to default": {
+			opts:     []BroadcasterOption{WithMaxQueuedEvents(0)},
+			expected: defaultMaxQueuedEvents,
+		},
+		"negative falls back to default": {
+			opts:     []BroadcasterOption{WithMaxQueuedEvents(-1)},
+			expected: defaultMaxQueuedEvents,
+		},
+		"custom positive of one": {
+			opts:     []BroadcasterOption{WithMaxQueuedEvents(1)},
+			expected: 1,
+		},
+		"custom positive larger than default": {
+			opts:     []BroadcasterOption{WithMaxQueuedEvents(1500)},
+			expected: 1500,
+		},
+		"non-positive after positive keeps positive": {
+			opts:     []BroadcasterOption{WithMaxQueuedEvents(10), WithMaxQueuedEvents(0)},
+			expected: 10,
+		},
+		"later positive overrides earlier positive": {
+			opts:     []BroadcasterOption{WithMaxQueuedEvents(10), WithMaxQueuedEvents(20)},
+			expected: 20,
+		},
+	}
+
+	objRef := &v1.ObjectReference{
+		Kind:       "Pod",
+		Name:       "foo",
+		Namespace:  "baz",
+		UID:        "bar",
+		APIVersion: "v1",
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
+			opts := append([]BroadcasterOption{WithSleepDuration(0)}, tc.opts...)
+			caster := NewBroadcaster(opts...)
+
+			w, err := caster.(*eventBroadcasterImpl).Watch()
+			if err != nil {
+				t.Fatalf("unexpected error starting watch: %v", err)
+			}
+			recorder := caster.NewRecorder(scheme.Scheme, v1.EventSource{Component: "eventTest"}).WithLogger(logger)
+			const overflow = 5
+			for i := 0; i < tc.expected+overflow; i++ {
+				recorder.Eventf(objRef, v1.EventTypeNormal, "Reason-"+strconv.Itoa(i), "msg %d", i)
+			}
+
+			caster.Shutdown()
+
+			received := 0
+			for range w.ResultChan() {
+				received++
+			}
+			if received != tc.expected {
+				t.Errorf("expected %d queued events, got %d", tc.expected, received)
+			}
+		})
+	}
 }
 
 func TestEventf(t *testing.T) {
@@ -628,7 +728,7 @@ func TestLotsOfEvents(t *testing.T) {
 		loggerCalled <- struct{}{}
 	})
 	recorder := eventBroadcaster.NewRecorder(scheme.Scheme, v1.EventSource{Component: "eventTest"})
-	for i := 0; i < maxQueuedEvents; i++ {
+	for i := range defaultMaxQueuedEvents {
 		// we want a unique object to stop spam filtering
 		ref := &v1.ObjectReference{
 			Kind:       "Pod",
@@ -638,15 +738,15 @@ func TestLotsOfEvents(t *testing.T) {
 			APIVersion: "version",
 		}
 		// we need to vary the reason to prevent aggregation
-		go recorder.Eventf(ref, v1.EventTypeNormal, "Reason-"+strconv.Itoa(i), strconv.Itoa(i))
+		go recorder.Eventf(ref, v1.EventTypeNormal, "Reason-"+strconv.Itoa(i), "%s", strconv.Itoa(i))
 	}
 	// Make sure no events were dropped by either of the listeners.
-	for i := 0; i < maxQueuedEvents; i++ {
+	for range defaultMaxQueuedEvents {
 		<-recorderCalled
 		<-loggerCalled
 	}
 	// Make sure that every event was attempted 5 times
-	for i := 0; i < maxQueuedEvents; i++ {
+	for i := range defaultMaxQueuedEvents {
 		if counts[i] < 5 {
 			t.Errorf("Only attempted to record event '%d' %d times.", i, counts[i])
 		}

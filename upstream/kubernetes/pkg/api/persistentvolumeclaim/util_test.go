@@ -184,7 +184,7 @@ func makeDataSourceRef(apiGroup, kind, name string, namespace *string) *core.Typ
 	}
 }
 
-// TestDataSourceFilter checks to ensure the AnyVolumeDataSource feature gate and CrossNamespaceVolumeDataSource works
+// TestDataSourceFilter checks to ensure CrossNamespaceVolumeDataSource works
 func TestDataSourceFilter(t *testing.T) {
 	ns := "ns1"
 	volumeDataSource := makeDataSource(coreGroup, pvcKind, "my-vol")
@@ -199,81 +199,51 @@ func TestDataSourceFilter(t *testing.T) {
 		want       *core.TypedLocalObjectReference
 		wantRef    *core.TypedObjectReference
 	}{
-		"any disabled with empty ds": {
+		"empty ds": {
 			spec: core.PersistentVolumeClaimSpec{},
 		},
-		"any disabled with volume ds": {
+		"volume ds": {
 			spec: core.PersistentVolumeClaimSpec{DataSource: volumeDataSource},
 			want: volumeDataSource,
 		},
-		"any disabled with volume ds ref": {
-			spec: core.PersistentVolumeClaimSpec{DataSourceRef: volumeDataSourceRef},
+		"volume ds ref": {
+			spec:    core.PersistentVolumeClaimSpec{DataSourceRef: volumeDataSourceRef},
+			wantRef: volumeDataSourceRef,
 		},
-		"any disabled with both data sources": {
-			spec: core.PersistentVolumeClaimSpec{DataSource: volumeDataSource, DataSourceRef: volumeDataSourceRef},
-			want: volumeDataSource,
+		"both data sources": {
+			spec:    core.PersistentVolumeClaimSpec{DataSource: volumeDataSource, DataSourceRef: volumeDataSourceRef},
+			want:    volumeDataSource,
+			wantRef: volumeDataSourceRef,
 		},
-		"any enabled with empty ds": {
-			spec:       core.PersistentVolumeClaimSpec{},
-			anyEnabled: true,
-		},
-		"any enabled with volume ds": {
-			spec:       core.PersistentVolumeClaimSpec{DataSource: volumeDataSource},
-			anyEnabled: true,
-			want:       volumeDataSource,
-		},
-		"any enabled with volume ds ref": {
-			spec:       core.PersistentVolumeClaimSpec{DataSourceRef: volumeDataSourceRef},
-			anyEnabled: true,
-			wantRef:    volumeDataSourceRef,
-		},
-		"any enabled with both data sources": {
-			spec:       core.PersistentVolumeClaimSpec{DataSource: volumeDataSource, DataSourceRef: volumeDataSourceRef},
-			anyEnabled: true,
-			want:       volumeDataSource,
-			wantRef:    volumeDataSourceRef,
-		},
-		"both any and xns enabled with xns volume ds": {
+		"xns enabled with xns volume ds": {
 			spec:       core.PersistentVolumeClaimSpec{DataSourceRef: xnsVolumeDataSourceRef},
-			anyEnabled: true,
 			xnsEnabled: true,
 			wantRef:    xnsVolumeDataSourceRef,
 		},
-		"both any and xns enabled with xns volume ds when xns volume exists in oldSpec": {
+		"xns enabled with xns volume ds when xns volume exists in oldSpec": {
 			spec:       core.PersistentVolumeClaimSpec{DataSourceRef: xnsVolumeDataSourceRef},
 			oldSpec:    core.PersistentVolumeClaimSpec{DataSourceRef: xnsVolumeDataSourceRef},
-			anyEnabled: true,
 			xnsEnabled: true,
 			wantRef:    xnsVolumeDataSourceRef,
 		},
-		"only xns enabled with xns volume ds": {
-			spec:       core.PersistentVolumeClaimSpec{DataSourceRef: xnsVolumeDataSourceRef},
-			xnsEnabled: true,
+		"xns volume ds": {
+			spec: core.PersistentVolumeClaimSpec{DataSourceRef: xnsVolumeDataSourceRef},
 		},
-		"only any enabled with xns volume ds": {
-			spec:       core.PersistentVolumeClaimSpec{DataSourceRef: xnsVolumeDataSourceRef},
-			anyEnabled: true,
+		"xns volume ds when xns volume exists in oldSpec": {
+			spec:    core.PersistentVolumeClaimSpec{DataSourceRef: xnsVolumeDataSourceRef},
+			oldSpec: core.PersistentVolumeClaimSpec{DataSourceRef: xnsVolumeDataSourceRef},
+			wantRef: xnsVolumeDataSourceRef, // existing field isn't dropped.
 		},
-		"only any enabled with xns volume ds when xns volume exists in oldSpec": {
-			spec:       core.PersistentVolumeClaimSpec{DataSourceRef: xnsVolumeDataSourceRef},
-			oldSpec:    core.PersistentVolumeClaimSpec{DataSourceRef: xnsVolumeDataSourceRef},
-			anyEnabled: true,
-			wantRef:    xnsVolumeDataSourceRef, // existing field isn't dropped.
-		},
-		"only any enabled with xns volume ds when volume exists in oldSpec": {
-			spec:       core.PersistentVolumeClaimSpec{DataSourceRef: xnsVolumeDataSourceRef},
-			oldSpec:    core.PersistentVolumeClaimSpec{DataSourceRef: volumeDataSourceRef},
-			anyEnabled: true,
-			wantRef:    xnsVolumeDataSourceRef, // existing field isn't dropped.8
+		"xns volume ds when volume exists in oldSpec": {
+			spec:    core.PersistentVolumeClaimSpec{DataSourceRef: xnsVolumeDataSourceRef},
+			oldSpec: core.PersistentVolumeClaimSpec{DataSourceRef: volumeDataSourceRef},
+			wantRef: xnsVolumeDataSourceRef, // existing field isn't dropped.8
 		},
 	}
 
 	for testName, test := range tests {
 		t.Run(testName, func(t *testing.T) {
-			// TODO: this will be removed in 1.36
-			featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.32"))
 			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.AnyVolumeDataSource:            test.anyEnabled,
 				features.CrossNamespaceVolumeDataSource: test.xnsEnabled,
 			})
 			DropDisabledFields(&test.spec, &test.oldSpec)
@@ -373,7 +343,6 @@ func TestDataSourceRef(t *testing.T) {
 	}
 
 	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-		features.AnyVolumeDataSource:            true,
 		features.CrossNamespaceVolumeDataSource: true,
 	})
 
@@ -458,156 +427,139 @@ func TestDropDisabledVolumeAttributesClass(t *testing.T) {
 func TestDropDisabledFieldsFromStatus(t *testing.T) {
 	featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.33"))
 	tests := []struct {
-		name                                string
-		enableRecoverVolumeExpansionFailure bool
-		enableVolumeAttributesClass         bool
-		pvc                                 *core.PersistentVolumeClaim
-		oldPVC                              *core.PersistentVolumeClaim
-		expected                            *core.PersistentVolumeClaim
+		name                        string
+		enableVolumeAttributesClass bool
+		enableCSIVolumeHealth       bool
+		pvc                         *core.PersistentVolumeClaim
+		oldPVC                      *core.PersistentVolumeClaim
+		expected                    *core.PersistentVolumeClaim
 	}{
 		{
-			name:                                "for:newPVC=hasAllocatedResource,oldPVC=doesnot,featuregate=false; should drop field",
-			enableRecoverVolumeExpansionFailure: false,
-			enableVolumeAttributesClass:         false,
-			pvc:                                 withAllocatedResource("5G"),
-			oldPVC:                              getPVC(),
-			expected:                            getPVC(),
+			name:                        "for:newPVC=hasAllocatedResource,oldPVC=doesnot; should keep field",
+			enableVolumeAttributesClass: false,
+			pvc:                         withAllocatedResource("5G"),
+			oldPVC:                      getPVC(),
+			expected:                    withAllocatedResource("5G"),
 		},
 		{
-			name:                                "for:newPVC=hasAllocatedResource,oldPVC=doesnot,featuregate=RecoverVolumeExpansionFailure=true; should keep field",
-			enableRecoverVolumeExpansionFailure: true,
-			enableVolumeAttributesClass:         false,
-			pvc:                                 withAllocatedResource("5G"),
-			oldPVC:                              getPVC(),
-			expected:                            withAllocatedResource("5G"),
+			name:                        "for:newPVC=hasAllocatedResource,oldPVC=hasAllocatedResource; should keep field",
+			enableVolumeAttributesClass: false,
+			pvc:                         withAllocatedResource("5G"),
+			oldPVC:                      withAllocatedResource("5G"),
+			expected:                    withAllocatedResource("5G"),
 		},
 		{
-			name:                                "for:newPVC=hasAllocatedResource,oldPVC=hasAllocatedResource,featuregate=RecoverVolumeExpansionFailure=true; should keep field",
-			enableRecoverVolumeExpansionFailure: true,
-			enableVolumeAttributesClass:         false,
-			pvc:                                 withAllocatedResource("5G"),
-			oldPVC:                              withAllocatedResource("5G"),
-			expected:                            withAllocatedResource("5G"),
+			name:                        "for:newPVC=hasResizeStatus,oldPVC=doesnot; should keep field",
+			enableVolumeAttributesClass: false,
+			pvc:                         withResizeStatus(core.PersistentVolumeClaimNodeResizeInfeasible),
+			oldPVC:                      getPVC(),
+			expected:                    withResizeStatus(core.PersistentVolumeClaimNodeResizeInfeasible),
 		},
 		{
-			name:                                "for:newPVC=hasAllocatedResource,oldPVC=hasAllocatedResource,featuregate=false; should keep field",
-			enableRecoverVolumeExpansionFailure: false,
-			enableVolumeAttributesClass:         false,
-			pvc:                                 withAllocatedResource("10G"),
-			oldPVC:                              withAllocatedResource("5G"),
-			expected:                            withAllocatedResource("10G"),
+			name:                        "for:newPVC=hasResizeStatus,oldPVC=hasResizeStatus; should keep field",
+			enableVolumeAttributesClass: false,
+			pvc:                         withResizeStatus(core.PersistentVolumeClaimNodeResizeInfeasible),
+			oldPVC:                      withResizeStatus(core.PersistentVolumeClaimNodeResizeInfeasible),
+			expected:                    withResizeStatus(core.PersistentVolumeClaimNodeResizeInfeasible),
 		},
 		{
-			name:                                "for:newPVC=hasAllocatedResource,oldPVC=nil,featuregate=false; should drop field",
-			enableRecoverVolumeExpansionFailure: false,
-			enableVolumeAttributesClass:         false,
-			pvc:                                 withAllocatedResource("5G"),
-			oldPVC:                              nil,
-			expected:                            getPVC(),
+			name:                        "for:newPVC=hasVolumeAttributeClass,oldPVC=nil, featuregate=false should drop field",
+			enableVolumeAttributesClass: false,
+			pvc:                         withVolumeAttributesClassName("foo"),
+			oldPVC:                      nil,
+			expected:                    getPVC(),
 		},
 		{
-			name:                                "for:newPVC=hasResizeStatus,oldPVC=nil, featuregate=false should drop field",
-			enableRecoverVolumeExpansionFailure: false,
-			enableVolumeAttributesClass:         false,
-			pvc:                                 withResizeStatus(core.PersistentVolumeClaimNodeResizeInfeasible),
-			oldPVC:                              nil,
-			expected:                            getPVC(),
+			name:                        "for:newPVC=hasVolumeAttributeClass,oldPVC=doesnot,featuregate=VolumeAttributesClass=true; should keep field",
+			enableVolumeAttributesClass: true,
+			pvc:                         withVolumeAttributesClassName("foo"),
+			oldPVC:                      getPVC(),
+			expected:                    withVolumeAttributesClassName("foo"),
 		},
 		{
-			name:                                "for:newPVC=hasResizeStatus,oldPVC=doesnot,featuregate=RecoverVolumeExpansionFailure=true; should keep field",
-			enableRecoverVolumeExpansionFailure: true,
-			enableVolumeAttributesClass:         false,
-			pvc:                                 withResizeStatus(core.PersistentVolumeClaimNodeResizeInfeasible),
-			oldPVC:                              getPVC(),
-			expected:                            withResizeStatus(core.PersistentVolumeClaimNodeResizeInfeasible),
+			name:                        "for:newPVC=hasVolumeAttributeClass,oldPVC=hasVolumeAttributeClass,featuregate=VolumeAttributesClass=true; should keep field",
+			enableVolumeAttributesClass: true,
+			pvc:                         withVolumeAttributesClassName("foo"),
+			oldPVC:                      withVolumeAttributesClassName("foo"),
+			expected:                    withVolumeAttributesClassName("foo"),
 		},
 		{
-			name:                                "for:newPVC=hasResizeStatus,oldPVC=hasResizeStatus,featuregate=RecoverVolumeExpansionFailure=true; should keep field",
-			enableRecoverVolumeExpansionFailure: true,
-			enableVolumeAttributesClass:         false,
-			pvc:                                 withResizeStatus(core.PersistentVolumeClaimNodeResizeInfeasible),
-			oldPVC:                              withResizeStatus(core.PersistentVolumeClaimNodeResizeInfeasible),
-			expected:                            withResizeStatus(core.PersistentVolumeClaimNodeResizeInfeasible),
+			name:                        "for:newPVC=hasVolumeAttributeClass,oldPVC=hasVolumeAttributeClass,featuregate=false; should keep field",
+			enableVolumeAttributesClass: false,
+			pvc:                         withVolumeAttributesClassName("foo"),
+			oldPVC:                      withVolumeAttributesClassName("foo"),
+			expected:                    withVolumeAttributesClassName("foo"),
 		},
 		{
-			name:                                "for:newPVC=hasResizeStatus,oldPVC=hasResizeStatus,featuregate=false; should keep field",
-			enableRecoverVolumeExpansionFailure: false,
-			enableVolumeAttributesClass:         false,
-			pvc:                                 withResizeStatus(core.PersistentVolumeClaimNodeResizeInfeasible),
-			oldPVC:                              withResizeStatus(core.PersistentVolumeClaimNodeResizeInfeasible),
-			expected:                            withResizeStatus(core.PersistentVolumeClaimNodeResizeInfeasible),
+			name:                        "for:newPVC=hasVolumeAttributesModifyStatus,oldPVC=nil, featuregate=false should drop field",
+			enableVolumeAttributesClass: false,
+			pvc:                         withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
+			oldPVC:                      nil,
+			expected:                    getPVC(),
 		},
 		{
-			name:                                "for:newPVC=hasVolumeAttributeClass,oldPVC=nil, featuregate=false should drop field",
-			enableRecoverVolumeExpansionFailure: false,
-			enableVolumeAttributesClass:         false,
-			pvc:                                 withVolumeAttributesClassName("foo"),
-			oldPVC:                              nil,
-			expected:                            getPVC(),
+			name:                        "for:newPVC=hasVolumeAttributesModifyStatus,oldPVC=doesnot,featuregate=VolumeAttributesClass=true; should keep field",
+			enableVolumeAttributesClass: true,
+			pvc:                         withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
+			oldPVC:                      getPVC(),
+			expected:                    withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
 		},
 		{
-			name:                                "for:newPVC=hasVolumeAttributeClass,oldPVC=doesnot,featuregate=VolumeAttributesClass=true; should keep field",
-			enableRecoverVolumeExpansionFailure: false,
-			enableVolumeAttributesClass:         true,
-			pvc:                                 withVolumeAttributesClassName("foo"),
-			oldPVC:                              getPVC(),
-			expected:                            withVolumeAttributesClassName("foo"),
+			name:                        "for:newPVC=hasVolumeAttributesModifyStatus,oldPVC=hasVolumeAttributesModifyStatus,featuregate=VolumeAttributesClass=true; should keep field",
+			enableVolumeAttributesClass: true,
+			pvc:                         withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
+			oldPVC:                      withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
+			expected:                    withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
 		},
 		{
-			name:                                "for:newPVC=hasVolumeAttributeClass,oldPVC=hasVolumeAttributeClass,featuregate=VolumeAttributesClass=true; should keep field",
-			enableRecoverVolumeExpansionFailure: false,
-			enableVolumeAttributesClass:         true,
-			pvc:                                 withVolumeAttributesClassName("foo"),
-			oldPVC:                              withVolumeAttributesClassName("foo"),
-			expected:                            withVolumeAttributesClassName("foo"),
+			name:                        "for:newPVC=hasVolumeAttributesModifyStatus,oldPVC=hasVolumeAttributesModifyStatus,featuregate=false; should keep field",
+			enableVolumeAttributesClass: false,
+			pvc:                         withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
+			oldPVC:                      withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
+			expected:                    withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
 		},
 		{
-			name:                                "for:newPVC=hasVolumeAttributeClass,oldPVC=hasVolumeAttributeClass,featuregate=false; should keep field",
-			enableRecoverVolumeExpansionFailure: false,
-			enableVolumeAttributesClass:         false,
-			pvc:                                 withVolumeAttributesClassName("foo"),
-			oldPVC:                              withVolumeAttributesClassName("foo"),
-			expected:                            withVolumeAttributesClassName("foo"),
+			name:                  "for:newPVC=hasHealthStatus,oldPVC=nil,featuregate=CSIVolumeHealth=false; should drop field",
+			enableCSIVolumeHealth: false,
+			pvc:                   withHealthStatus(),
+			oldPVC:                nil,
+			expected:              getPVC(),
 		},
 		{
-			name:                                "for:newPVC=hasVolumeAttributesModifyStatus,oldPVC=nil, featuregate=false should drop field",
-			enableRecoverVolumeExpansionFailure: false,
-			enableVolumeAttributesClass:         false,
-			pvc:                                 withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
-			oldPVC:                              nil,
-			expected:                            getPVC(),
+			name:                  "for:newPVC=hasHealthStatus,oldPVC=doesnot,featuregate=CSIVolumeHealth=false; should drop field",
+			enableCSIVolumeHealth: false,
+			pvc:                   withHealthStatus(),
+			oldPVC:                getPVC(),
+			expected:              getPVC(),
 		},
 		{
-			name:                                "for:newPVC=hasVolumeAttributesModifyStatus,oldPVC=doesnot,featuregate=VolumeAttributesClass=true; should keep field",
-			enableRecoverVolumeExpansionFailure: false,
-			enableVolumeAttributesClass:         true,
-			pvc:                                 withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
-			oldPVC:                              getPVC(),
-			expected:                            withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
+			name:                  "for:newPVC=hasHealthStatus,oldPVC=hasHealthStatus,featuregate=CSIVolumeHealth=false; should keep field",
+			enableCSIVolumeHealth: false,
+			pvc:                   withHealthStatus(),
+			oldPVC:                withHealthStatus(),
+			expected:              withHealthStatus(),
 		},
 		{
-			name:                                "for:newPVC=hasVolumeAttributesModifyStatus,oldPVC=hasVolumeAttributesModifyStatus,featuregate=VolumeAttributesClass=true; should keep field",
-			enableRecoverVolumeExpansionFailure: false,
-			enableVolumeAttributesClass:         true,
-			pvc:                                 withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
-			oldPVC:                              withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
-			expected:                            withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
+			name:                  "for:newPVC=hasHealthStatus,oldPVC=nil,featuregate=CSIVolumeHealth=true; should keep field",
+			enableCSIVolumeHealth: true,
+			pvc:                   withHealthStatus(),
+			oldPVC:                nil,
+			expected:              withHealthStatus(),
 		},
 		{
-			name:                                "for:newPVC=hasVolumeAttributesModifyStatus,oldPVC=hasVolumeAttributesModifyStatus,featuregate=false; should keep field",
-			enableRecoverVolumeExpansionFailure: false,
-			enableVolumeAttributesClass:         false,
-			pvc:                                 withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
-			oldPVC:                              withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
-			expected:                            withVolumeAttributesModifyStatus("bar", core.PersistentVolumeClaimModifyVolumePending),
+			name:                  "for:newPVC=hasHealthStatus,oldPVC=doesnot,featuregate=CSIVolumeHealth=true; should keep field",
+			enableCSIVolumeHealth: true,
+			pvc:                   withHealthStatus(),
+			oldPVC:                getPVC(),
+			expected:              withHealthStatus(),
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				features.RecoverVolumeExpansionFailure: test.enableRecoverVolumeExpansionFailure,
-				features.VolumeAttributesClass:         test.enableVolumeAttributesClass,
+				features.VolumeAttributesClass: test.enableVolumeAttributesClass,
+				features.CSIVolumeHealth:       test.enableCSIVolumeHealth,
 			})
 
 			DropDisabledFieldsFromStatus(test.pvc, test.oldPVC)
@@ -647,6 +599,21 @@ func withVolumeAttributesClassName(vacName string) *core.PersistentVolumeClaim {
 	return &core.PersistentVolumeClaim{
 		Status: core.PersistentVolumeClaimStatus{
 			CurrentVolumeAttributesClassName: &vacName,
+		},
+	}
+}
+
+func withHealthStatus() *core.PersistentVolumeClaim {
+	return &core.PersistentVolumeClaim{
+		Status: core.PersistentVolumeClaimStatus{
+			HealthStatus: &core.VolumeHealthStatus{
+				HealthConditions: []core.VolumeHealthCondition{
+					{
+						Status: core.VolumeHealthDegraded,
+						Reason: "DiskSlow",
+					},
+				},
+			},
 		},
 	}
 }
@@ -720,6 +687,65 @@ func TestWarnings(t *testing.T) {
 				},
 			},
 			expected: nil,
+		},
+		{
+			name: "large integer no warning",
+			template: &core.PersistentVolumeClaim{
+				Spec: core.PersistentVolumeClaimSpec{
+					Resources: core.VolumeResourceRequirements{
+						Requests: core.ResourceList{
+							core.ResourceStorage: resource.MustParse("9223372036854775808"),
+						},
+						Limits: core.ResourceList{
+							core.ResourceStorage: resource.MustParse("9223372036854775808"),
+						},
+					},
+				},
+			},
+			expected: nil,
+		},
+		{
+			name: "large fractional warning",
+			template: &core.PersistentVolumeClaim{
+				Spec: core.PersistentVolumeClaimSpec{
+					Resources: core.VolumeResourceRequirements{
+						Requests: core.ResourceList{
+							core.ResourceStorage: resource.MustParse("9223372036854775808.001"),
+						},
+					},
+				},
+			},
+			expected: []string{
+				`spec.resources.requests[storage]: fractional byte value "9223372036854775808001m" is invalid, must be an integer`,
+			},
+		},
+		{
+			name: "whole byte value whose milli projection overflows int64",
+			template: &core.PersistentVolumeClaim{
+				Spec: core.PersistentVolumeClaimSpec{
+					Resources: core.VolumeResourceRequirements{
+						Requests: core.ResourceList{
+							core.ResourceStorage: resource.MustParse("9223372036854776"),
+						},
+					},
+				},
+			},
+			expected: nil,
+		},
+		{
+			name: "fractional byte value within a milli of the next whole byte",
+			template: &core.PersistentVolumeClaim{
+				Spec: core.PersistentVolumeClaimSpec{
+					Resources: core.VolumeResourceRequirements{
+						Requests: core.ResourceList{
+							core.ResourceStorage: resource.MustParse("1.9999"),
+						},
+					},
+				},
+			},
+			expected: []string{
+				`spec.resources.requests[storage]: fractional byte value "1999900u" is invalid, must be an integer`,
+			},
 		},
 		{
 			name: "storageclass annotations warning",

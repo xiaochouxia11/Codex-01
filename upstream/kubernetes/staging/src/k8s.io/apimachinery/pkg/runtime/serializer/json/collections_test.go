@@ -18,7 +18,13 @@ package json
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
+	"math"
+	"math/rand"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -29,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	testapigroupv1 "k8s.io/apimachinery/pkg/apis/testapigroup/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 func TestCollectionsEncoding(t *testing.T) {
@@ -51,6 +58,10 @@ func testCollectionsEncoding(t *testing.T, s *Serializer, streamingEnabled bool)
 		in           runtime.Object
 		cannotStream bool
 		expect       string
+		// allow provides allowed alternate representations.
+		// For the json v1->v2 transition, this is used to tolerate changes
+		// in how malformed input in munged.
+		allow []string
 	}{
 		// Preserving the distinction between integers and floating-point numbers
 		{
@@ -114,6 +125,8 @@ func testCollectionsEncoding(t *testing.T, s *Serializer, streamingEnabled bool)
 				},
 			},
 			expect: "{\"items\":[],\"key\":\"\\ufffd\"}\n",
+			// Go json/v2 emits U+FFFD as raw UTF-8 bytes rather than the \ufffd escape.
+			allow: []string{"{\"items\":[],\"key\":\"\ufffd\"}\n"},
 		},
 		{
 			name: "UnstructuredList items invalid UTF-8 ",
@@ -127,6 +140,8 @@ func testCollectionsEncoding(t *testing.T, s *Serializer, streamingEnabled bool)
 				},
 			},
 			expect: "{\"items\":[{\"key\":\"\\ufffd\"}]}\n",
+			// Go json/v2 emits U+FFFD as raw UTF-8 bytes rather than the \ufffd escape.
+			allow: []string{"{\"items\":[{\"key\":\"\ufffd\"}]}\n"},
 		},
 		// Preserving the distinction between absent, present-but-null, and present-and-empty states for slices and maps
 		{
@@ -577,8 +592,8 @@ func testCollectionsEncoding(t *testing.T, s *Serializer, streamingEnabled bool)
 				t.Fatalf("unexpected error: %v", err)
 			}
 			t.Logf("encoded: %s", buf.String())
-			if diff := cmp.Diff(buf.String(), tc.expect); diff != "" {
-				t.Errorf("not matching:\n%s", diff)
+			if got := buf.String(); got != tc.expect && !slices.Contains(tc.allow, got) {
+				t.Errorf("not matching:\n%s", cmp.Diff(got, tc.expect))
 			}
 			expectStreaming := !tc.cannotStream && streamingEnabled
 			if expectStreaming && buf.writeCount <= 1 {
@@ -592,7 +607,7 @@ func testCollectionsEncoding(t *testing.T, s *Serializer, streamingEnabled bool)
 }
 
 type StructWithFloatsList struct {
-	metav1.TypeMeta `json:",inline"`
+	metav1.TypeMeta `json:""`
 	metav1.ListMeta `json:"metadata,omitempty" protobuf:"bytes,1,opt,name=metadata"`
 	Items           []StructWithFloats `json:"items" protobuf:"bytes,2,rep,name=items"`
 }
@@ -602,7 +617,7 @@ func (l *StructWithFloatsList) DeepCopyObject() runtime.Object {
 }
 
 type StructWithFloats struct {
-	metav1.TypeMeta   `json:",inline"`
+	metav1.TypeMeta   `json:""`
 	metav1.ObjectMeta `json:"metadata,omitempty" protobuf:"bytes,1,opt,name=metadata"`
 
 	Int     int
@@ -615,7 +630,7 @@ func (s *StructWithFloats) DeepCopyObject() runtime.Object {
 }
 
 type StructWithDuplicatedTagsList struct {
-	metav1.TypeMeta `json:",inline"`
+	metav1.TypeMeta `json:""`
 	metav1.ListMeta `json:"metadata,omitempty" protobuf:"bytes,1,opt,name=metadata"`
 	Items           []StructWithDuplicatedTags `json:"items" protobuf:"bytes,2,rep,name=items"`
 }
@@ -625,7 +640,7 @@ func (l *StructWithDuplicatedTagsList) DeepCopyObject() runtime.Object {
 }
 
 type StructWithDuplicatedTags struct {
-	metav1.TypeMeta   `json:",inline"`
+	metav1.TypeMeta   `json:""`
 	metav1.ObjectMeta `json:"metadata,omitempty" protobuf:"bytes,1,opt,name=metadata"`
 
 	Key1 string `json:"key"`
@@ -637,7 +652,7 @@ func (s *StructWithDuplicatedTags) DeepCopyObject() runtime.Object {
 }
 
 type ListWithMarshalJSONList struct {
-	metav1.TypeMeta `json:",inline"`
+	metav1.TypeMeta `json:""`
 	metav1.ListMeta `json:"metadata,omitempty" protobuf:"bytes,1,opt,name=metadata"`
 	Items           []string `json:"items" protobuf:"bytes,2,rep,name=items"`
 }
@@ -651,7 +666,7 @@ func (l *ListWithMarshalJSONList) MarshalJSON() ([]byte, error) {
 }
 
 type StructWithMarshalJSONList struct {
-	metav1.TypeMeta `json:",inline"`
+	metav1.TypeMeta `json:""`
 	metav1.ListMeta `json:"metadata,omitempty" protobuf:"bytes,1,opt,name=metadata"`
 	Items           []StructWithMarshalJSON `json:"items" protobuf:"bytes,2,rep,name=items"`
 }
@@ -661,7 +676,7 @@ func (s *StructWithMarshalJSONList) DeepCopyObject() runtime.Object {
 }
 
 type StructWithMarshalJSON struct {
-	metav1.TypeMeta   `json:",inline"`
+	metav1.TypeMeta   `json:""`
 	metav1.ObjectMeta `json:"metadata,omitempty" protobuf:"bytes,1,opt,name=metadata"`
 }
 
@@ -674,7 +689,7 @@ func (l *StructWithMarshalJSON) MarshalJSON() ([]byte, error) {
 }
 
 type StructWithRawBytesList struct {
-	metav1.TypeMeta `json:",inline"`
+	metav1.TypeMeta `json:""`
 	metav1.ListMeta `json:"metadata,omitempty" protobuf:"bytes,1,opt,name=metadata"`
 	Items           []StructWithRawBytes `json:"items" protobuf:"bytes,2,rep,name=items"`
 }
@@ -684,7 +699,7 @@ func (s *StructWithRawBytesList) DeepCopyObject() runtime.Object {
 }
 
 type StructWithRawBytes struct {
-	metav1.TypeMeta   `json:",inline"`
+	metav1.TypeMeta   `json:""`
 	metav1.ObjectMeta `json:"metadata,omitempty" protobuf:"bytes,1,opt,name=metadata"`
 	Slice             []byte
 	Array             [3]byte
@@ -695,7 +710,7 @@ func (s *StructWithRawBytes) DeepCopyObject() runtime.Object {
 }
 
 type ListWithAdditionalFields struct {
-	metav1.TypeMeta `json:",inline"`
+	metav1.TypeMeta `json:""`
 	metav1.ListMeta `json:"metadata,omitempty" protobuf:"bytes,1,opt,name=metadata"`
 	Items           []testapigroupv1.Carp `json:"items" protobuf:"bytes,2,rep,name=items"`
 	AdditionalField int
@@ -747,7 +762,7 @@ func TestFuzzCollectionsEncoding(t *testing.T) {
 	normalSerializer := NewSerializerWithOptions(DefaultMetaFactory, nil, nil, SerializerOptions{StreamingCollectionsEncoding: false})
 	normalBuffer := &bytes.Buffer{}
 	t.Run("CarpList", func(t *testing.T) {
-		for i := 0; i < 1000; i++ {
+		for range 1000 {
 			list := &testapigroupv1.CarpList{}
 			f.Fill(list)
 			streamingBuffer.Reset()
@@ -770,7 +785,7 @@ func TestFuzzCollectionsEncoding(t *testing.T) {
 		}
 	})
 	t.Run("UnstructuredList", func(t *testing.T) {
-		for i := 0; i < 1000; i++ {
+		for range 1000 {
 			list := &unstructured.UnstructuredList{}
 			f.Fill(list)
 			streamingBuffer.Reset()
@@ -792,4 +807,191 @@ func TestFuzzCollectionsEncoding(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestStreamEncodeReusesBuffer verifies that reusing one buffer across items
+// does not leak bytes from a larger item into later, smaller ones, and that
+// item marshaling errors are returned.
+func TestStreamEncodeReusesBuffer(t *testing.T) {
+	list := &testapigroupv1.CarpList{
+		TypeMeta: metav1.TypeMeta{Kind: "CarpList", APIVersion: "testapigroup.k8s.io/v1"},
+		Items: []testapigroupv1.Carp{
+			{ObjectMeta: metav1.ObjectMeta{Name: "large"}, Spec: testapigroupv1.CarpSpec{NodeSelector: map[string]string{"payload": strings.Repeat("x", 128<<10)}}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "small"}},
+			{ObjectMeta: metav1.ObjectMeta{Name: "escaped"}, Spec: testapigroupv1.CarpSpec{NodeName: "<>&"}},
+		},
+	}
+	var want, got bytes.Buffer
+	if err := json.NewEncoder(&want).Encode(list); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := streamEncodeCollections(list, &got)
+	if err != nil || !ok {
+		t.Fatalf("streamEncodeCollections() = %v, %v", ok, err)
+	}
+	if diff := cmp.Diff(want.String(), got.String()); diff != "" {
+		t.Errorf("streaming output differs from encoding/json (-want +got):\n%s", diff)
+	}
+
+	invalid := &unstructured.UnstructuredList{
+		Object: map[string]any{"kind": "List", "apiVersion": "v1"},
+		Items:  []unstructured.Unstructured{{Object: map[string]any{"bad": math.Inf(1)}}},
+	}
+	if _, err := streamEncodeCollections(invalid, &bytes.Buffer{}); err == nil {
+		t.Error("expected an error encoding an infinite number")
+	}
+}
+
+type benchmarkIntOrStringItem struct {
+	metav1.TypeMeta `json:""`
+	Ports           []intstr.IntOrString `json:"ports"`
+}
+
+func (in *benchmarkIntOrStringItem) DeepCopyObject() runtime.Object {
+	out := *in
+	out.Ports = append([]intstr.IntOrString(nil), in.Ports...)
+	return &out
+}
+
+type benchmarkIntOrStringList struct {
+	metav1.TypeMeta `json:""`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []benchmarkIntOrStringItem `json:"items"`
+}
+
+func (in *benchmarkIntOrStringList) DeepCopyObject() runtime.Object {
+	out := *in
+	out.Items = append([]benchmarkIntOrStringItem(nil), in.Items...)
+	for i := range out.Items {
+		out.Items[i].Ports = append([]intstr.IntOrString(nil), in.Items[i].Ports...)
+	}
+	return &out
+}
+
+// BenchmarkStreamEncodeCollections compares typed and unstructured lists, including
+// IntOrString custom marshalers and one oversized item to expose buffer growth.
+func BenchmarkStreamEncodeCollections(b *testing.B) {
+	disableFuzzFieldsV1 := func(field *metav1.FieldsV1, c randfill.Continue) {}
+	fuzzMap := func(kvs map[string]interface{}, c randfill.Continue) {
+		kvs[c.String(0)] = c.Bool()
+		kvs[c.String(0)] = c.Uint64()
+		kvs[c.String(0)] = c.String(0)
+	}
+	f := randfill.New().RandSource(rand.NewSource(12345)).Funcs(disableFuzzFieldsV1, fuzzMap)
+	carpList := &testapigroupv1.CarpList{}
+	carpList.Items = make([]testapigroupv1.Carp, 1000)
+	for i := range 1000 {
+		f.Fill(&carpList.Items[i])
+	}
+	carpList.Kind = "CarpList"
+	carpList.APIVersion = "testapigroup.k8s.io/v1"
+	carpList.ResourceVersion = "12345"
+	unstructuredList := &unstructured.UnstructuredList{}
+	unstructuredList.Object = map[string]interface{}{
+		"kind":       "List",
+		"apiVersion": "v1",
+		"metadata": map[string]interface{}{
+			"resourceVersion": "12345",
+		},
+	}
+	unstructuredList.Items = make([]unstructured.Unstructured, 1000)
+	for i := range 1000 {
+		unstrMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&carpList.Items[i])
+		if err != nil {
+			b.Fatalf("failed to convert carp to unstructured: %v", err)
+		}
+		unstructuredList.Items[i] = unstructured.Unstructured{Object: unstrMap}
+	}
+	intOrStringList := &benchmarkIntOrStringList{
+		TypeMeta: metav1.TypeMeta{Kind: "IntOrStringList", APIVersion: "v1"},
+		Items:    make([]benchmarkIntOrStringItem, 1000),
+	}
+	ports := []intstr.IntOrString{
+		intstr.FromInt32(80),
+		intstr.FromString("http"),
+		intstr.FromInt32(443),
+		intstr.FromString("https"),
+		intstr.FromInt32(8080),
+		intstr.FromString("metrics"),
+	}
+	for i := range intOrStringList.Items {
+		intOrStringList.Items[i].Ports = ports
+	}
+	carpListWithLargeItem := carpList.DeepCopy()
+	carpListWithLargeItem.Items[len(carpListWithLargeItem.Items)/2].Spec.NodeSelector = map[string]string{"payload": strings.Repeat("x", 1<<20)}
+
+	for _, tc := range []struct {
+		name string
+		list runtime.Object
+	}{
+		{name: "CarpList", list: carpList},
+		{name: "UnstructuredList", list: unstructuredList},
+		{name: "IntOrStringList", list: intOrStringList},
+		{name: "CarpListWithLargeItem", list: carpListWithLargeItem},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var buf bytes.Buffer
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				buf.Reset()
+				ok, err := streamEncodeCollections(tc.list, &buf)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if !ok {
+					b.Fatal("not ok")
+				}
+			}
+		})
+	}
+}
+
+func chunkyCarpList(n int, selector func(i int) map[string]string) *testapigroupv1.CarpList {
+	l := &testapigroupv1.CarpList{Items: make([]testapigroupv1.Carp, n)}
+	l.Kind, l.APIVersion, l.ResourceVersion = "CarpList", "testapigroup.k8s.io/v1", "1"
+	for i := range l.Items {
+		l.Items[i].Name = fmt.Sprintf("carp-%d", i)
+		l.Items[i].Spec.NodeSelector = selector(i)
+	}
+	return l
+}
+
+// BenchmarkStreamEncodeCollectionsLargeItems covers lists whose items exceed
+// json/v2's 64KiB pooled-buffer cap.
+func BenchmarkStreamEncodeCollectionsLargeItems(b *testing.B) {
+	big := strings.Repeat("x", 128<<10)
+	manySmall := func(int) map[string]string {
+		m := make(map[string]string, 2000)
+		for k := range 2000 {
+			m[fmt.Sprintf("key-%04d", k)] = strings.Repeat("v", 56)
+		}
+		return m
+	}
+	small := strings.Repeat("s", 512)
+	for _, tc := range []struct {
+		name string
+		list *testapigroupv1.CarpList
+	}{
+		// Every item carries one >64KiB token (e.g. a large ConfigMap/Secret value).
+		{"AllItems128KiBSingleToken", chunkyCarpList(200, func(int) map[string]string { return map[string]string{"payload": big} })},
+		// Every item is ~128KiB but made of many small tokens.
+		{"AllItems128KiBManyTokens", chunkyCarpList(200, manySmall)},
+		// Mostly small items with every 10th item carrying a 128KiB token.
+		{"Every10th128KiBToken", chunkyCarpList(1000, func(i int) map[string]string {
+			if i%10 == 0 {
+				return map[string]string{"payload": big}
+			}
+			return map[string]string{"payload": small}
+		})},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if ok, err := streamEncodeCollections(tc.list, io.Discard); err != nil || !ok {
+					b.Fatal(ok, err)
+				}
+			}
+		})
+	}
 }

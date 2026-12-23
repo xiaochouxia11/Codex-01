@@ -43,6 +43,7 @@ type FakeDiscovery struct {
 }
 
 var (
+	//nolint:staticcheck // Intentionally using the old interface here.
 	_ discovery.DiscoveryInterface            = &FakeDiscovery{}
 	_ discovery.DiscoveryInterfaceWithContext = &FakeDiscovery{}
 )
@@ -50,7 +51,9 @@ var (
 // ServerResourcesForGroupVersion returns the supported resources for a group
 // and version.
 //
-// Deprecated: use ServerResourcesForGroupVersionWithContext instead.
+// ServerResourcesForGroupVersionWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerResourcesForGroupVersionWithContext instead.
 func (c *FakeDiscovery) ServerResourcesForGroupVersion(groupVersion string) (*metav1.APIResourceList, error) {
 	return c.ServerResourcesForGroupVersionWithContext(context.Background(), groupVersion)
 }
@@ -81,7 +84,9 @@ func (c *FakeDiscovery) ServerResourcesForGroupVersionWithContext(ctx context.Co
 
 // ServerGroupsAndResources returns the supported groups and resources for all groups and versions.
 //
-// Deprecated: use ServerGroupsAndResourcesWithContext instead.
+// ServerGroupsAndResourcesWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerGroupsAndResourcesWithContext instead.
 func (c *FakeDiscovery) ServerGroupsAndResources() ([]*metav1.APIGroup, []*metav1.APIResourceList, error) {
 	return c.ServerGroupsAndResourcesWithContext(context.Background())
 }
@@ -110,7 +115,9 @@ func (c *FakeDiscovery) ServerGroupsAndResourcesWithContext(ctx context.Context)
 // ServerPreferredResources returns the supported resources with the version
 // preferred by the server.
 //
-// Deprecated: use ServerPreferredResourcesWithContext instead.
+// ServerPreferredResourcesWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerPreferredResourcesWithContext instead.
 func (c *FakeDiscovery) ServerPreferredResources() ([]*metav1.APIResourceList, error) {
 	return c.ServerPreferredResourcesWithContext(context.Background())
 }
@@ -124,7 +131,9 @@ func (c *FakeDiscovery) ServerPreferredResourcesWithContext(ctx context.Context)
 // ServerPreferredNamespacedResources returns the supported namespaced resources
 // with the version preferred by the server.
 //
-// Deprecated: use ServerPreferredNamespacedResourcesWithContext instead.
+// ServerPreferredNamespacedResourcesWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerPreferredNamespacedResourcesWithContext instead.
 func (c *FakeDiscovery) ServerPreferredNamespacedResources() ([]*metav1.APIResourceList, error) {
 	return c.ServerPreferredNamespacedResourcesWithContext(context.Background())
 }
@@ -138,7 +147,9 @@ func (c *FakeDiscovery) ServerPreferredNamespacedResourcesWithContext(ctx contex
 // ServerGroups returns the supported groups, with information like supported
 // versions and the preferred version.
 //
-// Deprecated: use ServerGroupsWithContext instead.
+// ServerGroupsWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerGroupsWithContext instead.
 func (c *FakeDiscovery) ServerGroups() (*metav1.APIGroupList, error) {
 	return c.ServerGroupsWithContext(context.Background())
 }
@@ -190,7 +201,9 @@ func (c *FakeDiscovery) ServerGroupsWithContext(ctx context.Context) (*metav1.AP
 
 // ServerVersion retrieves and parses the server's version.
 //
-// Deprecated: use ServerVersionWithContext instead.
+// ServerVersionWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerVersionWithContext instead.
 func (c *FakeDiscovery) ServerVersion() (*version.Info, error) {
 	return c.ServerVersionWithContext(context.Background())
 }
@@ -215,7 +228,9 @@ func (c *FakeDiscovery) ServerVersionWithContext(ctx context.Context) (*version.
 
 // OpenAPISchema retrieves and parses the swagger API schema the server supports.
 //
-// Deprecated: use OpenAPISchemaWithContext instead.
+// OpenAPISchemaWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use OpenAPISchemaWithContext instead.
 func (c *FakeDiscovery) OpenAPISchema() (*openapi_v2.Document, error) {
 	return c.OpenAPISchemaWithContext(context.Background())
 }
@@ -225,7 +240,9 @@ func (c *FakeDiscovery) OpenAPISchemaWithContext(ctx context.Context) (*openapi_
 	return &openapi_v2.Document{}, nil
 }
 
-// Deprecated: use OpenAPIV3WithContext instead.
+// OpenAPIV3WithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use OpenAPIV3WithContext instead.
 func (c *FakeDiscovery) OpenAPIV3() openapi.Client {
 	panic("unimplemented")
 }
@@ -240,7 +257,9 @@ func (c *FakeDiscovery) RESTClient() restclient.Interface {
 	return nil
 }
 
-// Deprecated: use WithLegacyWithContext instead.
+// WithLegacyWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use WithLegacyWithContext instead.
 func (c *FakeDiscovery) WithLegacy() discovery.DiscoveryInterface {
 	panic("unimplemented")
 }

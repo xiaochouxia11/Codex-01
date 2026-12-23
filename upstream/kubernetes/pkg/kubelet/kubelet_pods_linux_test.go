@@ -20,16 +20,20 @@ package kubelet
 
 import (
 	"fmt"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/version"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/utils/ptr"
 
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
+	"k8s.io/ktesting"
 	_ "k8s.io/kubernetes/pkg/apis/core/install"
 	"k8s.io/kubernetes/pkg/features"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
@@ -37,7 +41,6 @@ import (
 	volumetest "k8s.io/kubernetes/pkg/volume/testing"
 	"k8s.io/kubernetes/pkg/volume/util/hostutil"
 	"k8s.io/kubernetes/pkg/volume/util/subpath"
-	"k8s.io/kubernetes/test/utils/ktesting"
 )
 
 func TestMakeMounts(t *testing.T) {
@@ -452,6 +455,10 @@ func TestMakeMounts(t *testing.T) {
 		for _, featureEnabled := range tc.imageVolumeFeatureEnabled {
 			name := fmt.Sprintf("features.ImageVolume is %v, %s", featureEnabled, name)
 			t.Run(name, func(t *testing.T) {
+				if !featureEnabled {
+					// Set emulation version to v1.35 (last version before GA) to allow disabling the feature gate
+					featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.35"))
+				}
 				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ImageVolume, featureEnabled)
 				fhu := hostutil.NewFakeHostUtil(nil)
 				fsp := &subpath.FakeSubpath{}
@@ -505,16 +512,26 @@ func TestMakeMountsEtcHostsFile(t *testing.T) {
 		podVolumes  kubecontainer.VolumeMap
 		podIPs      []string
 		want        bool // check if mounts the /etc/host file
+		wantEntries []string
 		wantErr     bool
 	}{
 		{
-			name:   "pod with network",
-			podIPs: []string{"192.168.0.1"},
-			want:   true,
+			name:        "pod with network",
+			podIPs:      []string{"192.168.0.1"},
+			want:        true,
+			wantEntries: []string{"192.168.0.1\tfakepodname.fakedomain\tfakepodname"},
 		},
 		{
 			name: "pod with network but no IPs",
 			want: false,
+		},
+		{
+			name: "network isolated pod resolves its hostname to loopback",
+			podFn: func(pod *v1.Pod) {
+				pod.Spec.PodNetwork = new(v1.PodNetworkIsolated)
+			},
+			want:        true,
+			wantEntries: []string{"127.0.0.1\tfakepodname.fakedomain\tfakepodname", "::1\tfakepodname.fakedomain\tfakepodname"},
 		},
 		{
 			name: "pod with host network",
@@ -570,6 +587,15 @@ func TestMakeMountsEtcHostsFile(t *testing.T) {
 			for _, mount := range mounts {
 				if mount.Name == "k8s-managed-etc-hosts" {
 					got = true
+					content, err := os.ReadFile(mount.HostPath)
+					if err != nil {
+						t.Fatalf("failed to read %s: %v", mount.HostPath, err)
+					}
+					for _, entry := range tt.wantEntries {
+						if !strings.Contains(string(content), entry+"\n") {
+							t.Errorf("/etc/hosts is missing %q:\n%s", entry, content)
+						}
+					}
 					break
 				}
 			}

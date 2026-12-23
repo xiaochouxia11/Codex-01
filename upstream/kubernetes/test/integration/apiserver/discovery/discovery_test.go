@@ -29,8 +29,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	apidiscoveryv2 "k8s.io/api/apidiscovery/v2"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	apiextensions "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
+	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
+	apiextensions "k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -43,6 +43,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	kubernetes "k8s.io/client-go/kubernetes"
 	k8sscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	apiregistrationv1 "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
 	aggregator "k8s.io/kube-aggregator/pkg/client/clientset_generated/clientset"
 	aggregatorclientsetscheme "k8s.io/kube-aggregator/pkg/client/clientset_generated/clientset/scheme"
@@ -67,7 +68,7 @@ type testClientSet struct {
 
 var _ testClient = testClientSet{}
 
-func (t testClientSet) Discovery() discovery.DiscoveryInterface {
+func (t testClientSet) Discovery() discovery.DiscoveryInterfaces {
 	return t.kubeClientSet.Discovery()
 }
 
@@ -160,16 +161,22 @@ func setup(t *testing.T) (context.Context, testClientSet, context.CancelFunc) {
 	server := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
 	t.Cleanup(server.TearDownFn)
 
-	kubeClientSet, err := kubernetes.NewForConfig(server.ClientConfig)
+	cfg := rest.CopyConfig(server.ClientConfig)
+	// Discovery integration tests can poll very frequently and should not flake due to client-side throttling.
+	cfg.QPS = 50
+	cfg.Burst = 100
+	cfg.RateLimiter = nil
+
+	kubeClientSet, err := kubernetes.NewForConfig(cfg)
 	require.NoError(t, err)
 
-	aggegatorClientSet, err := aggregator.NewForConfig(server.ClientConfig)
+	aggegatorClientSet, err := aggregator.NewForConfig(cfg)
 	require.NoError(t, err)
 
-	apiextensionsClientSet, err := apiextensions.NewForConfig(server.ClientConfig)
+	apiextensionsClientSet, err := apiextensions.NewForConfig(cfg)
 	require.NoError(t, err)
 
-	dynamicClientset, err := dynamic.NewForConfig(server.ClientConfig)
+	dynamicClientset, err := dynamic.NewForConfig(cfg)
 	require.NoError(t, err)
 
 	client := testClientSet{

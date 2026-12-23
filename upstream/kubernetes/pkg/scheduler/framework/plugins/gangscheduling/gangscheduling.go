@@ -19,14 +19,11 @@ package gangscheduling
 import (
 	"context"
 	"fmt"
-	"time"
 
 	v1 "k8s.io/api/core/v1"
-	schedulingapi "k8s.io/api/scheduling/v1alpha1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
-	schedulinglisters "k8s.io/client-go/listers/scheduling/v1alpha1"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
@@ -40,22 +37,21 @@ const (
 )
 
 // GangScheduling is a plugin that enforces "all-or-nothing" scheduling for pods
-// belonging to a Workload with a Gang scheduling policy.
+// belonging to a PodGroup with a Gang scheduling policy.
 type GangScheduling struct {
-	handle         fwk.Handle
-	workloadLister schedulinglisters.WorkloadLister
+	isCompositePodGroupEnabled bool
+	hierarchyTracker           fwk.PodGroupHierarchyTracker
 }
 
 var _ fwk.EnqueueExtensions = &GangScheduling{}
 var _ fwk.PreEnqueuePlugin = &GangScheduling{}
-var _ fwk.ReservePlugin = &GangScheduling{}
-var _ fwk.PermitPlugin = &GangScheduling{}
+var _ fwk.PlacementFeasiblePlugin = &GangScheduling{}
 
 // New initializes a new plugin and returns it.
 func New(_ context.Context, _ runtime.Object, fh fwk.Handle, fts feature.Features) (fwk.Plugin, error) {
 	return &GangScheduling{
-		handle:         fh,
-		workloadLister: fh.SharedInformerFactory().Scheduling().V1alpha1().Workloads().Lister(),
+		isCompositePodGroupEnabled: fts.EnableCompositePodGroup,
+		hierarchyTracker:           fh.SharedPodGroupHierarchyTracker(),
 	}, nil
 }
 
@@ -66,186 +62,189 @@ func (pl *GangScheduling) Name() string {
 
 // EventsToRegister returns the possible events that may make a Pod failed by this plugin schedulable.
 func (pl *GangScheduling) EventsToRegister(_ context.Context) ([]fwk.ClusterEventWithHint, error) {
-	return []fwk.ClusterEventWithHint{
-		// A new pod being added might be the one that completes a gang, meeting its MinCount requirement.
-		// Workload reference is immutable, so there is no need to subscribe on Pod/Update event.
-		{Event: fwk.ClusterEvent{Resource: fwk.Pod, ActionType: fwk.Add}, QueueingHintFn: pl.isSchedulableAfterPodAdded},
-		// A Workload being added can be making a waiting gang schedulable.
-		// Workload's PodGroups are immutable, so there's no need to handle Workload/Update event.
-		{Event: fwk.ClusterEvent{Resource: fwk.Workload, ActionType: fwk.Add}, QueueingHintFn: pl.isSchedulableAfterWorkloadAdded},
-	}, nil
+	events := []fwk.ClusterEventWithHint{
+		// A new pod (either unscheduled or pre-bound) being added might be the one that completes a gang, meeting its MinCount requirement.
+		// PodSchedulingGroup field is immutable, so there is no need to subscribe on Pod/Update event.
+		{Event: fwk.ClusterEvent{Resource: fwk.UnscheduledPod, ActionType: fwk.Add}, QueueingHintFn: pl.isSchedulableAfterPodAdded},
+		{Event: fwk.ClusterEvent{Resource: fwk.AssignedPod, ActionType: fwk.Add}, QueueingHintFn: pl.isSchedulableAfterPodAdded},
+		// A PodGroup being added can be making a waiting gang schedulable.
+		{Event: fwk.ClusterEvent{Resource: fwk.PodGroup, ActionType: fwk.Add}, QueueingHintFn: pl.isSchedulableAfterPodGroupAdded},
+		// A PodGroup update to MinCount may make it schedulable
+		{Event: fwk.ClusterEvent{Resource: fwk.PodGroup, ActionType: fwk.Update}, QueueingHintFn: pl.isSchedulableAfterPodGroupUpdated},
+	}
+
+	if pl.isCompositePodGroupEnabled {
+		// A CompositePodGroup being added can be making a waiting gang schedulable.
+		events = append(events, fwk.ClusterEventWithHint{Event: fwk.ClusterEvent{Resource: fwk.CompositePodGroup, ActionType: fwk.Add}, QueueingHintFn: pl.isSchedulableAfterCompositePodGroupAdded})
+		// A CompositePodGroup update to MinGroupCount may make it schedulable.
+		events = append(events, fwk.ClusterEventWithHint{Event: fwk.ClusterEvent{Resource: fwk.CompositePodGroup, ActionType: fwk.Update}, QueueingHintFn: pl.isSchedulableAfterCompositePodGroupUpdated})
+	}
+
+	return events, nil
 }
 
-// matchingWorkloadReference returns true if two pods belong to the same workload, including their pod group and replica key.
-func matchingWorkloadReference(pod1, pod2 *v1.Pod) bool {
-	return pod1.Spec.WorkloadRef != nil && pod2.Spec.WorkloadRef != nil && pod1.Namespace == pod2.Namespace && *pod1.Spec.WorkloadRef == *pod2.Spec.WorkloadRef
-}
-
+// isSchedulableAfterPodAdded checks whether a newly added pod (either unscheduled or pre-bound)
+// could make a previously unschedulable pod schedulable by completing the gang's MinCount.
 func (pl *GangScheduling) isSchedulableAfterPodAdded(logger klog.Logger, pod *v1.Pod, oldObj, newObj interface{}) (fwk.QueueingHint, error) {
 	_, addedPod, err := util.As[*v1.Pod](oldObj, newObj)
 	if err != nil {
 		return fwk.Queue, err
 	}
 
-	if !matchingWorkloadReference(pod, addedPod) {
-		logger.V(5).Info("another pod was added but it doesn't match the target pod's workload",
-			"pod", klog.KObj(pod), "workloadRef", pod.Spec.WorkloadRef, "addedPod", klog.KObj(addedPod), "addedWorkloadRef", pod.Spec.WorkloadRef)
+	if pod.Spec.SchedulingGroup == nil || addedPod.Spec.SchedulingGroup == nil {
 		return fwk.QueueSkip, nil
 	}
-
-	logger.V(5).Info("another pod was added and it matches the target pod's workload, which may make the pod schedulable",
-		"pod", klog.KObj(pod), "workloadRef", pod.Spec.WorkloadRef, "addedPod", klog.KObj(addedPod), "addedWorkloadRef", pod.Spec.WorkloadRef)
-	return fwk.Queue, nil
+	addedPodGroupKey := fwk.PodGroupKey(addedPod.Namespace, *addedPod.Spec.SchedulingGroup.PodGroupName)
+	if pl.areSameHierarchy(logger, pod.Namespace, *pod.Spec.SchedulingGroup.PodGroupName, addedPodGroupKey) {
+		return fwk.Queue, nil
+	}
+	return fwk.QueueSkip, nil
 }
 
-func (pl *GangScheduling) isSchedulableAfterWorkloadAdded(logger klog.Logger, pod *v1.Pod, oldObj, newObj interface{}) (fwk.QueueingHint, error) {
-	_, addedWorkload, err := util.As[*schedulingapi.Workload](oldObj, newObj)
+// isSchedulableAfterPodGroupUpdated triggers re-enqueueing of the group's pods if the minCount requirement has decreased.
+func (pl *GangScheduling) isSchedulableAfterPodGroupUpdated(logger klog.Logger, pod *v1.Pod, oldObj, newObj interface{}) (fwk.QueueingHint, error) {
+	oldPodGroup, newPodGroup, err := util.As[*schedulingv1beta1.PodGroup](oldObj, newObj)
 	if err != nil {
 		return fwk.Queue, err
 	}
+	// Updates to non-gang policies will not make the waiting pods schedulable.
+	if pod.Spec.SchedulingGroup == nil || newPodGroup.Spec.SchedulingPolicy.Gang == nil {
+		return fwk.QueueSkip, nil
+	}
+	return pl.isSchedulableAfterGenericPodGroupUpdated(
+		logger, pod,
+		fwk.PodGroupKey(newPodGroup.Namespace, newPodGroup.Name),
+		oldPodGroup.Spec.SchedulingPolicy.Gang.MinCount,
+		newPodGroup.Spec.SchedulingPolicy.Gang.MinCount,
+	)
+}
 
-	if pod.Spec.WorkloadRef == nil || pod.Namespace != addedWorkload.Namespace || pod.Spec.WorkloadRef.Name != addedWorkload.Name {
-		logger.V(5).Info("workload was added but it doesn't match the target pod's workloadRef",
-			"pod", klog.KObj(pod), "workloadRef", pod.Spec.WorkloadRef, "addedWorkload", klog.KObj(addedWorkload))
+func (pl *GangScheduling) isSchedulableAfterPodGroupAdded(logger klog.Logger, pod *v1.Pod, oldObj, newObj interface{}) (fwk.QueueingHint, error) {
+	_, addedPodGroup, err := util.As[*schedulingv1beta1.PodGroup](oldObj, newObj)
+	if err != nil {
+		return fwk.Queue, err
+	}
+	if pod.Spec.SchedulingGroup == nil {
+		return fwk.QueueSkip, nil
+	}
+	return pl.isSchedulableAfterGenericPodGroupAdded(logger, pod, fwk.PodGroupKey(addedPodGroup.Namespace, addedPodGroup.Name))
+}
+
+func (pl *GangScheduling) isSchedulableAfterCompositePodGroupAdded(logger klog.Logger, pod *v1.Pod, oldObj, newObj interface{}) (fwk.QueueingHint, error) {
+	_, addedCPG, err := util.As[*schedulingv1beta1.CompositePodGroup](oldObj, newObj)
+	if err != nil {
+		return fwk.Queue, err
+	}
+	if pod.Spec.SchedulingGroup == nil {
+		return fwk.QueueSkip, nil
+	}
+	return pl.isSchedulableAfterGenericPodGroupAdded(logger, pod, fwk.CompositePodGroupKey(addedCPG.Namespace, addedCPG.Name))
+}
+
+// isSchedulableAfterCompositePodGroupUpdated triggers re-enqueueing of the group's pods if the minGroupCount requirement has decreased.
+func (pl *GangScheduling) isSchedulableAfterCompositePodGroupUpdated(logger klog.Logger, pod *v1.Pod, oldObj, newObj interface{}) (fwk.QueueingHint, error) {
+	oldCPG, newCPG, err := util.As[*schedulingv1beta1.CompositePodGroup](oldObj, newObj)
+	if err != nil {
+		return fwk.Queue, err
+	}
+	// Updates to non-gang policies will not make the waiting pods schedulable.
+	if pod.Spec.SchedulingGroup == nil || newCPG.Spec.SchedulingPolicy.Gang == nil {
+		return fwk.QueueSkip, nil
+	}
+	return pl.isSchedulableAfterGenericPodGroupUpdated(
+		logger, pod,
+		fwk.CompositePodGroupKey(newCPG.Namespace, newCPG.Name),
+		oldCPG.Spec.SchedulingPolicy.Gang.MinGroupCount,
+		newCPG.Spec.SchedulingPolicy.Gang.MinGroupCount,
+	)
+}
+
+func (pl *GangScheduling) isSchedulableAfterGenericPodGroupAdded(logger klog.Logger, pod *v1.Pod, addedGroupKey fwk.EntityKey) (fwk.QueueingHint, error) {
+	if pl.areSameHierarchy(logger, pod.Namespace, *pod.Spec.SchedulingGroup.PodGroupName, addedGroupKey) {
+		return fwk.Queue, nil
+	}
+	return fwk.QueueSkip, nil
+}
+
+func (pl *GangScheduling) isSchedulableAfterGenericPodGroupUpdated(logger klog.Logger, pod *v1.Pod, groupKey fwk.EntityKey, oldMinCount, newMinCount int32) (fwk.QueueingHint, error) {
+	// If the gang scheduling policy minCount/minGroupCount did not decrease, it will not make the waiting pods schedulable.
+	if newMinCount >= oldMinCount {
+		logger.V(5).Info("Group minCount did not decrease, skipping", "pod", klog.KObj(pod), "groupType", groupKey.GetType(), "group", klog.KRef(groupKey.GetNamespace(), groupKey.GetName()), "oldMinCount", oldMinCount, "newMinCount", newMinCount)
 		return fwk.QueueSkip, nil
 	}
 
-	logger.V(5).Info("workload was added and it matches the target pod's workload, which may make the pod schedulable",
-		"pod", klog.KObj(pod), "workloadRef", pod.Spec.WorkloadRef, "addedWorkload", klog.KObj(addedWorkload))
+	if !pl.areSameHierarchy(logger, pod.Namespace, *pod.Spec.SchedulingGroup.PodGroupName, groupKey) {
+		logger.V(5).Info("Group was updated, but not in the same hierarchy, skipping", "pod", klog.KObj(pod), "groupType", groupKey.GetType(), "group", klog.KRef(groupKey.GetNamespace(), groupKey.GetName()))
+		return fwk.QueueSkip, nil
+	}
+
+	logger.V(5).Info("Group was updated and minCount decreased, enqueuing pod", "pod", klog.KObj(pod), "groupType", groupKey.GetType(), "group", klog.KRef(groupKey.GetNamespace(), groupKey.GetName()), "oldMinCount", oldMinCount, "newMinCount", newMinCount)
 	return fwk.Queue, nil
 }
 
-// PreEnqueue checks if the pod belongs to a gang and, if so, whether the gang has met its MinCount of available pods.
-// If not, the pod is rejected until more pods arrive.
+// areSameHierarchy checks if the given pod group is in the same hierarchy as the target key.
+func (pl *GangScheduling) areSameHierarchy(logger klog.Logger, namespace, podGroupName string, targetKey fwk.EntityKey) bool {
+	if !pl.isCompositePodGroupEnabled {
+		return fwk.PodGroupKey(namespace, podGroupName) == targetKey
+	}
+
+	podGroupKey := fwk.PodGroupKey(namespace, podGroupName)
+	same, err := pl.hierarchyTracker.AreSameHierarchy(podGroupKey, targetKey)
+	if err != nil {
+		utilruntime.HandleErrorWithLogger(logger, err, "Failed to check if keys are in the same hierarchy", "key1", podGroupKey, "key2", targetKey)
+		return false
+	}
+	return same
+}
+
+// PreEnqueue checks if the pod belongs to a scheduling group and, if so, whether its group or composite pod group hierarchy
+// satisfies readiness quorum (such as MinCount for standalone gangs or MinGroupCount across child groups).
+// If quorum is not met, the pod is rejected from entering the active scheduling queue until more pods or child groups arrive.
 func (pl *GangScheduling) PreEnqueue(ctx context.Context, pod *v1.Pod) *fwk.Status {
-	if pod.Spec.WorkloadRef == nil {
+	if pod.Spec.SchedulingGroup == nil {
 		return nil
 	}
 
-	namespace := pod.Namespace
-	workloadRef := pod.Spec.WorkloadRef
-
-	workload, err := pl.workloadLister.Workloads(namespace).Get(workloadRef.Name)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			// The pod is unschedulable until its Workload object is created.
-			return fwk.NewStatus(fwk.UnschedulableAndUnresolvable, fmt.Sprintf("waiting for pods's workload %q to appear in scheduling queue", workloadRef.Name))
-		}
-		klog.FromContext(ctx).Error(err, "Failed to get workload", "pod", klog.KObj(pod), "workloadRef", pod.Spec.WorkloadRef)
-		return fwk.AsStatus(fmt.Errorf("failed to get workload %s/%s", namespace, workloadRef.Name))
-	}
-
-	policy, ok := podGroupPolicy(workload, workloadRef.PodGroup)
-	if !ok {
-		return fwk.NewStatus(fwk.UnschedulableAndUnresolvable, fmt.Sprintf("pod group %q doesn't exist for a workload %q", workloadRef.PodGroup, workload.Name))
-	}
-	// This plugin only cares about pods with a Gang scheduling policy.
-	if policy.Gang == nil {
-		return nil
-	}
-
-	podGroupState, err := pl.handle.WorkloadManager().PodGroupState(namespace, workloadRef)
+	pgKey := fwk.PodGroupKey(pod.Namespace, *pod.Spec.SchedulingGroup.PodGroupName)
+	rootReadiness, err := pl.hierarchyTracker.FindRootGroupReadiness(pgKey)
 	if err != nil {
 		return fwk.AsStatus(err)
 	}
-	allPods := podGroupState.AllPods()
-	if len(allPods) < int(policy.Gang.MinCount) {
-		return fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "waiting for minCount pods from a gang to appear in scheduling queue")
+	if rootReadiness == nil || rootReadiness.RootGroup == nil {
+		// The pod is unschedulable until its pod group and all parent groups in its hierarchy are created.
+		return fwk.NewStatus(fwk.UnschedulableAndUnresolvable, fmt.Sprintf("pod group %q or one of its composite pod group ancestors has not been created yet", *pod.Spec.SchedulingGroup.PodGroupName))
 	}
 
-	// The quorum is met, allow the pod to enter the scheduling queue.
-	return nil
-}
-
-// Reserve is called after a node has been selected for the pod. For gang pods,
-// this stage marks the pod as "assumed" in the WorkloadManager,
-// contributing to the count of pods ready to be co-scheduled at the Permit stage.
-func (pl *GangScheduling) Reserve(ctx context.Context, cs fwk.CycleState, pod *v1.Pod, nodeName string) *fwk.Status {
-	if pod.Spec.WorkloadRef == nil {
+	if rootReadiness.IsReady {
 		return nil
 	}
-	podGroupState, err := pl.handle.WorkloadManager().PodGroupState(pod.Namespace, pod.Spec.WorkloadRef)
-	if err != nil {
-		return fwk.AsStatus(err)
+
+	rootGroup := rootReadiness.RootGroup
+	if rootGroup.IsBasic() {
+		return fwk.NewStatus(fwk.UnschedulableAndUnresolvable, fmt.Sprintf("waiting for %s tree to have at least one ready child group", rootGroup.GetKey()))
 	}
-	podGroupState.AssumePod(pod.UID)
+	return fwk.NewStatus(fwk.UnschedulableAndUnresolvable, fmt.Sprintf("waiting for %s to meet its quorum", rootGroup.GetKey()))
+}
+
+// PlacementFeasible is responsible for enforcing the scheduling policy's minimum threshold in the pod group scheduling cycle.
+// The function will only return success once the gang's MinCount (or MinGroupCount) is satisfied, or at least one pod (or child group) is scheduled for the basic scheduling policy.
+// In case there are not enough remaining pods or child groups to satisfy the minimum threshold, it returns Unschedulable which will terminate the pod group scheduling cycle early.
+func (pl *GangScheduling) PlacementFeasible(ctx context.Context, placementCycleState fwk.PlacementCycleState, podGroupInfo fwk.PodGroupInfo, args fwk.PlacementProgress) *fwk.Status {
+	minCount := podGroupInfo.GetMinCount()
+	remaining := args.Remaining
+	scheduled := args.Scheduled
+	unschedulable := args.Unschedulable
+
+	if remaining+scheduled < minCount {
+		// minCount can't be satisfied because there are not enough remaining pods.
+		return fwk.NewStatus(fwk.Unschedulable, fmt.Sprintf("scheduling policy's minimum threshold (%d) cannot be satisfied: %d scheduled, %d unschedulable, %d not-evaluated", minCount, scheduled, unschedulable, remaining))
+	}
+
+	if scheduled < minCount {
+		// minCount might be satisfied once more remaining pods are evaluated.
+		return fwk.NewStatus(fwk.Wait, fmt.Sprintf("scheduling policy's minimum threshold (%d) is not yet satisfied: %d scheduled, %d unschedulable, %d not-evaluated", minCount, scheduled, unschedulable, remaining))
+	}
+
+	// minCount is satisfied.
 	return nil
-}
-
-// Unreserve removes the gang pod from the "assumed" state in the WorkloadManager,
-// ensuring it doesn't count towards the Permit quorum.
-func (pl *GangScheduling) Unreserve(ctx context.Context, cs fwk.CycleState, pod *v1.Pod, nodeName string) {
-	if pod.Spec.WorkloadRef == nil {
-		return
-	}
-	podGroupState, err := pl.handle.WorkloadManager().PodGroupState(pod.Namespace, pod.Spec.WorkloadRef)
-	if err != nil {
-		utilruntime.HandleErrorWithContext(ctx, err, "Failed to get pod group state", "pod", klog.KObj(pod), "workloadRef", pod.Spec.WorkloadRef)
-		return
-	}
-	podGroupState.ForgetPod(pod.UID)
-}
-
-// podGroupPolicy is a helper to find the policy for a specific pod group name in a workload.
-func podGroupPolicy(workload *schedulingapi.Workload, podGroupName string) (schedulingapi.PodGroupPolicy, bool) {
-	for _, podGroup := range workload.Spec.PodGroups {
-		if podGroup.Name == podGroupName {
-			return podGroup.Policy, true
-		}
-	}
-	return schedulingapi.PodGroupPolicy{}, false
-}
-
-// Permit forces all pods in a gang to wait at this stage. Once the number of waiting (assumed) pods
-// reaches the gang's MinCount, all pods in the gang are permitted to proceed to binding simultaneously.
-func (pl *GangScheduling) Permit(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeName string) (*fwk.Status, time.Duration) {
-	if pod.Spec.WorkloadRef == nil {
-		return nil, 0
-	}
-
-	logger := klog.FromContext(ctx)
-	namespace := pod.Namespace
-	workloadRef := pod.Spec.WorkloadRef
-
-	workload, err := pl.workloadLister.Workloads(namespace).Get(workloadRef.Name)
-	if err != nil {
-		// It's likely that the workload was removed or another error happened.
-		// Returning error to retry the Pod when the Workload is added again.
-		return fwk.AsStatus(fmt.Errorf("failed to get workload %s/%s: %w", namespace, workloadRef.Name, err)), 0
-	}
-
-	policy, ok := podGroupPolicy(workload, workloadRef.PodGroup)
-	if !ok {
-		return fwk.AsStatus(fmt.Errorf("pod group %q doesn't exist for a workload %q", workloadRef.PodGroup, workload.Name)), 0
-	}
-	// This plugin only cares about pods with a Gang scheduling policy.
-	if policy.Gang == nil {
-		return nil, 0
-	}
-
-	podGroupState, err := pl.handle.WorkloadManager().PodGroupState(namespace, workloadRef)
-	if err != nil {
-		return fwk.AsStatus(err), 0
-	}
-	assumedPods := podGroupState.AssumedPods()
-	assumedOrAssignedPods := assumedPods.Union(podGroupState.AssignedPods())
-	if len(assumedOrAssignedPods) < int(policy.Gang.MinCount) {
-		// Activate unscheduled pods from this pod group in case they were waiting for this pod to be scheduled.
-		unscheduledPods := podGroupState.UnscheduledPods()
-		pl.handle.Activate(klog.FromContext(ctx), unscheduledPods)
-		logger.V(4).Info("Quorum is not met for a gang. Waiting for another pod to allow", "pod", klog.KObj(pod), "workloadRef", pod.Spec.WorkloadRef, "activatedPods", len(unscheduledPods))
-		return fwk.NewStatus(fwk.Wait, "waiting for minCount pods from a gang to be waiting on permit"), podGroupState.SchedulingTimeout()
-	}
-
-	logger.V(4).Info("Quorum is met for a gang. Allowing other pods from a gang waiting on permit", "pod", klog.KObj(pod), "workloadRef", pod.Spec.WorkloadRef, "allowedPods", len(assumedPods))
-
-	// The quorum is met. Allow this pod and signal all other waiting pods from the same gang to proceed.
-	for podUID := range assumedPods {
-		waitingPod := pl.handle.GetWaitingPod(podUID)
-		if waitingPod != nil {
-			waitingPod.Allow(Name)
-		}
-	}
-
-	return nil, 0
 }

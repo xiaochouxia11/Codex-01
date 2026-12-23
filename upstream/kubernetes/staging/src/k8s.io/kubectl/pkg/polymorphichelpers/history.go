@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"text/tabwriter"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -38,7 +39,6 @@ import (
 	"k8s.io/kubectl/pkg/apps"
 	"k8s.io/kubectl/pkg/describe"
 	deploymentutil "k8s.io/kubectl/pkg/util/deployment"
-	sliceutil "k8s.io/kubectl/pkg/util/slice"
 )
 
 const (
@@ -142,7 +142,7 @@ func (h *DeploymentHistoryViewer) ViewHistory(namespace, name string, revision i
 	for r := range historyInfo {
 		revisions = append(revisions, r)
 	}
-	sliceutil.SortInts64(revisions)
+	slices.Sort(revisions)
 
 	return tabbedString(func(out io.Writer) error {
 		fmt.Fprintf(out, "REVISION\tCHANGE-CAUSE\n")
@@ -197,7 +197,11 @@ func (h *DaemonSetHistoryViewer) ViewHistory(namespace, name string, revision in
 		return "", err
 	}
 	return printHistory(history, revision, func(history *appsv1.ControllerRevision) (*corev1.PodTemplateSpec, error) {
-		dsOfHistory, err := applyDaemonSetHistory(ds, history)
+		patch, err := getTemplatePatch(history)
+		if err != nil {
+			return nil, err
+		}
+		dsOfHistory, err := applyDaemonSetHistory(ds, patch)
 		if err != nil {
 			return nil, err
 		}
@@ -214,7 +218,11 @@ func (h *DaemonSetHistoryViewer) GetHistory(namespace, name string) (map[int64]r
 
 	result := make(map[int64]runtime.Object)
 	for _, h := range history {
-		applied, err := applyDaemonSetHistory(ds, h)
+		patch, err := getTemplatePatch(h)
+		if err != nil {
+			return nil, err
+		}
+		applied, err := applyDaemonSetHistory(ds, patch)
 		if err != nil {
 			return nil, err
 		}
@@ -255,7 +263,7 @@ func printHistory(history []*appsv1.ControllerRevision, revision int64, getPodTe
 	for r := range historyInfo {
 		revisions = append(revisions, r)
 	}
-	sliceutil.SortInts64(revisions)
+	slices.Sort(revisions)
 
 	return tabbedString(func(out io.Writer) error {
 		fmt.Fprintf(out, "REVISION\tCHANGE-CAUSE\n")
@@ -283,7 +291,11 @@ func (h *StatefulSetHistoryViewer) ViewHistory(namespace, name string, revision 
 		return "", err
 	}
 	return printHistory(history, revision, func(history *appsv1.ControllerRevision) (*corev1.PodTemplateSpec, error) {
-		stsOfHistory, err := applyStatefulSetHistory(sts, history)
+		patch, err := getTemplatePatch(history)
+		if err != nil {
+			return nil, err
+		}
+		stsOfHistory, err := applyStatefulSetHistory(sts, patch)
 		if err != nil {
 			return nil, err
 		}
@@ -300,7 +312,11 @@ func (h *StatefulSetHistoryViewer) GetHistory(namespace, name string) (map[int64
 
 	result := make(map[int64]runtime.Object)
 	for _, h := range history {
-		applied, err := applyStatefulSetHistory(sts, h)
+		patch, err := getTemplatePatch(h)
+		if err != nil {
+			return nil, err
+		}
+		applied, err := applyStatefulSetHistory(sts, patch)
 		if err != nil {
 			return nil, err
 		}
@@ -399,15 +415,15 @@ func statefulSetHistory(
 	namespace, name string) (*appsv1.StatefulSet, []*appsv1.ControllerRevision, error) {
 	sts, err := apps.StatefulSets(namespace).Get(context.TODO(), name, metav1.GetOptions{})
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to retrieve Statefulset %s: %s", name, err.Error())
+		return nil, nil, fmt.Errorf("failed to retrieve StatefulSet %s: %w", name, err)
 	}
 	selector, err := metav1.LabelSelectorAsSelector(sts.Spec.Selector)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create selector for StatefulSet %s: %s", name, err.Error())
+		return nil, nil, fmt.Errorf("failed to create selector for StatefulSet %s: %w", name, err)
 	}
 	accessor, err := meta.Accessor(sts)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to obtain accessor for StatefulSet %s: %s", name, err.Error())
+		return nil, nil, fmt.Errorf("failed to obtain accessor for StatefulSet %s: %w", name, err)
 	}
 	history, err := controlledHistoryV1(apps, namespace, selector, accessor)
 	if err != nil {
@@ -416,13 +432,13 @@ func statefulSetHistory(
 	return sts, history, nil
 }
 
-// applyDaemonSetHistory returns a specific revision of DaemonSet by applying the given history to a copy of the given DaemonSet
-func applyDaemonSetHistory(ds *appsv1.DaemonSet, history *appsv1.ControllerRevision) (*appsv1.DaemonSet, error) {
+// applyDaemonSetHistory returns a copy of the given DaemonSet with the given revision patch applied
+func applyDaemonSetHistory(ds *appsv1.DaemonSet, patch []byte) (*appsv1.DaemonSet, error) {
 	dsBytes, err := json.Marshal(ds)
 	if err != nil {
 		return nil, err
 	}
-	patched, err := strategicpatch.StrategicMergePatch(dsBytes, history.Data.Raw, ds)
+	patched, err := strategicpatch.StrategicMergePatch(dsBytes, patch, ds)
 	if err != nil {
 		return nil, err
 	}
@@ -434,13 +450,13 @@ func applyDaemonSetHistory(ds *appsv1.DaemonSet, history *appsv1.ControllerRevis
 	return result, nil
 }
 
-// applyStatefulSetHistory returns a specific revision of StatefulSet by applying the given history to a copy of the given StatefulSet
-func applyStatefulSetHistory(sts *appsv1.StatefulSet, history *appsv1.ControllerRevision) (*appsv1.StatefulSet, error) {
+// applyStatefulSetHistory returns a copy of the given StatefulSet with the given revision patch applied
+func applyStatefulSetHistory(sts *appsv1.StatefulSet, patch []byte) (*appsv1.StatefulSet, error) {
 	stsBytes, err := json.Marshal(sts)
 	if err != nil {
 		return nil, err
 	}
-	patched, err := strategicpatch.StrategicMergePatch(stsBytes, history.Data.Raw, sts)
+	patched, err := strategicpatch.StrategicMergePatch(stsBytes, patch, sts)
 	if err != nil {
 		return nil, err
 	}

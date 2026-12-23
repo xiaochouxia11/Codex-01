@@ -42,7 +42,7 @@ const (
 
 // KubeSchedulerConfiguration configures a scheduler
 type KubeSchedulerConfiguration struct {
-	metav1.TypeMeta `json:",inline"`
+	metav1.TypeMeta `json:""`
 
 	// Parallelism defines the amount of parallelism in algorithms for scheduling a Pods. Must be greater than 0. Defaults to 16
 	Parallelism *int32 `json:"parallelism,omitempty"`
@@ -56,7 +56,7 @@ type KubeSchedulerConfiguration struct {
 
 	// DebuggingConfiguration holds configuration for Debugging related features
 	// TODO: We might wanna make this a substruct like Debugging componentbaseconfigv1alpha1.DebuggingConfiguration
-	componentbaseconfigv1alpha1.DebuggingConfiguration `json:",inline"`
+	componentbaseconfigv1alpha1.DebuggingConfiguration `json:""`
 
 	// PercentageOfNodesToScore is the percentage of all nodes that once found feasible
 	// for running a pod, the scheduler stops its search for more feasible nodes in
@@ -67,6 +67,23 @@ type KubeSchedulerConfiguration struct {
 	// When the value is 0, default percentage (5%--50% based on the size of the cluster) of the
 	// nodes will be scored. It is overridden by profile level PercentageOfNodesToScore.
 	PercentageOfNodesToScore *int32 `json:"percentageOfNodesToScore,omitempty"`
+
+	// PercentageOfPlacementsToScore is the percentage of generated placements that the scheduler
+	// tries to find feasible for a PodGroup or CompositePodGroup before it stops searching and
+	// scores them. Valid values are from 0 to 100.
+	// The scheduler always tries to find at least one feasible placement.
+	// Example: if 500 placements are generated and the value is 30, the scheduler stops after
+	// finding 150 feasible placements.
+	// When unset or 0, the scheduler calculates an adaptive percentage based on the sum of node
+	// counts across all generated placements. If placements overlap, a node present in multiple
+	// placements is counted once per placement. The adaptive percentage decreases linearly from
+	// 100% at 0 summed nodes to 10% at 5000 summed nodes, and continues decreasing for larger
+	// sums down to a minimum of 5%.
+	// It is overridden by profile level PercentageOfPlacementsToScore.
+	// This field is only available when the TopologyAwareWorkloadScheduling feature gate is enabled.
+	// +featureGate=TopologyAwareWorkloadScheduling
+	// +optional
+	PercentageOfPlacementsToScore *int32 `json:"percentageOfPlacementsToScore,omitempty"`
 
 	// PodInitialBackoffSeconds is the initial backoff for unschedulable pods.
 	// If specified, it must be greater than 0. If this value is null, the default value (1s)
@@ -153,6 +170,24 @@ type KubeSchedulerProfile struct {
 	// global PercentageOfNodesToScore will be used.
 	PercentageOfNodesToScore *int32 `json:"percentageOfNodesToScore,omitempty"`
 
+	// PercentageOfPlacementsToScore is the percentage of generated placements that the scheduler
+	// tries to find feasible for a PodGroup or CompositePodGroup before it stops searching and
+	// scores them. Valid values are from 0 to 100.
+	// The scheduler always tries to find at least one feasible placement.
+	// Example: if 500 placements are generated and the value is 30, the scheduler stops after
+	// finding 150 feasible placements.
+	// When the value is 0, the scheduler calculates an adaptive percentage based on the sum of node
+	// counts across all generated placements. If placements overlap, a node present in multiple
+	// placements is counted once per placement. The adaptive percentage decreases linearly from
+	// 100% at 0 summed nodes to 10% at 5000 summed nodes, and continues decreasing for larger
+	// sums down to a minimum of 5%.
+	// It overrides global PercentageOfPlacementsToScore. If empty, the global
+	// PercentageOfPlacementsToScore is used.
+	// This field is only available when the TopologyAwareWorkloadScheduling feature gate is enabled.
+	// +featureGate=TopologyAwareWorkloadScheduling
+	// +optional
+	PercentageOfPlacementsToScore *int32 `json:"percentageOfPlacementsToScore,omitempty"`
+
 	// Plugins specify the set of plugins that should be enabled or disabled.
 	// Enabled plugins are the ones that should be enabled in addition to the
 	// default plugins. Disabled plugins are any of the default plugins that
@@ -232,6 +267,19 @@ type Plugins struct {
 	// including `multiPoint.Disabled = '*'` and `multiPoint.Enabled = pluginA` will still register that specific
 	// plugin through MultiPoint. This follows the same behavior as all other extension point configurations.
 	MultiPoint PluginSet `json:"multiPoint,omitempty"`
+
+	// PlacementGenerate is a list of plugins that should be invoked during pod group scheduling cycle when determining placements for a pod group.
+	PlacementGenerate PluginSet `json:"placementGenerate,omitempty"`
+
+	// PlacementScore is a list of plugins that should be invoked during workload scheduling cycle when ranking pod group assignments.
+	PlacementScore PluginSet `json:"placementScore,omitempty"`
+
+	// PlacementFeasible is a list of plugins that should be invoked when evaluating if a placement is feasible for a pod group.
+	PlacementFeasible PluginSet `json:"placementFeasible,omitempty"`
+
+	// PodGroupPostFilter is a list of plugins that are invoked after the workload scheduling phase,
+	// but only when the PodGroup cannot be scheduled (equivalent to PostFilter for single pods).
+	PodGroupPostFilter PluginSet `json:"podGroupPostFilter,omitempty"`
 }
 
 // PluginSet specifies enabled and disabled plugins for an extension point.
@@ -250,11 +298,11 @@ type PluginSet struct {
 	Disabled []Plugin `json:"disabled,omitempty"`
 }
 
-// Plugin specifies a plugin name and its weight when applicable. Weight is used only for Score plugins.
+// Plugin specifies a plugin name and its weight when applicable. Weight is used only for Score and PlacementScore plugins.
 type Plugin struct {
 	// Name defines the name of plugin
 	Name string `json:"name"`
-	// Weight defines the weight of plugin, only used for Score plugins.
+	// Weight defines the weight of plugin, only used for Score and PlacementScore plugins.
 	Weight *int32 `json:"weight,omitempty"`
 }
 
@@ -401,7 +449,7 @@ type ExtenderTLSConfig struct {
 
 // DynamicResourcesArgs holds arguments used to configure the DynamicResources plugin.
 type DynamicResourcesArgs struct {
-	metav1.TypeMeta `json:",inline"`
+	metav1.TypeMeta `json:""`
 
 	// FilterTimeout limits the amount of time that the filter operation may
 	// take per node to search for devices that can be allocated to scheduler

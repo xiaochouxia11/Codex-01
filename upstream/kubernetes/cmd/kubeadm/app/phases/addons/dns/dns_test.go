@@ -512,7 +512,7 @@ func TestCreateCoreDNSAddon(t *testing.T) {
 				t.Errorf("unexpected ParseTemplate failure: %+v", err)
 			}
 
-			err = createCoreDNSAddon(nil, nil, configMapBytes, client)
+			err = createCoreDNSAddon(nil, nil, configMapBytes, client, strings.TrimLeft(kubeadmconstants.CoreDNSVersion, "v"))
 			if err != nil {
 				t.Fatalf("error creating the CoreDNS Addon: %v", err)
 			}
@@ -525,7 +525,7 @@ func TestCreateCoreDNSAddon(t *testing.T) {
 }
 
 func createClientAndCoreDNSManifest(t *testing.T, corefile, coreDNSVersion string) *clientsetfake.Clientset {
-	client := clientsetfake.NewClientset()
+	client := clientsetfake.NewSimpleClientset()
 	_, err := client.CoreV1().ConfigMaps(metav1.NamespaceSystem).Create(context.TODO(), &v1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      kubeadmconstants.CoreDNSConfigMap,
@@ -1608,7 +1608,7 @@ func TestGetCoreDNSInfo(t *testing.T) {
 				t.Errorf("GetCoreDNSInfo() error = %v, wantErr %v", err, tt.wantErr)
 				return
 			}
-			if !reflect.DeepEqual(normalizeConfigMap(got), tt.wantConfigMap) {
+			if !reflect.DeepEqual(got, tt.wantConfigMap) {
 				t.Errorf("GetCoreDNSInfo() got = %v, want %v", got, tt.wantConfigMap)
 			}
 			if got1 != tt.wantCorefile {
@@ -1621,23 +1621,12 @@ func TestGetCoreDNSInfo(t *testing.T) {
 	}
 }
 
-// normalizeConfigMap remove metadata (e.g., ManagedFields) so DeepEqual
-// assertions compare only the ConfigMap content returned by fake clients.
-func normalizeConfigMap(cm *v1.ConfigMap) *v1.ConfigMap {
-	if cm == nil {
-		return nil
-	}
-
-	clone := cm.DeepCopy()
-	clone.ManagedFields = nil
-	return clone
-}
-
 func TestIsCoreDNSConfigMapMigrationRequired(t *testing.T) {
 	tests := []struct {
 		name                           string
 		corefile                       string
 		currentInstalledCoreDNSVersion string
+		targetCoreDNSVersion           string // defaults to kubeadmconstants.CoreDNSVersion
 		want                           bool
 		wantErr                        bool
 	}{
@@ -1663,16 +1652,46 @@ func TestIsCoreDNSConfigMapMigrationRequired(t *testing.T) {
 			wantErr:                        false,
 		},
 		{
+			// corefile-migration cannot compute the changes, so the caller falls back to retaining the ConfigMap.
 			name:                           "currentInstalledCoreDNSVersion is not supported",
 			corefile:                       "",
 			currentInstalledCoreDNSVersion: "v0.11.1",
+			want:                           true,
+			wantErr:                        false,
+		},
+		{
+			name:                           "overridden target version is the same as the installed version",
+			corefile:                       "Corefile: fake",
+			currentInstalledCoreDNSVersion: "v1.8.0",
+			targetCoreDNSVersion:           "1.8.0",
 			want:                           false,
-			wantErr:                        true,
+			wantErr:                        false,
+		},
+		{
+			name:                           "overridden target version is known and differs from the constant",
+			corefile:                       "Corefile: fake",
+			currentInstalledCoreDNSVersion: "v1.2.0",
+			targetCoreDNSVersion:           "1.8.0",
+			want:                           true,
+			wantErr:                        false,
+		},
+		{
+			// A custom dns.imageTag unknown to corefile-migration must not fail the upgrade.
+			name:                           "overridden target version is unknown to corefile-migration",
+			corefile:                       "Corefile: fake",
+			currentInstalledCoreDNSVersion: "v1.8.0",
+			targetCoreDNSVersion:           "99.0.0-custom",
+			want:                           true,
+			wantErr:                        false,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := isCoreDNSConfigMapMigrationRequired(tt.corefile, tt.currentInstalledCoreDNSVersion)
+			target := tt.targetCoreDNSVersion
+			if target == "" {
+				target = strings.TrimPrefix(kubeadmconstants.CoreDNSVersion, "v")
+			}
+			got, err := isCoreDNSConfigMapMigrationRequired(tt.corefile, tt.currentInstalledCoreDNSVersion, target)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("isCoreDNSConfigMapMigrationRequired() error = %v, wantErr %v", err, tt.wantErr)
 				return
@@ -1690,8 +1709,8 @@ func newMockClientForTest(t *testing.T, replicas int32, deploymentSize int, imag
 	if image == "" {
 		image = "registry.k8s.io/coredns/coredns:" + kubeadmconstants.CoreDNSVersion
 	}
-	client := clientsetfake.NewClientset()
-	for i := 0; i < deploymentSize; i++ {
+	client := clientsetfake.NewSimpleClientset()
+	for i := range deploymentSize {
 		_, err := client.AppsV1().Deployments(metav1.NamespaceSystem).Create(context.TODO(), &apps.Deployment{
 			TypeMeta: metav1.TypeMeta{
 				Kind:       "Deployment",

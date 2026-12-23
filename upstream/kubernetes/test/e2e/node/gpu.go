@@ -38,7 +38,6 @@ import (
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 	e2eresource "k8s.io/kubernetes/test/e2e/framework/resource"
-	e2eskipper "k8s.io/kubernetes/test/e2e/framework/skipper"
 	e2etestfiles "k8s.io/kubernetes/test/e2e/framework/testfiles"
 	admissionapi "k8s.io/pod-security-admission/api"
 
@@ -50,20 +49,19 @@ import (
 // the CI job definitions to see how many GPU(s) are available in the environment
 // Currently the CI jobs have 2 nodes each with 4 Nvidia T4's across both GCE and AWS harness(es).
 
-var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Sanity test using nvidia-smi", func() {
+var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Sanity test using nvidia-smi", framework.WithProvider("aws", "gce"), func() {
 
 	f := framework.NewDefaultFramework("nvidia-gpu1")
 	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
 	var podClient *e2epod.PodClient
 
 	ginkgo.BeforeEach(func() {
-		e2eskipper.SkipUnlessProviderIs("aws", "gce")
 		podClient = e2epod.NewPodClient(f)
 	})
 
 	f.It("should run nvidia-smi and cuda-demo-suite", func(ctx context.Context) {
 		SetupEnvironmentAndSkipIfNeeded(ctx, f, f.ClientSet)
-		pod := testNvidiaCLIPod()
+		pod := testNvidiaCLIPod(gpuNodeArchitecture(ctx, f.ClientSet))
 
 		ginkgo.By("Creating a pod that runs nvidia-smi")
 		createAndValidatePod(ctx, f, podClient, pod)
@@ -79,14 +77,13 @@ var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Sanity tes
 	})
 })
 
-var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Test using a Pod", func() {
+var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Test using a Pod", framework.WithProvider("aws", "gce"), func() {
 
 	f := framework.NewDefaultFramework("nvidia-gpu2")
 	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
 	var podClient *e2epod.PodClient
 
 	ginkgo.BeforeEach(func() {
-		e2eskipper.SkipUnlessProviderIs("aws", "gce")
 		podClient = e2epod.NewPodClient(f)
 	})
 
@@ -110,14 +107,10 @@ var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Test using
 	})
 })
 
-var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Test using a Job", func() {
+var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Test using a Job", framework.WithProvider("aws", "gce"), func() {
 
 	f := framework.NewDefaultFramework("nvidia-gpu2")
 	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
-
-	ginkgo.BeforeEach(func() {
-		e2eskipper.SkipUnlessProviderIs("aws", "gce")
-	})
 
 	f.It("should run gpu based jobs", func(ctx context.Context) {
 		SetupEnvironmentAndSkipIfNeeded(ctx, f, f.ClientSet)
@@ -153,13 +146,19 @@ var _ = SIGDescribe(feature.GPUDevicePlugin, framework.WithSerial(), "Test using
 func createAndValidatePod(ctx context.Context, f *framework.Framework, podClient *e2epod.PodClient, pod *v1.Pod) {
 	pod = podClient.Create(ctx, pod)
 
-	ginkgo.By("Watching for error events or started pod")
-	ev, err := podClient.WaitForErrorEventOrSuccessWithTimeout(ctx, pod, framework.PodStartTimeout*6)
+	ginkgo.By("Waiting for pod to start or complete")
+	err := e2epod.WaitForPodCondition(ctx, f.ClientSet, f.Namespace.Name, pod.Name, "started or completed", framework.PodStartTimeout*6, func(p *v1.Pod) (bool, error) {
+		switch p.Status.Phase {
+		case v1.PodRunning, v1.PodSucceeded, v1.PodFailed:
+			return true, nil
+		default:
+			return false, nil
+		}
+	})
 	framework.ExpectNoError(err)
-	gomega.Expect(ev).To(gomega.BeNil())
 
 	ginkgo.By("Waiting for pod completion")
-	err = e2epod.WaitForPodNoLongerRunningInNamespace(ctx, f.ClientSet, pod.Name, f.Namespace.Name)
+	err = e2epod.WaitTimeoutForPodNoLongerRunningInNamespace(ctx, f.ClientSet, pod.Name, f.Namespace.Name, framework.PodStartTimeout*6)
 	framework.ExpectNoError(err)
 	pod, err = podClient.Get(ctx, pod.Name, metav1.GetOptions{})
 	framework.ExpectNoError(err)
@@ -168,7 +167,37 @@ func createAndValidatePod(ctx context.Context, f *framework.Framework, podClient
 	gomega.Expect(pod.Status.Phase).To(gomega.Equal(v1.PodSucceeded))
 }
 
-func testNvidiaCLIPod() *v1.Pod {
+const (
+	// The devel image is ~3.9GB with a ~2.5GB layer. Unpacking it can outlast
+	// containerd's image_pull_progress_timeout, which then cancels the pull and
+	// throws away the downloaded layers (containerd/containerd#13909), so it is
+	// only used where nvcc is needed to build cuda-samples.
+	cudaBaseImage  = "nvidia/cuda:12.5.0-base-ubuntu22.04"
+	cudaDevelImage = "nvidia/cuda:12.5.0-devel-ubuntu22.04"
+)
+
+// gpuNodeArchitecture returns the CPU architecture of a ready, schedulable
+// node with allocatable NVIDIA GPUs.
+func gpuNodeArchitecture(ctx context.Context, clientSet clientset.Interface) string {
+	nodes, err := e2enode.GetReadySchedulableNodes(ctx, clientSet)
+	framework.ExpectNoError(err)
+	for _, node := range nodes.Items {
+		if val, ok := node.Status.Allocatable[e2egpu.NVIDIAGPUResourceName]; ok && val.Value() > 0 {
+			return node.Status.NodeInfo.Architecture
+		}
+	}
+	framework.Failf("%d ready nodes do not have any allocatable Nvidia GPU(s)", len(nodes.Items))
+	return ""
+}
+
+func testNvidiaCLIPod(arch string) *v1.Pod {
+	// cuda-demo-suite binaries link cudart statically and libcuda comes from
+	// the driver, so the base image (which has the CUDA apt repo) is enough
+	// on amd64.
+	image := cudaDevelImage
+	if arch == "amd64" {
+		image = cudaBaseImage
+	}
 	podName := "gpu-cli-" + string(uuid.NewUUID())
 	pod := v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -176,21 +205,60 @@ func testNvidiaCLIPod() *v1.Pod {
 			Annotations: map[string]string{},
 		},
 		Spec: v1.PodSpec{
+			// The image and the in-container uname branch must agree.
+			NodeSelector: map[string]string{v1.LabelArchStable: arch},
 			Containers: []v1.Container{
 				{
 					Name:  "nvidia-smi",
-					Image: "nvidia/cuda:12.5.0-devel-ubuntu22.04",
+					Image: image,
 					Command: []string{
 						"bash",
 						"-c",
 						`
-nvidia-smi
-apt-get update -y && \
-	DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-unauthenticated cuda-demo-suite-12-5
-/usr/local/cuda/extras/demo_suite/deviceQuery
-/usr/local/cuda/extras/demo_suite/vectorAdd
-/usr/local/cuda/extras/demo_suite/bandwidthTest --device=all --csv
-/usr/local/cuda/extras/demo_suite/busGrind -a
+set -euo pipefail
+
+nvidia_smi_ready=false
+for i in $(seq 1 12); do
+	nvidia_smi_output="$(nvidia-smi 2>&1 || true)"
+	echo "${nvidia_smi_output}"
+	if [[ "${nvidia_smi_output}" == *"NVIDIA-SMI"* ]]; then
+		nvidia_smi_ready=true
+		break
+	fi
+	echo "nvidia-smi did not become ready yet (attempt ${i}/12), retrying in 10s"
+	sleep 10
+done
+if [[ "${nvidia_smi_ready}" != "true" ]]; then
+	echo "nvidia-smi never became ready"
+	exit 1
+fi
+
+apt-get update -y -o Acquire::Retries=5
+if [ "$(uname -m)" = "x86_64" ]; then
+	DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-unauthenticated -o Acquire::Retries=5 cuda-demo-suite-12-5
+	/usr/local/cuda/extras/demo_suite/deviceQuery
+	/usr/local/cuda/extras/demo_suite/vectorAdd
+	/usr/local/cuda/extras/demo_suite/bandwidthTest --device=all --csv
+	/usr/local/cuda/extras/demo_suite/busGrind -a
+else
+	# NVIDIA does not publish cuda-demo-suite-* for sbsa/arm64. Build the
+	# equivalents from the public NVIDIA/cuda-samples repo instead. busGrind
+	# is bundled only in cuda-demo-suite (not in cuda-samples), so it is
+	# skipped on non-x86_64.
+	#
+	# cuda-samples is pinned to v12.5 to match the CUDA 12.5 toolkit in the
+	# nvidia/cuda:12.5.0-devel-ubuntu22.04 image used on this branch and the
+	# cuda-demo-suite-12-5 apt package used on the x86_64 branch; NVIDIA
+	# tags cuda-samples 1:1 with a toolkit version (v12.5 -> CUDA 12.5,
+	# v13.x -> CUDA 13.x), and v13+ also switched the build system from
+	# make to CMake, so bumping requires updating the base image, apt
+	# package, git tag, and build commands together.
+	DEBIAN_FRONTEND=noninteractive apt-get install -y -o Acquire::Retries=5 git
+	git clone --depth 1 --branch v12.5 https://github.com/NVIDIA/cuda-samples.git /tmp/cuda-samples
+	(cd /tmp/cuda-samples/Samples/1_Utilities/deviceQuery  && make && ./deviceQuery)
+	(cd /tmp/cuda-samples/Samples/0_Introduction/vectorAdd && make && ./vectorAdd)
+	(cd /tmp/cuda-samples/Samples/1_Utilities/bandwidthTest && make && ./bandwidthTest)
+fi
 `,
 					},
 					Resources: v1.ResourceRequirements{

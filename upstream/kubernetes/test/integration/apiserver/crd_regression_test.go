@@ -22,8 +22,8 @@ import (
 	"testing"
 	"time"
 
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	"k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
+	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
+	"k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -126,7 +126,7 @@ func TestCRDExponentialRecursionBug(t *testing.T) {
 	// create a object with nested fields to trigger the bug
 	var m map[string]interface{}
 	m = instance.Object["spec"].(map[string]interface{})
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		m[fmt.Sprintf("field%d", i)] = map[string]interface{}{}
 		m = m[fmt.Sprintf("field%d", i)].(map[string]interface{})
 	}

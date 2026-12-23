@@ -20,10 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	goruntime "runtime"
 	"sort"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+	"weak"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -38,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	clientfeatures "k8s.io/client-go/features"
 	clientfeaturestesting "k8s.io/client-go/features/testing"
+	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/ktesting"
 	testingclock "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
@@ -52,6 +56,31 @@ type lwDoesNotSupportWatchListSemantics struct{ fakeListWatcher }
 func (lw *lwDoesNotSupportWatchListSemantics) IsWatchListSemanticsUnSupported() bool { return true }
 
 type lwNoWatchListSemanticsUnSupportedExposed struct{ fakeListWatcher }
+
+func TestWatchListStopsWatcherOnReplaceError(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	clientfeaturestesting.SetFeatureDuringTest(t, clientfeatures.WatchListClient, true)
+	w := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger, ChannelSize: 2})
+	w.Add(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", ResourceVersion: "1"}})
+	w.Action(watch.Bookmark, &v1.Pod{ObjectMeta: metav1.ObjectMeta{
+		ResourceVersion: "1",
+		Annotations:     map[string]string{metav1.InitialEventsAnnotationKey: "true"},
+	}})
+
+	store := NewStore(func(interface{}) (string, error) { return "", errors.New("store key unavailable") })
+	lw := &ListWatch{
+		WatchFunc: func(metav1.ListOptions) (watch.Interface, error) {
+			return w, nil
+		},
+		ListFunc: func(metav1.ListOptions) (runtime.Object, error) {
+			return nil, errors.New("fallback list failed")
+		},
+	}
+	r := NewReflectorWithOptions(lw, &v1.Pod{}, store, ReflectorOptions{})
+
+	require.Error(t, r.ListAndWatchWithContext(ctx))
+	require.True(t, w.IsStopped(), "watcher must be stopped after Replace fails")
+}
 
 func TestNewReflectorWithDisablementWatchList(t *testing.T) {
 	scenarios := []struct {
@@ -166,6 +195,68 @@ func TestInitialEventsEndBookmarkTicker(t *testing.T) {
 		target.Stop()
 		assertNoEvents(t, target.C())
 	})
+}
+
+func TestWatchListResourceVersion(t *testing.T) {
+	scenarios := []struct {
+		name                    string
+		watchEvents             []watch.Event
+		expectedResourceVersion string
+	}{
+		{
+			name:                    "empty resource version",
+			watchEvents:             []watch.Event{},
+			expectedResourceVersion: "",
+		},
+		{
+			name:                    "empty resource version without bookmark event",
+			watchEvents:             []watch.Event{{Type: watch.Added, Object: makePod("p1", "1")}},
+			expectedResourceVersion: "",
+		},
+		{
+			name: "non empty resource version with bookmark event and initial events annotation",
+			watchEvents: []watch.Event{
+				{Type: watch.Added, Object: makePod("p1", "1")},
+				{Type: watch.Bookmark, Object: &v1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						ResourceVersion: "2",
+						Annotations:     map[string]string{metav1.InitialEventsAnnotationKey: "true"},
+					},
+				}},
+			},
+			expectedResourceVersion: "2",
+		},
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario.name, func(t *testing.T) {
+			scenario := scenario
+			_, ctx := ktesting.NewTestContext(t)
+			clientfeaturestesting.SetFeatureDuringTest(t, clientfeatures.WatchListClient, true)
+
+			lw, s, r, ctx, cancel := testData(ctx)
+
+			go func() {
+				for _, e := range scenario.watchEvents {
+					lw.fakeWatcher.Action(e.Type, e.Object)
+				}
+				cancel(errors.New("done"))
+			}()
+
+			curRV := ""
+			trackRV := func(rv string, eventReceivedBesidesAdded bool) {
+				if eventReceivedBesidesAdded {
+					curRV = rv
+				}
+			}
+
+			_, err := handleListWatch(ctx, time.Now(), lw, s, r.expectedType, r.expectedGVK, r.name, r.typeDescription, trackRV, r.clock, nevererrc)
+			if err != nil && !errors.Is(err, errorStopRequested) {
+				t.Errorf("expected errorStopRequested, got %v", err)
+			}
+
+			require.Equal(t, scenario.expectedResourceVersion, curRV)
+		})
+	}
 }
 
 func TestWatchList(t *testing.T) {
@@ -530,14 +621,14 @@ func TestWatchList(t *testing.T) {
 	for _, s := range scenarios {
 		t.Run(s.name, func(t *testing.T) {
 			scenario := s // capture as local variable
-			_, ctx := ktesting.NewTestContext(t)
+			logger, ctx := ktesting.NewTestContext(t)
 			clientfeaturestesting.SetFeatureDuringTest(t, clientfeatures.WatchListClient, !scenario.disableUseWatchList)
 			listWatcher, store, reflector, ctx, cancel := testData(ctx)
 			go func() {
 				for i, e := range scenario.watchEvents {
 					listWatcher.fakeWatcher.Action(e.Type, e.Object)
 					if i+1 == scenario.stopAfterWatchEvents {
-						listWatcher.StopAndRecreateWatch()
+						listWatcher.StopAndRecreateWatch(logger)
 						continue
 					}
 					if i+1 == scenario.closeAfterWatchEvents {
@@ -629,14 +720,15 @@ func makePod(name, rv string) *v1.Pod {
 
 func testData(ctx context.Context) (*fakeListWatcher, Store, *Reflector, context.Context, func(error)) {
 	ctx, cancel := context.WithCancelCause(ctx)
+	logger := klog.FromContext(ctx)
 	s := NewStore(MetaNamespaceKeyFunc)
 	lw := &fakeListWatcher{
-		fakeWatcher: watch.NewFake(),
-		stop: func() {
+		fakeWatcher: watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger}),
+		stopFunc: func() {
 			cancel(errors.New("time to stop"))
 		},
 	}
-	r := NewReflector(lw, &v1.Pod{}, s, 0)
+	r := NewReflector(lw, &v1.Pod{}, s, 0) //nolint:logcheck // Intentionally testing old API here.
 
 	return lw, s, r, ctx, cancel
 }
@@ -648,7 +740,7 @@ type fakeListWatcher struct {
 	watchCounter            int
 	closeAfterWatchRequests int
 	closeAfterListRequests  int
-	stop                    func()
+	stopFunc                func()
 
 	requestOptions []metav1.ListOptions
 
@@ -660,7 +752,7 @@ func (lw *fakeListWatcher) List(options metav1.ListOptions) (runtime.Object, err
 	lw.listCounter++
 	lw.requestOptions = append(lw.requestOptions, options)
 	if lw.listCounter == lw.closeAfterListRequests {
-		lw.stop()
+		lw.stopFunc()
 	}
 	if lw.customListResponse != nil {
 		return lw.customListResponse, nil
@@ -672,7 +764,7 @@ func (lw *fakeListWatcher) Watch(options metav1.ListOptions) (watch.Interface, e
 	lw.watchCounter++
 	lw.requestOptions = append(lw.requestOptions, options)
 	if lw.watchCounter == lw.closeAfterWatchRequests {
-		lw.stop()
+		lw.stopFunc()
 	}
 	if lw.watchOptionsPredicate != nil {
 		if err := lw.watchOptionsPredicate(options); err != nil {
@@ -684,9 +776,74 @@ func (lw *fakeListWatcher) Watch(options metav1.ListOptions) (watch.Interface, e
 	return lw.fakeWatcher, nil
 }
 
-func (lw *fakeListWatcher) StopAndRecreateWatch() {
+func (lw *fakeListWatcher) StopAndRecreateWatch(logger klog.Logger) {
 	lw.lock.Lock()
 	defer lw.lock.Unlock()
 	lw.fakeWatcher.Stop()
-	lw.fakeWatcher = watch.NewFake()
+	lw.fakeWatcher = watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger})
+}
+
+func (lw *fakeListWatcher) Stop() {
+	lw.lock.Lock()
+	defer lw.lock.Unlock()
+	lw.fakeWatcher.Stop()
+}
+
+func (lw *fakeListWatcher) ResultChan() <-chan watch.Event {
+	lw.lock.Lock()
+	defer lw.lock.Unlock()
+	return lw.fakeWatcher.ResultChan()
+}
+
+// TestWatchListDoesNotRetainInitialWatcher checks that the watcher that served the
+// initial watch-list stream can be garbage collected once its watch has ended and the
+// reflector has restarted the watch, while ListAndWatchWithContext is still running.
+// A real watcher holds decode buffers sized for the largest object in the initial stream.
+func TestWatchListDoesNotRetainInitialWatcher(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logger, ctx := ktesting.NewTestContext(t)
+		clientfeaturestesting.SetFeatureDuringTest(t, clientfeatures.WatchListClient, true)
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		var initialRef weak.Pointer[watch.FakeWatcher]
+		replacementStarted := false
+
+		lw := &ListWatch{
+			WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+				if !ptr.Deref(options.SendInitialEvents, false) {
+					replacementStarted = true
+					return watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger}), nil
+				}
+				initial := watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger, ChannelSize: 1})
+				initial.Action(watch.Bookmark, &v1.Pod{ObjectMeta: metav1.ObjectMeta{
+					ResourceVersion: "1",
+					Annotations:     map[string]string{metav1.InitialEventsAnnotationKey: "true"},
+				}})
+				initialRef = weak.Make(initial)
+				return initial, nil
+			},
+		}
+		r := NewReflectorWithOptions(lw, &v1.Pod{}, NewStore(MetaNamespaceKeyFunc), ReflectorOptions{Logger: &logger})
+		returned := false
+		go func() {
+			if err := r.ListAndWatchWithContext(ctx); err != nil {
+				t.Errorf("ListAndWatch failed: %v", err)
+			}
+			returned = true
+		}()
+
+		// Wait until the reflector has consumed the initialization bookmark.
+		synctest.Wait()
+		// Advance virtual time so closing the stream does not cause a short-watch error.
+		time.Sleep(time.Second)
+		initialRef.Value().Stop()
+
+		// Wait until the reflector is blocked waiting for events from the replacement watch.
+		synctest.Wait()
+		require.True(t, replacementStarted, "the reflector must open a replacement watch")
+		goruntime.GC()
+		require.Nil(t, initialRef.Value(), "the initial watcher must be collectible")
+		require.False(t, returned, "ListAndWatch must still be running")
+	})
 }

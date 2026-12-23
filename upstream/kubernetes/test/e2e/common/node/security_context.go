@@ -34,6 +34,7 @@ import (
 	"k8s.io/kubernetes/test/e2e/feature"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2emetrics "k8s.io/kubernetes/test/e2e/framework/metrics"
+	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 	e2epodoutput "k8s.io/kubernetes/test/e2e/framework/pod/output"
 	e2eskipper "k8s.io/kubernetes/test/e2e/framework/skipper"
@@ -88,7 +89,7 @@ var _ = SIGDescribe("Security Context", func() {
 			}
 		}
 
-		f.It("must create the user namespace if set to false [LinuxOnly]", feature.UserNamespacesSupport, framework.WithFeatureGate(features.UserNamespacesSupport), func(ctx context.Context) {
+		f.It("must create the user namespace if set to false [LinuxOnly]", feature.UserNamespacesSupport, func(ctx context.Context) {
 			// with hostUsers=false the pod must use a new user namespace
 			podClient := e2epod.PodClientNS(f, f.Namespace.Name)
 
@@ -112,9 +113,9 @@ var _ = SIGDescribe("Security Context", func() {
 			}
 
 			logs1, err := getLogs(createdPod1)
-			framework.ExpectNoError(err)
+			framework.ExpectNoError(err, "get logs of Pod %q for the security context test", createdPod1.Name)
 			logs2, err := getLogs(createdPod2)
-			framework.ExpectNoError(err)
+			framework.ExpectNoError(err, "get logs of Pod %q for the security context test", createdPod2.Name)
 
 			// 65536 is the size used for a user namespace.  Verify that the value is present
 			// in the /proc/self/uid_map file.
@@ -126,82 +127,7 @@ var _ = SIGDescribe("Security Context", func() {
 			}
 		})
 
-		f.It("must create a user namespace and use host network when hostUsers is false and hostNetwork is true [LinuxOnly]", feature.UserNamespacesHostNetworkSupport, framework.WithFeatureGate(features.UserNamespacesHostNetworkSupport),
-			feature.UserNamespacesSupport, framework.WithFeatureGate(features.UserNamespacesSupport), func(ctx context.Context) {
-				// with hostUsers=false the pod must use a new user namespace.
-				// with hostNetwork=true the pod must use the host network namespace.
-				podClient := e2epod.PodClientNS(f, f.Namespace.Name)
-
-				// Schedule pods on the same node to ensure they share the same host network namespace.
-				targetNode, err := findLinuxNode(ctx, f)
-				framework.ExpectNoError(err, "Error finding Linux node")
-
-				makePodForHostNetTest := func(nodeName string) *v1.Pod {
-					return &v1.Pod{
-						ObjectMeta: metav1.ObjectMeta{
-							Name: "userns-hostnet-" + string(uuid.NewUUID()),
-						},
-						Spec: v1.PodSpec{
-							NodeName: nodeName,
-							Containers: []v1.Container{
-								{
-									Name:    containerName,
-									Image:   imageutils.GetE2EImage(imageutils.BusyBox),
-									Command: []string{"sh", "-c", "cat /proc/self/uid_map && readlink /proc/self/ns/net"},
-								},
-							},
-							RestartPolicy: v1.RestartPolicyNever,
-							HostUsers:     ptr.To(false),
-							HostNetwork:   true,
-						},
-					}
-				}
-
-				createdPod1 := podClient.Create(ctx, makePodForHostNetTest(targetNode.Name))
-				createdPod2 := podClient.Create(ctx, makePodForHostNetTest(targetNode.Name))
-				ginkgo.DeferCleanup(func(ctx context.Context) {
-					ginkgo.By("delete the pods")
-					podClient.DeleteSync(ctx, createdPod1.Name, metav1.DeleteOptions{}, f.Timeouts.PodDelete)
-					podClient.DeleteSync(ctx, createdPod2.Name, metav1.DeleteOptions{}, f.Timeouts.PodDelete)
-				})
-				getLogs := func(pod *v1.Pod) (string, string, error) {
-					err := e2epod.WaitForPodSuccessInNamespaceTimeout(ctx, f.ClientSet, pod.Name, f.Namespace.Name, f.Timeouts.PodStart)
-					if err != nil {
-						return "", "", err
-					}
-					podStatus, err := podClient.Get(ctx, pod.Name, metav1.GetOptions{})
-					if err != nil {
-						return "", "", err
-					}
-					logs, err := e2epod.GetPodLogs(ctx, f.ClientSet, f.Namespace.Name, podStatus.Name, containerName)
-					if err != nil {
-						return "", "", err
-					}
-					parts := strings.Split(strings.TrimSpace(logs), "\n")
-					if len(parts) != 2 {
-						return "", "", fmt.Errorf("expected 2 lines of logs, got %d: %q", len(parts), logs)
-					}
-					return parts[0], parts[1], nil
-				}
-
-				uidMap1, netNs1, err := getLogs(createdPod1)
-				framework.ExpectNoError(err)
-				uidMap2, netNs2, err := getLogs(createdPod2)
-				framework.ExpectNoError(err)
-
-				// 65536 is the size used for a user namespace.  Verify that the value is present
-				// in the /proc/self/uid_map file.
-				gomega.Expect(uidMap1).To(gomega.ContainSubstring("65536"), "user namespace not created for pod1")
-				gomega.Expect(uidMap2).To(gomega.ContainSubstring("65536"), "user namespace not created for pod2")
-
-				// Check they are in different user namespaces.
-				gomega.Expect(uidMap1).NotTo(gomega.Equal(uidMap2), "two different pods are running with the same user namespace configuration")
-
-				// Check they are in the same network namespace (the host's one).
-				gomega.Expect(netNs1).To(gomega.Equal(netNs2), "two different pods with hostNetwork=true should be in the same network namespace, but they are not. NetNS1: %s, NetNS2: %s", netNs1, netNs2)
-			})
-
-		f.It("must create the user namespace in the configured hostUID/hostGID range [LinuxOnly]", feature.UserNamespacesSupport, framework.WithFeatureGate(features.UserNamespacesSupport), func(ctx context.Context) {
+		f.It("must create the user namespace in the configured hostUID/hostGID range [LinuxOnly]", feature.UserNamespacesSupport, func(ctx context.Context) {
 			// We need to check with the binary "getsubuids" the mappings for the kubelet.
 			// If something is not present, we skip the test as the node wasn't configured to run this test.
 			id, length, err := kubeletUsernsMappings(getsubuidsBinary)
@@ -209,7 +135,7 @@ var _ = SIGDescribe("Security Context", func() {
 				e2eskipper.Skipf("node is not setup for userns with kubelet mappings: %v", err)
 			}
 
-			for i := 0; i < 4; i++ {
+			for range 4 {
 				// makePod(false) creates the pod with user namespace
 				podClient := e2epod.PodClientNS(f, f.Namespace.Name)
 				createdPod := podClient.Create(ctx, makePod(false))
@@ -230,7 +156,7 @@ var _ = SIGDescribe("Security Context", func() {
 				}
 
 				logs, err := getLogs(createdPod)
-				framework.ExpectNoError(err)
+				framework.ExpectNoError(err, "get logs of Pod %q for the security context test", createdPod.Name)
 
 				// The hostUID is the second field in the /proc/self/uid_map file.
 				hostMap := strings.Fields(logs)
@@ -269,7 +195,7 @@ var _ = SIGDescribe("Security Context", func() {
 			}
 		})
 
-		f.It("must not create the user namespace if set to true [LinuxOnly]", feature.UserNamespacesSupport, framework.WithFeatureGate(features.UserNamespacesSupport), func(ctx context.Context) {
+		f.It("must not create the user namespace if set to true [LinuxOnly]", feature.UserNamespacesSupport, func(ctx context.Context) {
 			// with hostUsers=true the pod must use the host user namespace
 			pod := makePod(true)
 			// When running in the host's user namespace, the /proc/self/uid_map file content looks like:
@@ -280,7 +206,7 @@ var _ = SIGDescribe("Security Context", func() {
 			})
 		})
 
-		f.It("should mount all volumes with proper permissions with hostUsers=false [LinuxOnly]", feature.UserNamespacesSupport, framework.WithFeatureGate(features.UserNamespacesSupport), func(ctx context.Context) {
+		f.It("should mount all volumes with proper permissions with hostUsers=false [LinuxOnly]", feature.UserNamespacesSupport, func(ctx context.Context) {
 			// Create configmap.
 			name := "userns-volumes-test-" + string(uuid.NewUUID())
 			configMap := newConfigMap(f, name)
@@ -402,7 +328,7 @@ var _ = SIGDescribe("Security Context", func() {
 			})
 		})
 
-		f.It("should set FSGroup to user inside the container with hostUsers=false [LinuxOnly]", feature.UserNamespacesSupport, framework.WithFeatureGate(features.UserNamespacesSupport), func(ctx context.Context) {
+		f.It("should set FSGroup to user inside the container with hostUsers=false [LinuxOnly]", feature.UserNamespacesSupport, func(ctx context.Context) {
 			// Create configmap.
 			name := "userns-volumes-test-" + string(uuid.NewUUID())
 			configMap := newConfigMap(f, name)
@@ -461,7 +387,7 @@ var _ = SIGDescribe("Security Context", func() {
 				strings.Repeat(fmt.Sprintf("=%v\n", fsGroup), len(configMap.Data)),
 			})
 		})
-		f.It("metrics should report count of started and failed user namespaced pods [LinuxOnly]", feature.UserNamespacesSupport, framework.WithFeatureGate(features.UserNamespacesSupport), func(ctx context.Context) {
+		f.It("metrics should report count of started and failed user namespaced pods [LinuxOnly]", feature.UserNamespacesSupport, func(ctx context.Context) {
 			targetNode, err := findLinuxNode(ctx, f)
 			framework.ExpectNoError(err, "Error finding Linux node")
 			framework.Logf("Using node: %v", targetNode.Name)
@@ -479,7 +405,7 @@ var _ = SIGDescribe("Security Context", func() {
 
 			createdPod = e2epod.NewPodClient(f).Create(ctx, createdPod)
 			ev, err := e2epod.NewPodClient(f).WaitForErrorEventOrSuccess(ctx, createdPod)
-			framework.ExpectNoError(err)
+			framework.ExpectNoError(err, "observe an error event or successful completion for Pod %q", createdPod.Name)
 			gomega.Expect(ev).NotTo(gomega.BeNil())
 			gomega.Expect(ev.Reason).To(gomega.Equal(events.FailedToCreateContainer))
 
@@ -549,7 +475,7 @@ var _ = SIGDescribe("Security Context", func() {
 		})
 	})
 
-	ginkgo.Context("When creating a container with runAsNonRoot", func() {
+	f.Context("When creating a container with runAsNonRoot", f.WithNodeConformance(), func() {
 		rootImage := imageutils.GetE2EImage(imageutils.BusyBox)
 		nonRootImage := imageutils.GetE2EImage(imageutils.NonRoot)
 		makeNonRootPod := func(podName, image string, userid *int64) *v1.Pod {
@@ -582,7 +508,7 @@ var _ = SIGDescribe("Security Context", func() {
 			podClient.Create(ctx, pod)
 
 			podClient.WaitForSuccess(ctx, name, framework.PodStartTimeout)
-			framework.ExpectNoError(podClient.MatchContainerOutput(ctx, name, name, "1000"))
+			framework.ExpectNoError(podClient.MatchContainerOutput(ctx, name, name, "1000"), "verify container %q in Pod %q outputs %q", name, name, "1000")
 		})
 		ginkgo.It("should not run with an explicit root user ID [LinuxOnly]", func(ctx context.Context) {
 			// creates a pod with RunAsUser, which is not supported on Windows.
@@ -592,17 +518,23 @@ var _ = SIGDescribe("Security Context", func() {
 			pod = podClient.Create(ctx, pod)
 
 			ev, err := podClient.WaitForErrorEventOrSuccess(ctx, pod)
-			framework.ExpectNoError(err)
+			framework.ExpectNoError(err, "observe an error event or successful completion for Pod %q", pod.Name)
 			gomega.Expect(ev).NotTo(gomega.BeNil())
 			gomega.Expect(ev.Reason).To(gomega.Equal(events.FailedToCreateContainer))
 		})
 		ginkgo.It("should run with an image specified user ID", func(ctx context.Context) {
 			name := "implicit-nonroot-uid"
 			pod := makeNonRootPod(name, nonRootImage, nil)
+			expectedUser := "1234"
+			if framework.NodeOSDistroIs("windows") {
+				// The Windows nonroot image runs as ContainerUser.
+				pod.Spec.Containers[0].Command = []string{"cmd", "/S", "/C", "echo %username%"}
+				expectedUser = "ContainerUser"
+			}
 			podClient.Create(ctx, pod)
 
 			podClient.WaitForSuccess(ctx, name, framework.PodStartTimeout)
-			framework.ExpectNoError(podClient.MatchContainerOutput(ctx, name, name, "1234"))
+			framework.ExpectNoError(podClient.MatchContainerOutput(ctx, name, name, expectedUser), "verify container %q in Pod %q outputs %q", name, name, expectedUser)
 		})
 		ginkgo.It("should not run without a specified user ID", func(ctx context.Context) {
 			name := "implicit-root-uid"
@@ -610,7 +542,7 @@ var _ = SIGDescribe("Security Context", func() {
 			pod = podClient.Create(ctx, pod)
 
 			ev, err := podClient.WaitForErrorEventOrSuccess(ctx, pod)
-			framework.ExpectNoError(err)
+			framework.ExpectNoError(err, "observe an error event or successful completion for Pod %q", pod.Name)
 			gomega.Expect(ev).NotTo(gomega.BeNil())
 			gomega.Expect(ev.Reason).To(gomega.Equal(events.FailedToCreateContainer))
 		})
@@ -741,6 +673,70 @@ var _ = SIGDescribe("Security Context", func() {
 		})
 	})
 
+	ginkgo.Context("When creating a container with HostCgroupNamespace", framework.WithFeatureGate(features.CgroupNamespacesSupport), func() {
+		var nodeName string
+		ginkgo.BeforeEach(func(ctx context.Context) {
+			e2eskipper.SkipIfNodeOSDistroIs("windows")
+			nodes, err := e2enode.GetReadySchedulableNodes(ctx, f.ClientSet)
+			framework.ExpectNoError(err)
+			for _, node := range nodes.Items {
+				for _, h := range node.Status.RuntimeHandlers {
+					// Pods without runtimeClassName use the default handler ("").
+					if h.Name == "" && h.Features != nil && ptr.Deref(h.Features.CgroupNamespaces, false) {
+						nodeName = node.Name
+						return
+					}
+				}
+			}
+			e2eskipper.Skipf("no node has a runtime that supports cgroup namespaces")
+		})
+
+		// readSelfCgroup returns the cgroup path in /proc/self/cgroup, as seen from the container.
+		readSelfCgroup := func(ctx context.Context, privileged, hostCgroupNamespace bool) string {
+			podName := "cgroupns-" + string(uuid.NewUUID())
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: podName,
+				},
+				Spec: v1.PodSpec{
+					RestartPolicy: v1.RestartPolicyNever,
+					Containers: []v1.Container{
+						{
+							Name:                podName,
+							Image:               imageutils.GetE2EImage(imageutils.BusyBox),
+							Command:             []string{"cat", "/proc/self/cgroup"},
+							HostCgroupNamespace: &hostCgroupNamespace,
+							SecurityContext: &v1.SecurityContext{
+								Privileged: &privileged,
+							},
+						},
+					},
+				},
+			}
+			e2epod.SetNodeSelection(&pod.Spec, e2epod.NodeSelection{Name: nodeName})
+			podClient.Create(ctx, pod)
+			podClient.WaitForSuccess(ctx, podName, framework.PodStartTimeout)
+			logs, err := e2epod.GetPodLogs(ctx, f.ClientSet, f.Namespace.Name, podName, podName)
+			framework.ExpectNoError(err, "GetPodLogs for pod %q", podName)
+			framework.Logf("Got logs for pod %q: %q", podName, logs)
+			cgroupPath, ok := strings.CutPrefix(strings.TrimSpace(logs), "0::")
+			if !ok || strings.Contains(cgroupPath, "\n") {
+				e2eskipper.Skipf("cgroup v2 is required, got /proc/self/cgroup: %q", logs)
+			}
+			return cgroupPath
+		}
+
+		for _, privileged := range []bool{false, true} {
+			f.It(fmt.Sprintf("should unshare the cgroup namespace if set to false (privileged=%v) [LinuxOnly]", privileged), func(ctx context.Context) {
+				gomega.Expect(readSelfCgroup(ctx, privileged, false)).To(gomega.Equal("/"))
+			})
+
+			f.It(fmt.Sprintf("should use the host cgroup namespace if set to true (privileged=%v) [LinuxOnly]", privileged), func(ctx context.Context) {
+				gomega.Expect(readSelfCgroup(ctx, privileged, true)).NotTo(gomega.Equal("/"))
+			})
+		}
+	})
+
 	ginkgo.Context("when creating containers with AllowPrivilegeEscalation", func() {
 		makeAllowPrivilegeEscalationPod := func(podName string, allowPrivilegeEscalation *bool, uid int64) *v1.Pod {
 			return &v1.Pod{
@@ -864,6 +860,18 @@ var _ = SIGDescribe("Security Context", func() {
 				},
 			}
 		}
+		nodeSupportsSupplementalGroupsPolicy := func(ctx context.Context, f *framework.Framework, nodeName string) bool {
+			node, err := f.ClientSet.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+			framework.ExpectNoError(err, "get Node %q", nodeName)
+			gomega.Expect(node).NotTo(gomega.BeNil())
+			if node.Status.Features != nil {
+				supportsSupplementalGroupsPolicy := node.Status.Features.SupplementalGroupsPolicy
+				if supportsSupplementalGroupsPolicy != nil && *supportsSupplementalGroupsPolicy {
+					return true
+				}
+			}
+			return false
+		}
 		waitForContainerUser := func(ctx context.Context, f *framework.Framework, podName string, containerName string, expectedContainerUser *v1.ContainerUser) error {
 			return framework.Gomega().Eventually(ctx,
 				framework.RetryNotFound(framework.GetObject(f.ClientSet.CoreV1().Pods(f.Namespace.Name).Get, podName, metav1.GetOptions{}))).
@@ -900,9 +908,9 @@ var _ = SIGDescribe("Security Context", func() {
 			}
 
 			if featureSupportedOnNode {
-				framework.ExpectNoError(waitForContainerUser(ctx, f, podName, containerName, expectedContainerUser))
+				framework.ExpectNoError(waitForContainerUser(ctx, f, podName, containerName, expectedContainerUser), "wait for container %q in Pod %q to report expected user %v", containerName, podName, expectedContainerUser)
 			}
-			framework.ExpectNoError(waitForPodLogs(ctx, f, podName, containerName, expectedOutput+"\n"))
+			framework.ExpectNoError(waitForPodLogs(ctx, f, podName, containerName, expectedOutput+"\n"), "wait for container %q in Pod %q to log %q", containerName, podName, expectedOutput+"\n")
 
 			stdout := e2epod.ExecCommandInContainer(f, podName, containerName, "id", "-G")
 			gomega.Expect(stdout).To(gomega.Equal(expectedOutput))
@@ -918,9 +926,9 @@ var _ = SIGDescribe("Security Context", func() {
 			}
 
 			if featureSupportedOnNode {
-				framework.ExpectNoError(waitForContainerUser(ctx, f, podName, containerName, expectedContainerUser))
+				framework.ExpectNoError(waitForContainerUser(ctx, f, podName, containerName, expectedContainerUser), "wait for container %q in Pod %q to report expected user %v", containerName, podName, expectedContainerUser)
 			}
-			framework.ExpectNoError(waitForPodLogs(ctx, f, podName, containerName, expectedOutput+"\n"))
+			framework.ExpectNoError(waitForPodLogs(ctx, f, podName, containerName, expectedOutput+"\n"), "wait for container %q in Pod %q to log %q", containerName, podName, expectedOutput+"\n")
 
 			stdout := e2epod.ExecCommandInContainer(f, podName, containerName, "id", "-G")
 			gomega.Expect(stdout).To(gomega.Equal(expectedOutput))
@@ -933,6 +941,9 @@ var _ = SIGDescribe("Security Context", func() {
 					ginkgo.By("creating a pod", func() {
 						pod = e2epod.NewPodClient(f).CreateSync(ctx, mkPod(ptr.To(v1.SupplementalGroupsPolicyMerge)))
 					})
+					if !nodeSupportsSupplementalGroupsPolicy(ctx, f, pod.Spec.NodeName) {
+						e2eskipper.Skipf("scheduled node does not support SupplementalGroupsPolicy")
+					}
 				})
 				ginkgo.It("it should add SupplementalGroups to them [LinuxOnly]", func(ctx context.Context) {
 					expectMergePolicyInEffect(ctx, f, pod.Name, pod.Spec.Containers[0].Name, true)
@@ -946,6 +957,9 @@ var _ = SIGDescribe("Security Context", func() {
 					ginkgo.By("creating a pod", func() {
 						pod = e2epod.NewPodClient(f).CreateSync(ctx, mkPod(nil))
 					})
+					if !nodeSupportsSupplementalGroupsPolicy(ctx, f, pod.Spec.NodeName) {
+						e2eskipper.Skipf("scheduled node does not support SupplementalGroupsPolicy")
+					}
 				})
 				ginkgo.It("it should add SupplementalGroups to them [LinuxOnly]", func(ctx context.Context) {
 					expectMergePolicyInEffect(ctx, f, pod.Name, pod.Spec.Containers[0].Name, true)
@@ -957,8 +971,15 @@ var _ = SIGDescribe("Security Context", func() {
 				var pod *v1.Pod
 				ginkgo.BeforeEach(func(ctx context.Context) {
 					ginkgo.By("creating a pod", func() {
-						pod = e2epod.NewPodClient(f).CreateSync(ctx, mkPod(ptr.To(v1.SupplementalGroupsPolicyStrict)))
+						pod = e2epod.NewPodClient(f).Create(ctx, mkPod(ptr.To(v1.SupplementalGroupsPolicyStrict)))
+						framework.ExpectNoError(e2epod.WaitForPodScheduled(ctx, f.ClientSet, pod.Namespace, pod.Name), "wait for Pod %q in namespace %q to be scheduled", pod.Name, pod.Namespace)
+						var err error
+						pod, err = e2epod.NewPodClient(f).Get(ctx, pod.Name, metav1.GetOptions{})
+						framework.ExpectNoError(err, "get Pod in namespace %q", f.Namespace.Name)
 					})
+					if !nodeSupportsSupplementalGroupsPolicy(ctx, f, pod.Spec.NodeName) {
+						e2eskipper.Skipf("scheduled node does not support SupplementalGroupsPolicy")
+					}
 				})
 				ginkgo.It("it should NOT add SupplementalGroups to them [LinuxOnly]", func(ctx context.Context) {
 					expectStrictPolicyInEffect(ctx, f, pod.Name, pod.Spec.Containers[0].Name, true)
@@ -976,32 +997,30 @@ var _ = SIGDescribe("User Namespaces for Restricted Pod Security Standards [Linu
 	f := framework.NewDefaultFramework("user-namespaces-pss-test")
 	f.NamespacePodSecurityLevel = admissionapi.LevelRestricted
 
-	ginkgo.Context("with UserNamespacesSupport enabled", func() {
-		f.It("should allow pod", feature.UserNamespacesSupport, framework.WithFeatureGate(features.UserNamespacesSupport), func(ctx context.Context) {
-			name := "pod-user-namespaces-pss-" + string(uuid.NewUUID())
-			pod := &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: name},
-				Spec: v1.PodSpec{
-					RestartPolicy:   v1.RestartPolicyNever,
-					HostUsers:       ptr.To(false),
-					SecurityContext: &v1.PodSecurityContext{},
-					Containers: []v1.Container{
-						{
-							Name:    name,
-							Image:   imageutils.GetE2EImage(imageutils.BusyBox),
-							Command: []string{"whoami"},
-							SecurityContext: &v1.SecurityContext{
-								AllowPrivilegeEscalation: ptr.To(false),
-								Capabilities:             &v1.Capabilities{Drop: []v1.Capability{"ALL"}},
-								SeccompProfile:           &v1.SeccompProfile{Type: v1.SeccompProfileTypeRuntimeDefault},
-							},
+	f.It("should allow userns pod", feature.UserNamespacesSupport, func(ctx context.Context) {
+		name := "pod-user-namespaces-pss-" + string(uuid.NewUUID())
+		pod := &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: v1.PodSpec{
+				RestartPolicy:   v1.RestartPolicyNever,
+				HostUsers:       ptr.To(false),
+				SecurityContext: &v1.PodSecurityContext{},
+				Containers: []v1.Container{
+					{
+						Name:    name,
+						Image:   imageutils.GetE2EImage(imageutils.BusyBox),
+						Command: []string{"whoami"},
+						SecurityContext: &v1.SecurityContext{
+							AllowPrivilegeEscalation: ptr.To(false),
+							Capabilities:             &v1.Capabilities{Drop: []v1.Capability{"ALL"}},
+							SeccompProfile:           &v1.SeccompProfile{Type: v1.SeccompProfileTypeRuntimeDefault},
 						},
 					},
 				},
-			}
+			},
+		}
 
-			e2epodoutput.TestContainerOutput(ctx, f, "RunAsUser-RunAsNonRoot", pod, 0, []string{"root"})
-		})
+		e2epodoutput.TestContainerOutput(ctx, f, "RunAsUser-RunAsNonRoot", pod, 0, []string{"root"})
 	})
 })
 

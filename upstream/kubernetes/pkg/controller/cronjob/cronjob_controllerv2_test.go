@@ -29,19 +29,20 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
+	metricstestutil "k8s.io/component-base/metrics/testutil"
 	"k8s.io/klog/v2/ktesting"
 	"k8s.io/utils/ptr"
 
 	_ "k8s.io/kubernetes/pkg/apis/batch/install"
 	_ "k8s.io/kubernetes/pkg/apis/core/install"
 	"k8s.io/kubernetes/pkg/controller"
+	"k8s.io/kubernetes/pkg/controller/cronjob/metrics"
 )
 
 var (
@@ -1247,8 +1248,6 @@ func TestControllerV2SyncCronJob(t *testing.T) {
 		},
 	}
 	for name, tc := range testCases {
-		name := name
-		tc := tc
 
 		t.Run(name, func(t *testing.T) {
 			cj := cronJob()
@@ -1670,107 +1669,6 @@ func TestControllerV2UpdateCronJob(t *testing.T) {
 	}
 }
 
-func TestControllerV2GetJobsToBeReconciled(t *testing.T) {
-	trueRef := true
-	tests := []struct {
-		name     string
-		cronJob  *batchv1.CronJob
-		jobs     []runtime.Object
-		expected []*batchv1.Job
-	}{
-		{
-			name:    "test getting jobs in namespace without controller reference",
-			cronJob: &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Namespace: "foo-ns", Name: "fooer"}},
-			jobs: []runtime.Object{
-				&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "foo-ns"}},
-				&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "foo1", Namespace: "foo-ns"}},
-				&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "foo2", Namespace: "foo-ns"}},
-			},
-			expected: []*batchv1.Job{},
-		},
-		{
-			name:    "test getting jobs in namespace with a controller reference",
-			cronJob: &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Namespace: "foo-ns", Name: "fooer"}},
-			jobs: []runtime.Object{
-				&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "foo-ns"}},
-				&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "foo1", Namespace: "foo-ns",
-					OwnerReferences: []metav1.OwnerReference{{Name: "fooer", Controller: &trueRef}}}},
-				&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "foo2", Namespace: "foo-ns"}},
-			},
-			expected: []*batchv1.Job{
-				{ObjectMeta: metav1.ObjectMeta{Name: "foo1", Namespace: "foo-ns",
-					OwnerReferences: []metav1.OwnerReference{{Name: "fooer", Controller: &trueRef}}}},
-			},
-		},
-		{
-			name:    "test getting jobs in other namespaces",
-			cronJob: &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Namespace: "foo-ns", Name: "fooer"}},
-			jobs: []runtime.Object{
-				&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "bar-ns"}},
-				&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "foo1", Namespace: "bar-ns"}},
-				&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "foo2", Namespace: "bar-ns"}},
-			},
-			expected: []*batchv1.Job{},
-		},
-		{
-			name: "test getting jobs whose labels do not match job template",
-			cronJob: &batchv1.CronJob{
-				ObjectMeta: metav1.ObjectMeta{Namespace: "foo-ns", Name: "fooer"},
-				Spec: batchv1.CronJobSpec{JobTemplate: batchv1.JobTemplateSpec{
-					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"key": "value"}},
-				}},
-			},
-			jobs: []runtime.Object{
-				&batchv1.Job{ObjectMeta: metav1.ObjectMeta{
-					Namespace:       "foo-ns",
-					Name:            "foo-fooer-owner-ref",
-					Labels:          map[string]string{"key": "different-value"},
-					OwnerReferences: []metav1.OwnerReference{{Name: "fooer", Controller: &trueRef}}},
-				},
-				&batchv1.Job{ObjectMeta: metav1.ObjectMeta{
-					Namespace:       "foo-ns",
-					Name:            "foo-other-owner-ref",
-					Labels:          map[string]string{"key": "different-value"},
-					OwnerReferences: []metav1.OwnerReference{{Name: "another-cronjob", Controller: &trueRef}}},
-				},
-			},
-			expected: []*batchv1.Job{{
-				ObjectMeta: metav1.ObjectMeta{
-					Namespace:       "foo-ns",
-					Name:            "foo-fooer-owner-ref",
-					Labels:          map[string]string{"key": "different-value"},
-					OwnerReferences: []metav1.OwnerReference{{Name: "fooer", Controller: &trueRef}}},
-			}},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, ctx := ktesting.NewTestContext(t)
-			ctx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			kubeClient := fake.NewSimpleClientset()
-			sharedInformers := informers.NewSharedInformerFactory(kubeClient, controller.NoResyncPeriodFunc())
-			for _, job := range tt.jobs {
-				sharedInformers.Batch().V1().Jobs().Informer().GetIndexer().Add(job)
-			}
-			jm, err := NewControllerV2(ctx, sharedInformers.Batch().V1().Jobs(), sharedInformers.Batch().V1().CronJobs(), kubeClient)
-			if err != nil {
-				t.Errorf("unexpected error %v", err)
-				return
-			}
-
-			actual, err := jm.getJobsToBeReconciled(tt.cronJob)
-			if err != nil {
-				t.Errorf("unexpected error %v", err)
-				return
-			}
-			if !reflect.DeepEqual(actual, tt.expected) {
-				t.Errorf("\nExpected %#v,\nbut got %#v", tt.expected, actual)
-			}
-		})
-	}
-}
-
 func TestControllerV2CleanupFinishedJobs(t *testing.T) {
 	tests := []struct {
 		name                string
@@ -1940,6 +1838,13 @@ func TestControllerV2JobAlreadyExistsButNotInActiveStatus(t *testing.T) {
 	if !reflect.DeepEqual(cronJobControl.Updates[0].Status.Active[0], *expectedActiveRef) {
 		t.Errorf("Unexpected job reference in cronjob active list, got: %v, expected: %v", cronJobControl.Updates[0].Status.Active[0], expectedActiveRef)
 	}
+
+	if len(jobControl.GetJobNamespace) != 1 {
+		t.Fatalf("Unexpected get job count, got: %d, expected 1", len(jobControl.GetJobNamespace))
+	}
+	if jobControl.GetJobNamespace[0] != cj.Namespace {
+		t.Fatalf("Unexpected job's namespace, got: %s, expected %s", jobControl.GetJobNamespace[0], cj.Namespace)
+	}
 }
 
 // TestControllerV2JobAlreadyExistsButDifferentOwnner validates that an already created job
@@ -1985,5 +1890,169 @@ func TestControllerV2JobAlreadyExistsButDifferentOwner(t *testing.T) {
 
 	if len(cronJobControl.Updates) != 0 {
 		t.Fatalf("Unexpected updates to cronjob, got: %d, expected 0", len(cronJobControl.Updates))
+	}
+
+	if len(jobControl.GetJobNamespace) != 1 {
+		t.Fatalf("Unexpected get job count, got: %d, expected 1", len(jobControl.GetJobNamespace))
+	}
+	if jobControl.GetJobNamespace[0] != cj.Namespace {
+		t.Fatalf("Unexpected job's namespace, got: %s, expected %s", jobControl.GetJobNamespace[0], cj.Namespace)
+	}
+}
+
+func TestControllerV2ProcessNextItemClearFailureRate(t *testing.T) {
+
+	t.Run("cronjob controller resets rate limiter successfully", func(t *testing.T) {
+		_, ctx := ktesting.NewTestContext(t)
+
+		cj := cronJob()
+		cj.Spec.Suspend = ptr.To(true)
+		cj.Spec.Schedule = onTheHour
+		cjCopy := cj.DeepCopy()
+
+		client := fake.NewSimpleClientset(cjCopy)
+		informerFactory := informers.NewSharedInformerFactory(client, controller.NoResyncPeriodFunc())
+		_ = informerFactory.Batch().V1().CronJobs().Informer().GetIndexer().Add(cjCopy)
+
+		jm, err := NewControllerV2(ctx, informerFactory.Batch().V1().Jobs(), informerFactory.Batch().V1().CronJobs(), client)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		jm.jobControl = &fakeJobControl{}
+		jm.cronJobControl = &fakeCJControl{CronJob: cjCopy}
+		jm.now = justBeforeTheHour
+
+		key, _ := controller.KeyFunc(cjCopy)
+
+		// add a forced N rate limit failure to replicate scenario where for a key a previous error exists.
+		for range 2 {
+			jm.queue.AddRateLimited(key)
+			k, quit := jm.queue.Get()
+			if quit {
+				t.Fatal("queue shut down unexpectedly")
+			}
+			jm.queue.Done(k)
+			// no clearing of the rate limit failure/backoff count.
+		}
+		if requeues := jm.queue.NumRequeues(key); requeues != 2 {
+			t.Fatalf("expected >0 requeues after priming, got %d", requeues)
+		}
+
+		// attempt to process a cron job.
+		jm.queue.Add(key)
+		jm.processNextWorkItem(ctx)
+
+		if requeues := jm.queue.NumRequeues(key); requeues != 0 {
+			t.Errorf("cronjob controller: expected NumRequeues 0 after successful sync, got %d "+
+				"(rate limiter failure count was not reset — queue.Forget was not called)", requeues)
+		}
+	})
+}
+
+// creationTimeJobControl is a fakeJobControl that sets the creation
+// timestamp of created Jobs, as the API server would.
+type creationTimeJobControl struct {
+	*fakeJobControl
+	creationTime time.Time
+}
+
+func (c *creationTimeJobControl) CreateJob(namespace string, job *batchv1.Job) (*batchv1.Job, error) {
+	created, err := c.fakeJobControl.CreateJob(namespace, job)
+	if err != nil {
+		return nil, err
+	}
+	created = created.DeepCopy()
+	created.CreationTimestamp = metav1.NewTime(c.creationTime)
+	return created, nil
+}
+
+// TestControllerV2JobCreationSkewMetric verifies that
+// cronjob_controller_job_creation_skew_duration_seconds observes the time
+// between a Job's scheduled time and its creation, and only when the
+// controller actually creates the Job.
+func TestControllerV2JobCreationSkewMetric(t *testing.T) {
+	const skew = 42 * time.Second
+	scheduledTime := *topOfTheHour()
+
+	testCases := map[string]struct {
+		jobCreateErr    error
+		jobExists       bool
+		wantObservation bool
+	}{
+		"job created": {
+			wantObservation: true,
+		},
+		"job creation fails": {
+			jobCreateErr: errors.NewBadRequest("fake job create error"),
+		},
+		"job already exists": {
+			jobCreateErr: errors.NewAlreadyExists(schema.GroupResource{Resource: "job", Group: "batch"}, ""),
+			jobExists:    true,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+
+			cj := cronJob()
+			cj.Spec.Schedule = onTheHour
+			cjCopy := cj.DeepCopy()
+
+			jobControl := &fakeJobControl{CreateErr: tc.jobCreateErr}
+			if tc.jobExists {
+				job, err := getJobFromTemplate2(&cj, scheduledTime)
+				if err != nil {
+					t.Fatalf("Unexpected error creating a job from template: %v", err)
+				}
+				job.UID = "1234"
+				job.Namespace = cj.Namespace
+				jobControl.Job = job
+			}
+
+			client := fake.NewSimpleClientset(cjCopy)
+			informerFactory := informers.NewSharedInformerFactory(client, controller.NoResyncPeriodFunc())
+			_ = informerFactory.Batch().V1().CronJobs().Informer().GetIndexer().Add(cjCopy)
+
+			jm, err := NewControllerV2(ctx, informerFactory.Batch().V1().Jobs(), informerFactory.Batch().V1().CronJobs(), client)
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			jm.jobControl = &creationTimeJobControl{fakeJobControl: jobControl, creationTime: scheduledTime.Add(skew)}
+			jm.cronJobControl = &fakeCJControl{}
+			jm.now = func() time.Time { return *justAfterTheHour() }
+
+			countBefore, err := metricstestutil.GetHistogramMetricCount(metrics.CronJobCreationSkew.ObserverMetric)
+			if err != nil {
+				t.Fatalf("Obtaining job_creation_skew_duration_seconds count: %v", err)
+			}
+			sumBefore, err := metricstestutil.GetHistogramMetricValue(metrics.CronJobCreationSkew.ObserverMetric)
+			if err != nil {
+				t.Fatalf("Obtaining job_creation_skew_duration_seconds sum: %v", err)
+			}
+
+			jm.enqueueController(cjCopy)
+			jm.processNextWorkItem(ctx)
+
+			countAfter, err := metricstestutil.GetHistogramMetricCount(metrics.CronJobCreationSkew.ObserverMetric)
+			if err != nil {
+				t.Fatalf("Obtaining job_creation_skew_duration_seconds count: %v", err)
+			}
+			sumAfter, err := metricstestutil.GetHistogramMetricValue(metrics.CronJobCreationSkew.ObserverMetric)
+			if err != nil {
+				t.Fatalf("Obtaining job_creation_skew_duration_seconds sum: %v", err)
+			}
+
+			wantCount, wantSum := uint64(0), 0.0
+			if tc.wantObservation {
+				wantCount, wantSum = 1, skew.Seconds()
+			}
+			if got := countAfter - countBefore; got != wantCount {
+				t.Errorf("job_creation_skew_duration_seconds observations = %d, want %d", got, wantCount)
+			}
+			if got := sumAfter - sumBefore; got != wantSum {
+				t.Errorf("job_creation_skew_duration_seconds observed sum = %v, want %v", got, wantSum)
+			}
+		})
 	}
 }

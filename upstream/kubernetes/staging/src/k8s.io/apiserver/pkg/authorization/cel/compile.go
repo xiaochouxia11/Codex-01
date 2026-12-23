@@ -19,10 +19,10 @@ package cel
 import (
 	"fmt"
 
-	"github.com/google/cel-go/cel"
-	celast "github.com/google/cel-go/common/ast"
-	"github.com/google/cel-go/common/operators"
-	"github.com/google/cel-go/common/types/ref"
+	"cel.dev/cel-go/cel"
+	celast "cel.dev/cel-go/common/ast"
+	"cel.dev/cel-go/common/operators"
+	"cel.dev/cel-go/common/types/ref"
 
 	authorizationv1 "k8s.io/api/authorization/v1"
 	"k8s.io/apimachinery/pkg/util/version"
@@ -207,13 +207,24 @@ func mustBuildEnv(baseEnv *environment.EnvSet) *environment.EnvSet {
 func buildRequestType(field func(name string, declType *apiservercel.DeclType, required bool) *apiservercel.DeclField, fields func(fields ...*apiservercel.DeclField) map[string]*apiservercel.DeclField) *apiservercel.DeclType {
 	resourceAttributesType := buildResourceAttributesType(field, fields)
 	nonResourceAttributesType := buildNonResourceAttributesType(field, fields)
-	return apiservercel.NewObjectType("kubernetes.SubjectAccessReviewSpec", fields(
+	fieldList := []*apiservercel.DeclField{
 		field("resourceAttributes", resourceAttributesType, false),
 		field("nonResourceAttributes", nonResourceAttributesType, false),
 		field("user", apiservercel.StringType, false),
 		field("groups", apiservercel.NewListType(apiservercel.StringType, -1), false),
 		field("extra", apiservercel.NewMapType(apiservercel.StringType, apiservercel.NewListType(apiservercel.StringType, -1), -1), false),
 		field("uid", apiservercel.StringType, false),
+	}
+	if utilfeature.DefaultFeatureGate.Enabled(genericfeatures.ConditionalAuthorization) {
+		authorizationOptionsType := buildAuthorizationOptionsType(field, fields)
+		fieldList = append(fieldList, field("authorizationOptions", authorizationOptionsType, false))
+	}
+	return apiservercel.NewObjectType("kubernetes.SubjectAccessReviewSpec", fields(fieldList...))
+}
+
+func buildAuthorizationOptionsType(field func(name string, declType *apiservercel.DeclType, required bool) *apiservercel.DeclField, fields func(fields ...*apiservercel.DeclField) map[string]*apiservercel.DeclField) *apiservercel.DeclType {
+	return apiservercel.NewObjectType("kubernetes.AuthorizationOptions", fields(
+		field("handledDecisionTypes", apiservercel.NewListType(apiservercel.StringType, -1), true),
 	))
 }
 
@@ -229,10 +240,8 @@ func buildResourceAttributesType(field func(name string, declType *apiservercel.
 		field("subresource", apiservercel.StringType, false),
 		field("name", apiservercel.StringType, false),
 	}
-	if utilfeature.DefaultFeatureGate.Enabled(genericfeatures.AuthorizeWithSelectors) {
-		resourceAttributesFields = append(resourceAttributesFields, field("fieldSelector", buildFieldSelectorType(field, fields), false))
-		resourceAttributesFields = append(resourceAttributesFields, field("labelSelector", buildLabelSelectorType(field, fields), false))
-	}
+	resourceAttributesFields = append(resourceAttributesFields, field("fieldSelector", buildFieldSelectorType(field, fields), false))
+	resourceAttributesFields = append(resourceAttributesFields, field("labelSelector", buildLabelSelectorType(field, fields), false))
 	return apiservercel.NewObjectType("kubernetes.ResourceAttributes", fields(resourceAttributesFields...))
 }
 
@@ -330,6 +339,18 @@ func convertObjectToUnstructured(obj *authorizationv1.SubjectAccessReviewSpec, i
 		ret["nonResourceAttributes"] = map[string]string{
 			"verb": obj.NonResourceAttributes.Verb,
 			"path": obj.NonResourceAttributes.Path,
+		}
+	}
+	if utilfeature.DefaultFeatureGate.Enabled(genericfeatures.ConditionalAuthorization) {
+		if obj.AuthorizationOptions != nil {
+			// handledDecisionTypes is represented as a []string in CEL, cast it to that form
+			handledDecisionTypes := make([]string, len(obj.AuthorizationOptions.HandledDecisionTypes))
+			for i, dt := range obj.AuthorizationOptions.HandledDecisionTypes {
+				handledDecisionTypes[i] = string(dt)
+			}
+			ret["authorizationOptions"] = map[string]interface{}{
+				"handledDecisionTypes": handledDecisionTypes,
+			}
 		}
 	}
 	return ret

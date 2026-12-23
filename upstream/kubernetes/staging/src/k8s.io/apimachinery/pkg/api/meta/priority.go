@@ -39,7 +39,9 @@ var (
 // PriorityRESTMapper is a wrapper for automatically choosing a particular Resource or Kind
 // when multiple matches are possible
 //
-// Deprecated: use PriorityRESTMapperWithContext instead.
+// PriorityRESTMapperWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use PriorityRESTMapperWithContext instead.
 type PriorityRESTMapper struct {
 	// Delegate is the RESTMapper to use to locate all the Kind and Resource matches
 	Delegate RESTMapper
@@ -94,44 +96,60 @@ func ToPriorityRESTMapperWithContext(m PriorityRESTMapper) PriorityRESTMapperWit
 
 // ResourceFor finds all resources, then passes them through the ResourcePriority patterns to find a single matching hit.
 //
-// Deprecated: use PriorityRESTMapperWithContext.ResourceForWithContext instead.
+// PriorityRESTMapperWithContext.ResourceForWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use PriorityRESTMapperWithContext.ResourceForWithContext instead.
 func (m PriorityRESTMapper) ResourceFor(partiallySpecifiedResource schema.GroupVersionResource) (schema.GroupVersionResource, error) {
 	return ToPriorityRESTMapperWithContext(m).ResourceForWithContext(context.Background(), partiallySpecifiedResource)
 }
 
 // KindFor finds all kinds, then passes them through the KindPriority patterns to find a single matching hit.
 //
-// Deprecated: use PriorityRESTMapperWithContext.KindForWithContext instead.
+// PriorityRESTMapperWithContext.KindForWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use PriorityRESTMapperWithContext.KindForWithContext instead.
 func (m PriorityRESTMapper) KindFor(partiallySpecifiedResource schema.GroupVersionResource) (schema.GroupVersionKind, error) {
 	return ToPriorityRESTMapperWithContext(m).KindForWithContext(context.Background(), partiallySpecifiedResource)
 }
 
-// Deprecated: use PriorityRESTMapperWithContext.RESTMappingWithContext instead.
+// PriorityRESTMapperWithContext.RESTMappingWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use PriorityRESTMapperWithContext.RESTMappingWithContext instead.
 func (m PriorityRESTMapper) RESTMapping(gk schema.GroupKind, versions ...string) (mapping *RESTMapping, err error) {
 	return ToPriorityRESTMapperWithContext(m).RESTMappingWithContext(context.Background(), gk, versions...)
 }
 
-// Deprecated: use PriorityRESTMapperWithContext.RESTMappingsWithContext instead.
+// PriorityRESTMapperWithContext.RESTMappingsWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use PriorityRESTMapperWithContext.RESTMappingsWithContext instead.
 func (m PriorityRESTMapper) RESTMappings(gk schema.GroupKind, versions ...string) ([]*RESTMapping, error) {
 	return m.Delegate.RESTMappings(gk, versions...)
 }
 
-// Deprecated: use PriorityRESTMapperWithContext.ResourceSingularizerWithContext instead.
+// PriorityRESTMapperWithContext.ResourceSingularizerWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use PriorityRESTMapperWithContext.ResourceSingularizerWithContext instead.
 func (m PriorityRESTMapper) ResourceSingularizer(resource string) (singular string, err error) {
 	return m.Delegate.ResourceSingularizer(resource)
 }
 
-// Deprecated: use PriorityRESTMapperWithContext.ResourcesForWithContext instead.
+// PriorityRESTMapperWithContext.ResourcesForWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use PriorityRESTMapperWithContext.ResourcesForWithContext instead.
 func (m PriorityRESTMapper) ResourcesFor(partiallySpecifiedResource schema.GroupVersionResource) ([]schema.GroupVersionResource, error) {
 	return m.Delegate.ResourcesFor(partiallySpecifiedResource)
 }
 
-// Deprecated: use PriorityRESTMapperWithContext.KindsForWithContext instead.
+// PriorityRESTMapperWithContext.KindsForWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use PriorityRESTMapperWithContext.KindsForWithContext instead.
 func (m PriorityRESTMapper) KindsFor(partiallySpecifiedResource schema.GroupVersionResource) (gvk []schema.GroupVersionKind, err error) {
 	return m.Delegate.KindsFor(partiallySpecifiedResource)
 }
 
-// Deprecated: use PriorityRESTMapperWithContext.ResetWithContext instead.
+// PriorityRESTMapperWithContext.ResetWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use PriorityRESTMapperWithContext.ResetWithContext instead.
 func (m PriorityRESTMapper) Reset() {
 	MaybeResetRESTMapper(m.Delegate)
 }

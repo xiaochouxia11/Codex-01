@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
@@ -71,6 +72,7 @@ func (d *stateData) Clone() fwk.StateData {
 // In the Filter phase, pod binding cache is created for the pod and used in
 // Reserve and PreBind phases.
 type VolumeBinding struct {
+	fh          fwk.Handle
 	Binder      SchedulerVolumeBinder
 	PVCLister   corelisters.PersistentVolumeClaimLister
 	classLister storagelisters.StorageClassLister
@@ -86,6 +88,7 @@ var _ fwk.PreScorePlugin = &VolumeBinding{}
 var _ fwk.ScorePlugin = &VolumeBinding{}
 var _ fwk.EnqueueExtensions = &VolumeBinding{}
 var _ fwk.SignPlugin = &VolumeBinding{}
+var _ io.Closer = &VolumeBinding{}
 
 // Name is the name of the plugin used in Registry and configurations.
 const Name = names.VolumeBinding
@@ -105,19 +108,6 @@ func (pl *VolumeBinding) SignPod(ctx context.Context, pod *v1.Pod) ([]fwk.SignFr
 // EventsToRegister returns the possible events that may make a Pod
 // failed by this plugin schedulable.
 func (pl *VolumeBinding) EventsToRegister(_ context.Context) ([]fwk.ClusterEventWithHint, error) {
-	// Pods may fail to find available PVs because the node labels do not
-	// match the storage class's allowed topologies or PV's node affinity.
-	// A new or updated node may make pods schedulable.
-	//
-	// A note about UpdateNodeTaint event:
-	// Ideally, it's supposed to register only Add | UpdateNodeLabel because UpdateNodeTaint will never change the result from this plugin.
-	// But, we may miss Node/Add event due to preCheck, and we decided to register UpdateNodeTaint | UpdateNodeLabel for all plugins registering Node/Add.
-	// See: https://github.com/kubernetes/kubernetes/issues/109437
-	nodeActionType := fwk.Add | fwk.UpdateNodeLabel | fwk.UpdateNodeTaint
-	if pl.fts.EnableSchedulingQueueHint {
-		// When scheduling queue hint is enabled, we don't use the problematic preCheck and don't need to register UpdateNodeTaint event.
-		nodeActionType = fwk.Add | fwk.UpdateNodeLabel
-	}
 	events := []fwk.ClusterEventWithHint{
 		// Pods may fail because of missing or mis-configured storage class
 		// (e.g., allowedTopologies, volumeBindingMode), and hence may become
@@ -128,7 +118,10 @@ func (pl *VolumeBinding) EventsToRegister(_ context.Context) ([]fwk.ClusterEvent
 		{Event: fwk.ClusterEvent{Resource: fwk.PersistentVolumeClaim, ActionType: fwk.Add | fwk.Update}, QueueingHintFn: pl.isSchedulableAfterPersistentVolumeClaimChange},
 		{Event: fwk.ClusterEvent{Resource: fwk.PersistentVolume, ActionType: fwk.Add | fwk.Update}},
 
-		{Event: fwk.ClusterEvent{Resource: fwk.Node, ActionType: nodeActionType}},
+		// Pods may fail to find available PVs because the node labels do not
+		// match the storage class's allowed topologies or PV's node affinity.
+		// A new or updated node may make pods schedulable.
+		{Event: fwk.ClusterEvent{Resource: fwk.Node, ActionType: fwk.Add | fwk.UpdateNodeLabel}},
 
 		// We rely on CSI node to translate in-tree PV to CSI.
 		// TODO: kube-schduler will unregister the CSINode events once all the volume plugins has completed their CSI migration.
@@ -271,9 +264,12 @@ func (pl *VolumeBinding) isSchedulableAfterCSIStorageCapacityChange(logger klog.
 		"volumeLimit(old)", oldLimit,
 	)
 
-	if newLimit != nil && (oldLimit == nil || newLimit.Value() > oldLimit.Value()) {
-		logger.V(5).Info("VolumeLimit was increased, which could make a Pod schedulable")
-		return fwk.Queue, nil
+	if newLimit != nil {
+		newLimitCopy := *newLimit
+		if oldLimit == nil || newLimitCopy.Cmp(*oldLimit) > 0 {
+			logger.V(5).Info("VolumeLimit was increased, which could make a Pod schedulable")
+			return fwk.Queue, nil
+		}
 	}
 
 	logger.V(5).Info("CSIStorageCapacity was updated, but it doesn't make this pod schedulable")
@@ -500,7 +496,8 @@ func (pl *VolumeBinding) Score(ctx context.Context, cs fwk.CycleState, pod *v1.P
 	} else {
 		// group dynamic binding volumes by storage class
 		for _, provision := range podVolumes.DynamicProvisions {
-			if provision.NodeCapacity == nil {
+			capacity, ok := provision.AvailableCapacity()
+			if !ok {
 				continue
 			}
 			class := *provision.PVC.Spec.StorageClassName
@@ -513,7 +510,7 @@ func (pl *VolumeBinding) Score(ctx context.Context, cs fwk.CycleState, pod *v1.P
 			// The following line cannot be +=. For example, if a Pod requests two 50GB volumes from
 			// a StorageClass with 100GB of capacity on a node, this part of the code will be executed twice.
 			// In that case, using += would incorrectly set classResources[class].Capacity to 200GB.
-			classResources[class].Capacity = provision.NodeCapacity.Capacity.Value()
+			classResources[class].Capacity = capacity
 			requestedQty := provision.PVC.Spec.Resources.Requests[v1.ResourceName(v1.ResourceStorage)]
 			classResources[class].Requested += requestedQty.Value()
 		}
@@ -588,6 +585,14 @@ func (pl *VolumeBinding) PreBind(ctx context.Context, cs fwk.CycleState, pod *v1
 	if !ok {
 		return fwk.AsStatus(fmt.Errorf("%w %q", errNoPodVolumeForNode, nodeName))
 	}
+	// Unreserve only reverts assumed cache state, not the API updates below.
+	// Once binding starts, preemption must delete the pod instead of canceling
+	// its binding cycle so that generic ephemeral volumes can be reclaimed.
+	if pl.fh != nil {
+		if bindingPod := pl.fh.GetPodInPreBind(pod.UID); bindingPod != nil && !bindingPod.MarkPrebound() {
+			return fwk.AsStatus(context.Cause(ctx))
+		}
+	}
 	logger := klog.FromContext(ctx)
 	logger.V(5).Info("Trying to bind volumes for pod", "pod", klog.KObj(pod))
 	err = pl.Binder.BindPodVolumes(ctx, pod, podVolumes)
@@ -612,6 +617,15 @@ func (pl *VolumeBinding) Unreserve(ctx context.Context, cs fwk.CycleState, pod *
 		return
 	}
 	pl.Binder.RevertAssumedPodVolumes(podVolumes)
+}
+
+// Close releases resources held by the plugin's volume binder, such as
+// PV and PVC informer event handlers.
+func (pl *VolumeBinding) Close() error {
+	if closer, ok := pl.Binder.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 // New initializes a new plugin and returns it.
@@ -653,6 +667,7 @@ func New(ctx context.Context, plArgs runtime.Object, fh fwk.Handle, fts feature.
 		scorer = buildScorerFunction(shape)
 	}
 	return &VolumeBinding{
+		fh:          fh,
 		Binder:      binder,
 		PVCLister:   pvcInformer.Lister(),
 		classLister: storageClassInformer.Lister(),

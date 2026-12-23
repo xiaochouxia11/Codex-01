@@ -39,6 +39,7 @@ import (
 	ref "k8s.io/client-go/tools/reference"
 	"k8s.io/client-go/util/retry"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/ktesting"
 	kubeapiservertesting "k8s.io/kubernetes/cmd/kube-apiserver/app/testing"
 	"k8s.io/kubernetes/pkg/api/legacyscheme"
 	persistentvolumecontroller "k8s.io/kubernetes/pkg/controller/volume/persistentvolume"
@@ -47,7 +48,6 @@ import (
 	volumetest "k8s.io/kubernetes/pkg/volume/testing"
 	"k8s.io/kubernetes/pkg/volume/util"
 	"k8s.io/kubernetes/test/integration/framework"
-	"k8s.io/kubernetes/test/utils/ktesting"
 
 	"k8s.io/klog/v2"
 )
@@ -116,11 +116,10 @@ func testSleep() {
 func TestPersistentVolumeRecycler(t *testing.T) {
 	klog.V(2).Infof("TestPersistentVolumeRecycler started")
 	s := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount,StorageObjectInUseProtection"}, framework.SharedEtcd())
-	defer s.TearDownFn()
+	t.Cleanup(s.TearDownFn)
 	namespaceName := "pv-recycler"
 
 	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
 
 	testClient, ctrl, informers, watchPV, watchPVC := createClients(tCtx, namespaceName, t, s, defaultSyncPeriod)
 	defer watchPV.Stop()
@@ -173,11 +172,10 @@ func TestPersistentVolumeRecycler(t *testing.T) {
 func TestPersistentVolumeDeleter(t *testing.T) {
 	klog.V(2).Infof("TestPersistentVolumeDeleter started")
 	s := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount,StorageObjectInUseProtection"}, framework.SharedEtcd())
-	defer s.TearDownFn()
+	t.Cleanup(s.TearDownFn)
 	namespaceName := "pv-deleter"
 
 	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
 	testClient, ctrl, informers, watchPV, watchPVC := createClients(tCtx, namespaceName, t, s, defaultSyncPeriod)
 	defer watchPV.Stop()
 	defer watchPVC.Stop()
@@ -234,11 +232,10 @@ func TestPersistentVolumeBindRace(t *testing.T) {
 	// PVC. Only this specific PVC should get bound.
 	klog.V(2).Infof("TestPersistentVolumeBindRace started")
 	s := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount,StorageObjectInUseProtection"}, framework.SharedEtcd())
-	defer s.TearDownFn()
+	t.Cleanup(s.TearDownFn)
 	namespaceName := "pv-bind-race"
 
 	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
 	testClient, ctrl, informers, watchPV, watchPVC := createClients(tCtx, namespaceName, t, s, defaultSyncPeriod)
 	defer watchPV.Stop()
 	defer watchPVC.Stop()
@@ -307,11 +304,10 @@ func TestPersistentVolumeBindRace(t *testing.T) {
 // TestPersistentVolumeClaimLabelSelector test binding using label selectors
 func TestPersistentVolumeClaimLabelSelector(t *testing.T) {
 	s := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount,StorageObjectInUseProtection"}, framework.SharedEtcd())
-	defer s.TearDownFn()
+	t.Cleanup(s.TearDownFn)
 	namespaceName := "pvc-label-selector"
 
 	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
 	testClient, controller, informers, watchPV, watchPVC := createClients(tCtx, namespaceName, t, s, defaultSyncPeriod)
 	defer watchPV.Stop()
 	defer watchPVC.Stop()
@@ -389,11 +385,10 @@ func TestPersistentVolumeClaimLabelSelector(t *testing.T) {
 // MatchExpressions label selectors
 func TestPersistentVolumeClaimLabelSelectorMatchExpressions(t *testing.T) {
 	s := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount,StorageObjectInUseProtection"}, framework.SharedEtcd())
-	defer s.TearDownFn()
+	t.Cleanup(s.TearDownFn)
 	namespaceName := "pvc-match-expressions"
 
 	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
 	testClient, controller, informers, watchPV, watchPVC := createClients(tCtx, namespaceName, t, s, defaultSyncPeriod)
 	defer watchPV.Stop()
 	defer watchPVC.Stop()
@@ -490,11 +485,10 @@ func TestPersistentVolumeClaimLabelSelectorMatchExpressions(t *testing.T) {
 // different size.
 func TestPersistentVolumeMultiPVs(t *testing.T) {
 	s := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount,StorageObjectInUseProtection"}, framework.SharedEtcd())
-	defer s.TearDownFn()
+	t.Cleanup(s.TearDownFn)
 	namespaceName := "multi-pvs"
 
 	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
 	testClient, controller, informers, watchPV, watchPVC := createClients(tCtx, namespaceName, t, s, defaultSyncPeriod)
 	defer watchPV.Stop()
 	defer watchPVC.Stop()
@@ -511,7 +505,7 @@ func TestPersistentVolumeMultiPVs(t *testing.T) {
 
 	maxPVs := getObjectCount()
 	pvs := make([]*v1.PersistentVolume, maxPVs)
-	for i := 0; i < maxPVs; i++ {
+	for i := range maxPVs {
 		// This PV will be claimed, released, and deleted
 		pvs[i] = createPV("pv-"+strconv.Itoa(i), "/tmp/foo"+strconv.Itoa(i), strconv.Itoa(i+1)+"G",
 			[]v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, v1.PersistentVolumeReclaimRetain)
@@ -519,7 +513,7 @@ func TestPersistentVolumeMultiPVs(t *testing.T) {
 
 	pvc := createPVC("pvc-2", ns.Name, strconv.Itoa(maxPVs/2)+"G", []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, "")
 
-	for i := 0; i < maxPVs; i++ {
+	for i := range maxPVs {
 		_, err := testClient.CoreV1().PersistentVolumes().Create(context.TODO(), pvs[i], metav1.CreateOptions{})
 		if err != nil {
 			t.Errorf("Failed to create PersistentVolume %d: %v", i, err)
@@ -542,7 +536,7 @@ func TestPersistentVolumeMultiPVs(t *testing.T) {
 
 	// only one PV is bound
 	bound := 0
-	for i := 0; i < maxPVs; i++ {
+	for i := range maxPVs {
 		pv, err := testClient.CoreV1().PersistentVolumes().Get(context.TODO(), pvs[i].Name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("Unexpected error getting pv: %v", err)
@@ -679,10 +673,9 @@ func TestPersistentVolumeClaimVolumeAttirbutesClassName(t *testing.T) {
 			}
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.VolumeAttributesClass, tc.featureEnabled)
 			s := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount,StorageObjectInUseProtection"}, framework.SharedEtcd())
-			defer s.TearDownFn()
+			t.Cleanup(s.TearDownFn)
 
 			tCtx := ktesting.Init(t)
-			defer tCtx.Cancel("test has completed")
 			testClient, controller, informers, watchPV, watchPVC := createClients(tCtx, namespaceName, t, s, defaultSyncPeriod)
 			defer watchPV.Stop()
 			defer watchPVC.Stop()
@@ -758,11 +751,10 @@ func TestPersistentVolumeClaimVolumeAttirbutesClassName(t *testing.T) {
 // This test is configurable by KUBE_INTEGRATION_PV_* variables.
 func TestPersistentVolumeMultiPVsPVCs(t *testing.T) {
 	s := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount,StorageObjectInUseProtection"}, framework.SharedEtcd())
-	defer s.TearDownFn()
+	t.Cleanup(s.TearDownFn)
 	namespaceName := "multi-pvs-pvcs"
 
 	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
 	testClient, binder, informers, watchPV, watchPVC := createClients(tCtx, namespaceName, t, s, defaultSyncPeriod)
 	defer watchPV.Stop()
 	defer watchPVC.Stop()
@@ -780,7 +772,7 @@ func TestPersistentVolumeMultiPVsPVCs(t *testing.T) {
 	objCount := getObjectCount()
 	pvs := make([]*v1.PersistentVolume, objCount)
 	pvcs := make([]*v1.PersistentVolumeClaim, objCount)
-	for i := 0; i < objCount; i++ {
+	for i := range objCount {
 		// This PV will be claimed, released, and deleted
 		pvs[i] = createPV("pv-"+strconv.Itoa(i), "/tmp/foo"+strconv.Itoa(i), "1G",
 			[]v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, v1.PersistentVolumeReclaimRetain)
@@ -794,12 +786,12 @@ func TestPersistentVolumeMultiPVsPVCs(t *testing.T) {
 	// watchPV early - it seems it has limited capacity and it gets stuck
 	// with >3000 volumes.
 	go func() {
-		for i := 0; i < objCount; i++ {
+		for i := range objCount {
 			_, _ = testClient.CoreV1().PersistentVolumes().Create(context.TODO(), pvs[i], metav1.CreateOptions{})
 		}
 	}()
 	// Wait for them to get Available
-	for i := 0; i < objCount; i++ {
+	for i := range objCount {
 		waitForAnyPersistentVolumePhase(watchPV, v1.VolumeAvailable)
 		klog.V(1).Infof("%d volumes available", i+1)
 	}
@@ -873,7 +865,7 @@ func TestPersistentVolumeMultiPVsPVCs(t *testing.T) {
 
 	// Create the claims, again in a separate goroutine.
 	go func() {
-		for i := 0; i < objCount; i++ {
+		for i := range objCount {
 			_, _ = testClient.CoreV1().PersistentVolumeClaims(ns.Name).Create(context.TODO(), pvcs[i], metav1.CreateOptions{})
 		}
 	}()
@@ -885,7 +877,7 @@ func TestPersistentVolumeMultiPVsPVCs(t *testing.T) {
 	}
 
 	// wait until the binder pairs all volumes
-	for i := 0; i < objCount; i++ {
+	for i := range objCount {
 		waitForPersistentVolumePhase(testClient, pvs[i].Name, watchPV, v1.VolumeBound)
 		klog.V(1).Infof("%d claims bound", i+1)
 	}
@@ -894,7 +886,7 @@ func TestPersistentVolumeMultiPVsPVCs(t *testing.T) {
 	close(stopCh)
 
 	// check that everything is bound to something
-	for i := 0; i < objCount; i++ {
+	for i := range objCount {
 		pv, err := testClient.CoreV1().PersistentVolumes().Get(context.TODO(), pvs[i].Name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("Unexpected error getting pv: %v", err)
@@ -920,7 +912,7 @@ func TestPersistentVolumeMultiPVsPVCs(t *testing.T) {
 // The controller should not unbind any volumes when it starts.
 func TestPersistentVolumeControllerStartup(t *testing.T) {
 	s := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount,StorageObjectInUseProtection"}, framework.SharedEtcd())
-	defer s.TearDownFn()
+	t.Cleanup(s.TearDownFn)
 	namespaceName := "controller-startup"
 
 	objCount := getObjectCount()
@@ -929,7 +921,6 @@ func TestPersistentVolumeControllerStartup(t *testing.T) {
 	syncPeriod := getSyncPeriod(shortSyncPeriod)
 
 	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
 	testClient, binder, informers, watchPV, watchPVC := createClients(tCtx, namespaceName, t, s, shortSyncPeriod)
 	defer watchPV.Stop()
 	defer watchPVC.Stop()
@@ -940,7 +931,7 @@ func TestPersistentVolumeControllerStartup(t *testing.T) {
 	// Create *bound* volumes and PVCs
 	pvs := make([]*v1.PersistentVolume, objCount)
 	pvcs := make([]*v1.PersistentVolumeClaim, objCount)
-	for i := 0; i < objCount; i++ {
+	for i := range objCount {
 		pvName := "pv-startup-" + strconv.Itoa(i)
 		pvcName := "pvc-startup-" + strconv.Itoa(i)
 
@@ -1027,7 +1018,7 @@ func TestPersistentVolumeControllerStartup(t *testing.T) {
 	}
 
 	// check that everything is bound to something
-	for i := 0; i < objCount; i++ {
+	for i := range objCount {
 		pv, err := testClient.CoreV1().PersistentVolumes().Get(context.TODO(), pvs[i].Name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatalf("Unexpected error getting pv: %v", err)
@@ -1052,11 +1043,10 @@ func TestPersistentVolumeControllerStartup(t *testing.T) {
 // This test is configurable by KUBE_INTEGRATION_PV_* variables.
 func TestPersistentVolumeProvisionMultiPVCs(t *testing.T) {
 	s := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount,StorageObjectInUseProtection"}, framework.SharedEtcd())
-	defer s.TearDownFn()
+	t.Cleanup(s.TearDownFn)
 	namespaceName := "provision-multi-pvs"
 
 	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
 	testClient, binder, informers, watchPV, watchPVC := createClients(tCtx, namespaceName, t, s, defaultSyncPeriod)
 	defer watchPV.Stop()
 	defer watchPVC.Stop()
@@ -1085,7 +1075,7 @@ func TestPersistentVolumeProvisionMultiPVCs(t *testing.T) {
 
 	objCount := getObjectCount()
 	pvcs := make([]*v1.PersistentVolumeClaim, objCount)
-	for i := 0; i < objCount; i++ {
+	for i := range objCount {
 		pvc := createPVC("pvc-provision-"+strconv.Itoa(i), ns.Name, "1G", []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce}, "gold")
 		pvcs[i] = pvc
 	}
@@ -1094,7 +1084,7 @@ func TestPersistentVolumeProvisionMultiPVCs(t *testing.T) {
 	// Create the claims in a separate goroutine to pop events from watchPVC
 	// early. It gets stuck with >3000 claims.
 	go func() {
-		for i := 0; i < objCount; i++ {
+		for i := range objCount {
 			_, _ = testClient.CoreV1().PersistentVolumeClaims(ns.Name).Create(context.TODO(), pvcs[i], metav1.CreateOptions{})
 		}
 	}()
@@ -1114,7 +1104,7 @@ func TestPersistentVolumeProvisionMultiPVCs(t *testing.T) {
 	if len(pvList.Items) != objCount {
 		t.Fatalf("Expected to get %d volumes, got %d", objCount, len(pvList.Items))
 	}
-	for i := 0; i < objCount; i++ {
+	for i := range objCount {
 		pv := &pvList.Items[i]
 		if pv.Status.Phase != v1.VolumeBound {
 			t.Fatalf("Expected volume %s to be bound, is %s instead", pv.Name, pv.Status.Phase)
@@ -1123,7 +1113,7 @@ func TestPersistentVolumeProvisionMultiPVCs(t *testing.T) {
 	}
 
 	// Delete the claims
-	for i := 0; i < objCount; i++ {
+	for i := range objCount {
 		_ = testClient.CoreV1().PersistentVolumeClaims(ns.Name).Delete(context.TODO(), pvcs[i].Name, metav1.DeleteOptions{})
 	}
 
@@ -1148,11 +1138,10 @@ func TestPersistentVolumeProvisionMultiPVCs(t *testing.T) {
 // PVs with different access modes.
 func TestPersistentVolumeMultiPVsDiffAccessModes(t *testing.T) {
 	s := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount,StorageObjectInUseProtection"}, framework.SharedEtcd())
-	defer s.TearDownFn()
+	t.Cleanup(s.TearDownFn)
 	namespaceName := "multi-pvs-diff-access"
 
 	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
 	testClient, controller, informers, watchPV, watchPVC := createClients(tCtx, namespaceName, t, s, defaultSyncPeriod)
 	defer watchPV.Stop()
 	defer watchPVC.Stop()
@@ -1231,13 +1220,12 @@ func TestPersistentVolumeMultiPVsDiffAccessModes(t *testing.T) {
 // and without presence of a default SC.
 func TestRetroactiveStorageClassAssignment(t *testing.T) {
 	s := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=DefaultStorageClass"}, framework.SharedEtcd())
-	defer s.TearDownFn()
+	t.Cleanup(s.TearDownFn)
 	namespaceName := "retro-pvc-sc"
 	defaultStorageClassName := "gold"
 	storageClassName := "silver"
 
 	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
 	testClient, binder, informers, watchPV, watchPVC := createClients(tCtx, namespaceName, t, s, defaultSyncPeriod)
 	defer watchPV.Stop()
 	defer watchPVC.Stop()
@@ -1481,7 +1469,7 @@ func waitForSomePersistentVolumeClaimPhase(ctx context.Context, testClient clien
 	}()
 
 	return wait.ExponentialBackoffWithContext(ctx, retry.DefaultBackoff, func(ctx context.Context) (bool, error) {
-		for i := 0; i < objCount; i++ {
+		for i := range objCount {
 			err := waitForAnyPersistentVolumeClaimPhase(watchPVC, v1.ClaimBound)
 			if err != nil {
 				klog.Errorf("Failed to wait for a claim (%d/%d) to be bound: %v", i+1, objCount, err)

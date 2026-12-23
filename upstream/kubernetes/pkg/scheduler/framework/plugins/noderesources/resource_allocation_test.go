@@ -17,24 +17,30 @@ limitations under the License.
 package noderesources
 
 import (
+	"math"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
+
 	v1 "k8s.io/api/core/v1"
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apiruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/version"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/cache"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 	"k8s.io/dynamic-resource-allocation/cel"
 	"k8s.io/dynamic-resource-allocation/deviceclass/extendedresourcecache"
 	"k8s.io/dynamic-resource-allocation/resourceslice/tracker"
 	"k8s.io/dynamic-resource-allocation/structured"
+	"k8s.io/ktesting"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
@@ -43,16 +49,16 @@ import (
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
 	"k8s.io/kubernetes/pkg/scheduler/util"
 	"k8s.io/kubernetes/pkg/scheduler/util/assumecache"
-	"k8s.io/kubernetes/test/utils/ktesting"
 	"k8s.io/utils/ptr"
 )
 
 func TestResourceAllocationScorerCalculateRequests(t *testing.T) {
 	const oneMi = 1048576
 	tests := []struct {
-		name     string
-		pod      v1.Pod
-		expected map[v1.ResourceName]int64
+		name                    string
+		pod                     v1.Pod
+		useExtraNodeAllocatable bool
+		expected                map[v1.ResourceName]int64
 	}{
 		{
 			name: "overhead only",
@@ -246,13 +252,65 @@ func TestResourceAllocationScorerCalculateRequests(t *testing.T) {
 				v1.ResourceMemory: 3 + util.DefaultMemoryRequest,
 			},
 		},
+		{
+			name:                    "extra node allocatable resources included when useExtraNodeAllocatable is true",
+			useExtraNodeAllocatable: true,
+			pod: v1.Pod{
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("100m"),
+									v1.ResourceMemory: resource.MustParse("1Mi"),
+								},
+							},
+						},
+					},
+				},
+				Status: v1.PodStatus{
+					ExtraNodeAllocatableResources: makeExtraNodeAllocatableResources("50m"),
+				},
+			},
+			expected: map[v1.ResourceName]int64{
+				v1.ResourceCPU:    150,
+				v1.ResourceMemory: oneMi,
+			},
+		},
+		{
+			name:                    "extra node allocatable resources ignored when useExtraNodeAllocatable is false",
+			useExtraNodeAllocatable: false,
+			pod: v1.Pod{
+				Spec: v1.PodSpec{
+					Containers: []v1.Container{
+						{
+							Name: "c1",
+							Resources: v1.ResourceRequirements{
+								Requests: v1.ResourceList{
+									v1.ResourceCPU:    resource.MustParse("100m"),
+									v1.ResourceMemory: resource.MustParse("1Mi"),
+								},
+							},
+						},
+					},
+				},
+				Status: v1.PodStatus{
+					ExtraNodeAllocatableResources: makeExtraNodeAllocatableResources("50m"),
+				},
+			},
+			expected: map[v1.ResourceName]int64{
+				v1.ResourceCPU:    100,
+				v1.ResourceMemory: oneMi,
+			},
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var scorer resourceAllocationScorer
 			for n, exp := range tc.expected {
-				got := scorer.calculatePodResourceRequest(&tc.pod, n)
+				got := scorer.calculatePodResourceRequest(&tc.pod, n, tc.useExtraNodeAllocatable)
 				if got != exp {
 					t.Errorf("expected %s = %d, got %d", n, exp, got)
 				}
@@ -286,44 +344,40 @@ func testCalculateResourceAllocatableRequest(tCtx ktesting.TContext) {
 		enableDRAExtendedResource bool
 		node                      *v1.Node
 		extendedResource          v1.ResourceName
-		objects                   []apiruntime.Object
-		podRequest                int64
+		draObjects                []apiruntime.Object
 		expectedAllocatable       int64
-		expectedRequested         int64
+		expectedAllocated         int64
 	}{
 		"device-plugin-resource-feature-disabled": {
 			enableDRAExtendedResource: false,
 			node:                      st.MakeNode().Name(nodeName).Capacity(map[v1.ResourceName]string{explicitExtendedResource: "4"}).Obj(),
 			extendedResource:          explicitExtendedResource,
-			podRequest:                1,
 			expectedAllocatable:       4,
-			expectedRequested:         1,
+			expectedAllocated:         0,
 		},
 		"device-plugin-resource-feature-enabled": {
 			enableDRAExtendedResource: true,
 			node:                      st.MakeNode().Name(nodeName).Capacity(map[v1.ResourceName]string{explicitExtendedResource: "4"}).Obj(),
 			extendedResource:          explicitExtendedResource,
-			podRequest:                1,
 			expectedAllocatable:       4,
-			expectedRequested:         1,
+			expectedAllocated:         0,
 		},
 		"DRA-backed-resource-explicit": {
 			enableDRAExtendedResource: true,
 			node:                      st.MakeNode().Name(nodeName).Obj(),
 			extendedResource:          explicitExtendedResource,
-			objects: []apiruntime.Object{
+			draObjects: []apiruntime.Object{
 				deviceClassWithExtendResourceName,
 				st.MakeResourceSlice(nodeName, driverName).Device("device-1").Obj(),
 			},
-			podRequest:          1,
-			expectedAllocatable: 1,
-			expectedRequested:   1,
+			expectedAllocatable: 1, // 1 device `device-1`
+			expectedAllocated:   0,
 		},
 		"DRA-backed-resource-implicit": {
 			enableDRAExtendedResource: true,
 			node:                      st.MakeNode().Name(nodeName).Obj(),
 			extendedResource:          implicitExtendedResource,
-			objects: []apiruntime.Object{
+			draObjects: []apiruntime.Object{
 				&resourceapi.DeviceClass{
 					ObjectMeta: metav1.ObjectMeta{
 						Name: deviceClassName,
@@ -331,24 +385,24 @@ func testCalculateResourceAllocatableRequest(tCtx ktesting.TContext) {
 				},
 				st.MakeResourceSlice(nodeName, driverName).Device("device-1").Obj(),
 			},
-			podRequest:          1,
-			expectedAllocatable: 1,
-			expectedRequested:   1,
+			expectedAllocatable: 1, // 1 device `device-1`
+			expectedAllocated:   0,
 		},
 		"DRA-backed-resource-no-slices": {
 			enableDRAExtendedResource: true,
 			node:                      st.MakeNode().Name(nodeName).Obj(),
 			extendedResource:          explicitExtendedResource,
-			objects:                   []apiruntime.Object{deviceClassWithExtendResourceName},
-			podRequest:                1,
-			expectedAllocatable:       0,
-			expectedRequested:         0,
+			draObjects: []apiruntime.Object{
+				deviceClassWithExtendResourceName,
+			},
+			expectedAllocatable: 0,
+			expectedAllocated:   0,
 		},
 		"DRA-backed-resource-with-allocated-device": {
 			enableDRAExtendedResource: true,
 			node:                      st.MakeNode().Name(nodeName).Obj(),
 			extendedResource:          explicitExtendedResource,
-			objects: []apiruntime.Object{
+			draObjects: []apiruntime.Object{
 				deviceClassWithExtendResourceName,
 				st.MakeResourceSlice(nodeName, driverName).Devices("device-1", "device-2").Obj(),
 				// Create a resource claim that fully allocates device-1
@@ -369,15 +423,14 @@ func testCalculateResourceAllocatableRequest(tCtx ktesting.TContext) {
 					}).
 					Obj(),
 			},
-			podRequest:          1,
-			expectedAllocatable: 2,
-			expectedRequested:   2, // 1 allocated + 1 requested
+			expectedAllocatable: 2, // 2 allocatable devices `device-1`, `device-2`
+			expectedAllocated:   1, // 1 allocated by `testClaim`
 		},
 		"DRA-backed-resource-with-shared-device-allocation": {
 			enableDRAExtendedResource: true,
 			node:                      st.MakeNode().Name(nodeName).Obj(),
 			extendedResource:          explicitExtendedResource,
-			objects: []apiruntime.Object{
+			draObjects: []apiruntime.Object{
 				deviceClassWithExtendResourceName,
 				st.MakeResourceSlice(nodeName, driverName).Devices("device-1", "device-2").Obj(),
 				// Create a resource claim with shared device allocation (consumable capacity)
@@ -399,15 +452,14 @@ func testCalculateResourceAllocatableRequest(tCtx ktesting.TContext) {
 					}).
 					Obj(),
 			},
-			podRequest:          1,
-			expectedAllocatable: 2,
-			expectedRequested:   2, // 1 allocated (shared) + 1 requested
+			expectedAllocatable: 2, // 2 allocatable devices `device-1`, `device-2`
+			expectedAllocated:   1, // 1 allocated (shared) by `testClaim`
 		},
 		"DRA-backed-resource-multiple-devices-mixed-allocation": {
 			enableDRAExtendedResource: true,
 			node:                      st.MakeNode().Name(nodeName).Obj(),
 			extendedResource:          explicitExtendedResource,
-			objects: []apiruntime.Object{
+			draObjects: []apiruntime.Object{
 				deviceClassWithExtendResourceName,
 				st.MakeResourceSlice(nodeName, driverName).Devices("device-1", "device-2", "device-3").Obj(),
 				// Mix of fully allocated and shared device allocations
@@ -447,15 +499,14 @@ func testCalculateResourceAllocatableRequest(tCtx ktesting.TContext) {
 					Obj(),
 				// device-3 remains unallocated
 			},
-			podRequest:          1,
-			expectedAllocatable: 3,
-			expectedRequested:   3, // 2 allocated (1 full + 1 shared) + 1 requested
+			expectedAllocatable: 3, // 3 allocatable devices `device-1`, `device-2`, `device-3`
+			expectedAllocated:   2, // 2 allocated (1 full `test-claim-1` + 1 shared `test-claim-2`)
 		},
 		"DRA-backed-resource-with-per-device-node-selection": {
 			enableDRAExtendedResource: true,
 			node:                      st.MakeNode().Name(nodeName).Label("zone", "us-east-1a").Obj(),
 			extendedResource:          explicitExtendedResource,
-			objects: []apiruntime.Object{
+			draObjects: []apiruntime.Object{
 				&resourceapi.DeviceClass{
 					ObjectMeta: metav1.ObjectMeta{
 						Name: deviceClassName,
@@ -545,18 +596,20 @@ func testCalculateResourceAllocatableRequest(tCtx ktesting.TContext) {
 					}).
 					Obj(),
 			},
-			podRequest:          1,
 			expectedAllocatable: 2, // device-1 matches the test node and device-3 matches via its selector
-			expectedRequested:   2, // 1 allocated (device-1) + 1 requested
+			expectedAllocated:   1, // 1 allocated (device-1)
 		},
 	}
 
 	for name, tc := range tests {
 		tCtx.SyncTest(name, func(tCtx ktesting.TContext) {
 			// Setup environment, create required objects
+			if !tc.enableDRAExtendedResource {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(tCtx, utilfeature.DefaultFeatureGate, version.MustParse("1.36"))
+			}
 			featuregatetesting.SetFeatureGateDuringTest(tCtx, utilfeature.DefaultFeatureGate, features.DRAExtendedResource, tc.enableDRAExtendedResource)
 
-			draManager := newTestDRAManager(tCtx, tc.objects...)
+			draManager := newTestDRAManager(tCtx, tc.draObjects...)
 
 			nodeInfo := framework.NewNodeInfo()
 			nodeInfo.SetNode(tc.node)
@@ -580,12 +633,12 @@ func testCalculateResourceAllocatableRequest(tCtx ktesting.TContext) {
 			}
 
 			// Test calculateResourceAllocatableRequest API
-			allocatable, requested := scorer.calculateResourceAllocatableRequest(tCtx, nodeInfo, tc.extendedResource, tc.podRequest, draPreScoreState)
+			allocatable, allocated := scorer.calculateResourceAllocatableRequest(tCtx, nodeInfo, tc.extendedResource, draPreScoreState)
 			if !cmp.Equal(allocatable, tc.expectedAllocatable) {
-				tCtx.Errorf("Expected allocatable=%v, but got allocatable=%v", tc.expectedAllocatable, allocatable)
+				tCtx.Errorf("Expected allocatable=%v, but got %v", tc.expectedAllocatable, allocatable)
 			}
-			if !cmp.Equal(requested, tc.expectedRequested) {
-				tCtx.Errorf("Expected requested=%v, but got requested=%v", tc.expectedRequested, requested)
+			if !cmp.Equal(allocated, tc.expectedAllocated) {
+				tCtx.Errorf("Expected allocated=%v, but got %v", tc.expectedAllocated, allocated)
 			}
 		})
 	}
@@ -594,21 +647,22 @@ func testCalculateResourceAllocatableRequest(tCtx ktesting.TContext) {
 // newTestDRAManager creates a DefaultDRAManager for testing purposes.
 // Only usable in a syntest bubble.
 func newTestDRAManager(tCtx ktesting.TContext, objects ...apiruntime.Object) *dynamicresources.DefaultDRAManager {
-	tCtx = ktesting.WithCancel(tCtx)
+	tCtx = tCtx.WithCancel()
 	client := fake.NewClientset(objects...)
 	informerFactory := informers.NewSharedInformerFactory(client, 0)
+	sliceInformer := draapi.NewInformerForResourceSlice(informerFactory)
 	resourceSliceTrackerOpts := tracker.Options{
-		SliceInformer: informerFactory.Resource().V1().ResourceSlices(),
-		TaintInformer: informerFactory.Resource().V1alpha3().DeviceTaintRules(),
-		ClassInformer: informerFactory.Resource().V1().DeviceClasses(),
+		SliceLister:   draapi.NewResourceSliceLister(sliceInformer.GetIndexer()),
+		SliceInformer: sliceInformer,
 		KubeClient:    client,
 	}
 	resourceSliceTracker, err := tracker.StartTracker(tCtx, resourceSliceTrackerOpts)
 	tCtx.ExpectNoError(err, "couldn't start resource slice tracker")
+	logger := tCtx.Logger()
 	draManager := dynamicresources.NewDRAManager(
 		tCtx,
 		assumecache.NewAssumeCache(
-			tCtx.Logger(),
+			logger,
 			informerFactory.Resource().V1().ResourceClaims().Informer(),
 			"resource claim",
 			"",
@@ -616,20 +670,20 @@ func newTestDRAManager(tCtx ktesting.TContext, objects ...apiruntime.Object) *dy
 		resourceSliceTracker,
 		informerFactory)
 
+	handlerOptions := cache.HandlerOptions{Logger: &logger}
 	cache := draManager.DeviceClassResolver().(*extendedresourcecache.ExtendedResourceCache)
-	handle, err := informerFactory.Resource().V1().DeviceClasses().Informer().AddEventHandler(cache)
+	handle, err := informerFactory.Resource().V1().DeviceClasses().Informer().AddEventHandlerWithOptions(cache, handlerOptions)
 	tCtx.ExpectNoError(err, "add device class informer event handler")
 	tCtx.Cleanup(func() {
 		_ = informerFactory.Resource().V1().DeviceClasses().Informer().RemoveEventHandler(handle)
 	})
 
-	informerFactory.Start(tCtx.Done())
+	informerFactory.StartWithContext(tCtx)
 	tCtx.Cleanup(func() {
-		tCtx.Cancel("test has completed")
 		// Now we can wait for all goroutines to stop.
 		informerFactory.Shutdown()
 	})
-	informerFactory.WaitForCacheSync(tCtx.Done())
+	informerFactory.WaitForCacheSyncWithContext(tCtx)
 
 	// Wait for full initialization of manager, including
 	// processing of all informer events.
@@ -970,4 +1024,50 @@ func BenchmarkNodeMatchCaching(b *testing.B) {
 			_, _ = scorer.getCachedNodeMatch(testNode.Name, "", false, nodeSelectorStr)
 		}
 	})
+}
+
+func TestCalculateNodeAllocatableRequestSaturatesRequested(t *testing.T) {
+	// Adding the scored pod to a node total already at MaxInt64 must not wrap it
+	// negative, which would read as free capacity.
+	tCtx := ktesting.Init(t)
+
+	node := st.MakeNode().Name("saturated-node").Capacity(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "8",
+		v1.ResourceMemory: "16Gi",
+	}).Obj()
+
+	// Both requests project to MaxInt64, so the node totals saturate.
+	hugePod := st.MakePod().Name("huge").Namespace("ns").UID("huge").
+		Req(map[v1.ResourceName]string{
+			v1.ResourceCPU:    "9223372036854775807",
+			v1.ResourceMemory: "9223372036854775807",
+		}).Obj()
+
+	nodeInfo := framework.NewNodeInfo(hugePod)
+	nodeInfo.SetNode(node)
+
+	if got := nodeInfo.GetNonZeroRequested().GetMilliCPU(); got != math.MaxInt64 {
+		t.Fatalf("precondition: node requested milliCPU = %d, want MaxInt64 (NodeInfo did not saturate)", got)
+	}
+	if got := nodeInfo.GetNonZeroRequested().GetMemory(); got != math.MaxInt64 {
+		t.Fatalf("precondition: node requested memory = %d, want MaxInt64 (NodeInfo did not saturate)", got)
+	}
+
+	scorer := &resourceAllocationScorer{
+		resources: []config.ResourceSpec{
+			{Name: string(v1.ResourceCPU)},
+			{Name: string(v1.ResourceMemory)},
+		},
+	}
+
+	requested, allocated, _ := scorer.calculateNodeAllocatableRequest(tCtx, nodeInfo, []int64{1, 1}, nil)
+
+	for i, name := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
+		if allocated[i] != math.MaxInt64 {
+			t.Errorf("%s: allocated = %d, want MaxInt64", name, allocated[i])
+		}
+		if requested[i] != math.MaxInt64 {
+			t.Errorf("%s: requested = %d, want MaxInt64; a wrap to a negative reads as spare capacity", name, requested[i])
+		}
+	}
 }

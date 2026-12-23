@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	appsinformers "k8s.io/client-go/informers/apps/v1"
 	coordinformers "k8s.io/client-go/informers/coordination/v1"
@@ -40,14 +41,16 @@ import (
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	testcore "k8s.io/client-go/testing"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/ktesting"
 	kubeletapis "k8s.io/kubelet/pkg/apis"
 	"k8s.io/kubernetes/pkg/controller"
 	"k8s.io/kubernetes/pkg/controller/nodelifecycle/scheduler"
 	"k8s.io/kubernetes/pkg/controller/testutil"
 	controllerutil "k8s.io/kubernetes/pkg/controller/util/node"
+	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/util/node"
 	taintutils "k8s.io/kubernetes/pkg/util/taints"
-	"k8s.io/kubernetes/test/utils/ktesting"
 	"k8s.io/utils/ptr"
 )
 
@@ -150,21 +153,20 @@ func newNodeLifecycleControllerFromClient(
 	daemonSetInformer := factory.Apps().V1().DaemonSets()
 	podInformer := factory.Core().V1().Pods()
 
-	nc, err := NewNodeLifecycleController(
-		ctx,
-		leaseInformer,
-		podInformer,
-		nodeInformer,
-		daemonSetInformer,
-		kubeClient,
-		nodeMonitorPeriod,
-		nodeStartupGracePeriod,
-		nodeMonitorGracePeriod,
-		evictionLimiterQPS,
-		secondaryEvictionLimiterQPS,
-		largeClusterThreshold,
-		unhealthyZoneThreshold,
-	)
+	nc, err := NewNodeLifecycleController(ctx, ControllerOptions{
+		LeaseInformer:               leaseInformer,
+		PodInformer:                 podInformer,
+		NodeInformer:                nodeInformer,
+		DaemonSetInformer:           daemonSetInformer,
+		KubeClient:                  kubeClient,
+		NodeMonitorPeriod:           nodeMonitorPeriod,
+		NodeStartupGracePeriod:      nodeStartupGracePeriod,
+		NodeMonitorGracePeriod:      nodeMonitorGracePeriod,
+		EvictionLimiterQPS:          evictionLimiterQPS,
+		SecondaryEvictionLimiterQPS: secondaryEvictionLimiterQPS,
+		LargeClusterThreshold:       largeClusterThreshold,
+		UnhealthyZoneThreshold:      unhealthyZoneThreshold,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1283,6 +1285,9 @@ func TestMonitorNodeHealthUpdateStatus(t *testing.T) {
 func TestMonitorNodeHealthUpdateNodeAndPodStatusWithLease(t *testing.T) {
 	nodeCreationTime := metav1.Date(2012, 1, 1, 0, 0, 0, 0, time.UTC)
 	fakeNow := metav1.Date(2015, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NodeControllerLeaseCircuitBreaker, true)
+
 	testcases := []struct {
 		description             string
 		fakeNodeHandler         *testutil.FakeNodeHandler
@@ -1290,6 +1295,8 @@ func TestMonitorNodeHealthUpdateNodeAndPodStatusWithLease(t *testing.T) {
 		timeToPass              time.Duration
 		newNodeStatus           v1.NodeStatus
 		newLease                *coordv1.Lease
+		apiServerLease          *coordv1.Lease
+		newAPIServerLease       *coordv1.Lease
 		expectedRequestCount    int
 		expectedNodes           []*v1.Node
 		expectedPodStatusUpdate bool
@@ -1767,6 +1774,180 @@ func TestMonitorNodeHealthUpdateNodeAndPodStatusWithLease(t *testing.T) {
 			},
 			expectedPodStatusUpdate: true,
 		},
+		// Node created long time ago, with status updated by kubelet exceeds grace period.
+		// Node lease is expired in cache, but fresh in API server.
+		// Expect no action from node controller (within monitor grace period) because of double check.
+		{
+			description: "Node created long time ago, with status updated by kubelet exceeds grace period. Node lease is expired in cache, but fresh in API server.",
+			fakeNodeHandler: &testutil.FakeNodeHandler{
+				Existing: []*v1.Node{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:              "node0",
+							CreationTimestamp: nodeCreationTime,
+						},
+						Status: v1.NodeStatus{
+							Conditions: []v1.NodeCondition{
+								{
+									Type:               v1.NodeReady,
+									Status:             v1.ConditionTrue,
+									LastHeartbeatTime:  fakeNow,
+									LastTransitionTime: fakeNow,
+								},
+							},
+							Capacity: v1.ResourceList{
+								v1.ResourceName(v1.ResourceCPU):    resource.MustParse("10"),
+								v1.ResourceName(v1.ResourceMemory): resource.MustParse("10G"),
+							},
+						},
+					},
+				},
+				Clientset: fake.NewSimpleClientset(&v1.PodList{Items: []v1.Pod{*testutil.NewPod("pod0", "node0")}}),
+			},
+			lease:      createNodeLease("node0", metav1.NewMicroTime(fakeNow.Time)),
+			timeToPass: time.Hour,
+			newNodeStatus: v1.NodeStatus{
+				Conditions: []v1.NodeCondition{
+					{
+						Type:               v1.NodeReady,
+						Status:             v1.ConditionTrue,
+						LastHeartbeatTime:  fakeNow,
+						LastTransitionTime: fakeNow,
+					},
+				},
+				Capacity: v1.ResourceList{
+					v1.ResourceName(v1.ResourceCPU):    resource.MustParse("10"),
+					v1.ResourceName(v1.ResourceMemory): resource.MustParse("10G"),
+				},
+			},
+			newLease: func() *coordv1.Lease {
+				l := createNodeLease("node0", metav1.NewMicroTime(fakeNow.Time))
+				l.ResourceVersion = "50"
+				return l
+			}(),
+			apiServerLease: func() *coordv1.Lease {
+				l := createNodeLease("node0", metav1.NewMicroTime(fakeNow.Time))
+				l.ResourceVersion = "50"
+				return l
+			}(),
+			newAPIServerLease: func() *coordv1.Lease {
+				l := createNodeLease("node0", metav1.NewMicroTime(fakeNow.Time.Add(time.Hour)))
+				l.ResourceVersion = "100"
+				return l
+			}(),
+			expectedRequestCount: 2, // List nodes + List nodes + GET lease (GET not counted)
+			expectedNodes: []*v1.Node{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "node0",
+						CreationTimestamp: nodeCreationTime,
+					},
+					Status: v1.NodeStatus{
+						Conditions: []v1.NodeCondition{
+							{
+								Type:               v1.NodeReady,
+								Status:             v1.ConditionTrue,
+								LastHeartbeatTime:  fakeNow,
+								LastTransitionTime: fakeNow,
+							},
+						},
+						Capacity: v1.ResourceList{
+							v1.ResourceName(v1.ResourceCPU):    resource.MustParse("10"),
+							v1.ResourceName(v1.ResourceMemory): resource.MustParse("10G"),
+						},
+					},
+				},
+			},
+			expectedPodStatusUpdate: false,
+		},
+		// Node lease expired in cache but fresh in API server. EnsureReady should skip on second run.
+		{
+			description: "Node lease expired in cache but fresh in API server. EnsureReady should skip on second run.",
+			fakeNodeHandler: &testutil.FakeNodeHandler{
+				Existing: []*v1.Node{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:              "node0",
+							CreationTimestamp: nodeCreationTime,
+						},
+						Status: v1.NodeStatus{
+							Conditions: []v1.NodeCondition{
+								{
+									Type:               v1.NodeReady,
+									Status:             v1.ConditionTrue,
+									LastHeartbeatTime:  fakeNow,
+									LastTransitionTime: fakeNow,
+								},
+							},
+							Capacity: v1.ResourceList{
+								v1.ResourceName(v1.ResourceCPU):    resource.MustParse("10"),
+								v1.ResourceName(v1.ResourceMemory): resource.MustParse("10G"),
+							},
+						},
+					},
+				},
+				Clientset: fake.NewSimpleClientset(&v1.PodList{Items: []v1.Pod{*testutil.NewPod("pod0", "node0")}}),
+			},
+			lease: func() *coordv1.Lease {
+				l := createNodeLease("node0", metav1.NewMicroTime(fakeNow.Time.Add(-60*time.Second)))
+				l.ResourceVersion = "50"
+				return l
+			}(),
+			timeToPass: 1 * time.Second,
+			newNodeStatus: v1.NodeStatus{
+				Conditions: []v1.NodeCondition{
+					{
+						Type:               v1.NodeReady,
+						Status:             v1.ConditionTrue,
+						LastHeartbeatTime:  fakeNow,
+						LastTransitionTime: fakeNow,
+					},
+				},
+				Capacity: v1.ResourceList{
+					v1.ResourceName(v1.ResourceCPU):    resource.MustParse("10"),
+					v1.ResourceName(v1.ResourceMemory): resource.MustParse("10G"),
+				},
+			},
+			newLease: func() *coordv1.Lease {
+				l := createNodeLease("node0", metav1.NewMicroTime(fakeNow.Time.Add(-60*time.Second)))
+				l.ResourceVersion = "50"
+				return l
+			}(),
+			apiServerLease: func() *coordv1.Lease {
+				l := createNodeLease("node0", metav1.NewMicroTime(fakeNow.Time))
+				l.ResourceVersion = "100"
+				return l
+			}(),
+			newAPIServerLease: func() *coordv1.Lease {
+				l := createNodeLease("node0", metav1.NewMicroTime(fakeNow.Time))
+				l.ResourceVersion = "100"
+				return l
+			}(),
+			expectedRequestCount: 2, // List nodes + List nodes (GET lease not counted)
+			expectedNodes: []*v1.Node{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:              "node0",
+						CreationTimestamp: nodeCreationTime,
+					},
+					Status: v1.NodeStatus{
+						Conditions: []v1.NodeCondition{
+							{
+								Type:               v1.NodeReady,
+								Status:             v1.ConditionTrue,
+								LastHeartbeatTime:  fakeNow,
+								LastTransitionTime: fakeNow,
+							},
+						},
+						Capacity: v1.ResourceList{
+							v1.ResourceName(v1.ResourceCPU):    resource.MustParse("10"),
+							v1.ResourceName(v1.ResourceMemory): resource.MustParse("10G"),
+						},
+					},
+				},
+			},
+			expectedPodStatusUpdate: false,
+		},
 	}
 
 	for _, item := range testcases {
@@ -1792,6 +1973,12 @@ func TestMonitorNodeHealthUpdateNodeAndPodStatusWithLease(t *testing.T) {
 			if err := nodeController.syncLeaseStore(item.lease); err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
+			if item.apiServerLease != nil {
+				_, err := item.fakeNodeHandler.CoordinationV1().Leases(v1.NamespaceNodeLease).Create(tCtx, item.apiServerLease, metav1.CreateOptions{})
+				if err != nil {
+					t.Fatalf("unexpected error creating lease in fake client: %v", err)
+				}
+			}
 			if err := nodeController.monitorNodeHealth(tCtx); err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -1803,6 +1990,12 @@ func TestMonitorNodeHealthUpdateNodeAndPodStatusWithLease(t *testing.T) {
 				}
 				if err := nodeController.syncLeaseStore(item.newLease); err != nil {
 					t.Fatalf("unexpected error: %v", err)
+				}
+				if item.newAPIServerLease != nil {
+					_, err := item.fakeNodeHandler.CoordinationV1().Leases(v1.NamespaceNodeLease).Update(tCtx, item.newAPIServerLease, metav1.UpdateOptions{})
+					if err != nil {
+						t.Fatalf("unexpected error updating lease in fake client: %v", err)
+					}
 				}
 				if err := nodeController.monitorNodeHealth(tCtx); err != nil {
 					t.Fatalf("unexpected error: %v", err)
@@ -2098,6 +2291,67 @@ func TestMonitorNodeHealthMarkPodsNotReadyWithWorkerSize(t *testing.T) {
 		if podStatusUpdates != expectedPodStatusUpdates {
 			t.Errorf("Case[%d] expect pod status updated to be %v, but got %v", i, expectedPodStatusUpdates, podStatusUpdates)
 		}
+	}
+}
+
+func TestMonitorNodeHealthRemovesDeletedNodeHealth(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	fakeNow := metav1.Date(2015, 1, 1, 12, 0, 0, 0, time.UTC)
+	fakeNodeHandler := &testutil.FakeNodeHandler{
+		Existing: []*v1.Node{
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "node0",
+					CreationTimestamp: fakeNow,
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "node1",
+					CreationTimestamp: fakeNow,
+				},
+			},
+		},
+		Clientset: fake.NewSimpleClientset(&v1.PodList{}),
+	}
+	nodeController, _ := newNodeLifecycleControllerFromClient(
+		tCtx,
+		fakeNodeHandler,
+		testRateLimiterQPS,
+		testRateLimiterQPS,
+		testLargeClusterThreshold,
+		testUnhealthyThreshold,
+		testNodeMonitorGracePeriod,
+		testNodeStartupGracePeriod,
+		testNodeMonitorPeriod)
+	nodeController.now = func() metav1.Time { return fakeNow }
+	nodeController.recorder = testutil.NewFakeRecorder()
+	nodeController.getPodsAssignedToNode = fakeGetPodsAssignedToNode(fakeNodeHandler.Clientset)
+
+	if err := nodeController.syncNodeStore(fakeNodeHandler); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := nodeController.monitorNodeHealth(tCtx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, name := range []string{"node0", "node1"} {
+		if nodeController.nodeHealthMap.getDeepCopy(name) == nil {
+			t.Fatalf("expected node health of %s to be recorded", name)
+		}
+	}
+
+	fakeNodeHandler.Existing = fakeNodeHandler.Existing[:1]
+	if err := nodeController.syncNodeStore(fakeNodeHandler); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := nodeController.monitorNodeHealth(tCtx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if nodeController.nodeHealthMap.getDeepCopy("node0") == nil {
+		t.Errorf("expected node health of node0 to be kept")
+	}
+	if nodeController.nodeHealthMap.getDeepCopy("node1") != nil {
+		t.Errorf("expected node health of deleted node1 to be removed")
 	}
 }
 
@@ -3897,6 +4151,91 @@ func TestProcessPodMarkPodNotReady(t *testing.T) {
 			}
 			if podStatusUpdated != item.expectedPodStatusUpdate {
 				t.Errorf("expect pod status updated to be %v, but got %v", item.expectedPodStatusUpdate, podStatusUpdated)
+			}
+		})
+	}
+}
+
+func TestNewNodeLifecycleControllerValidation(t *testing.T) {
+	validOpts := func(kubeClient clientset.Interface) (ControllerOptions, informers.SharedInformerFactory) {
+		factory := informers.NewSharedInformerFactory(kubeClient, controller.NoResyncPeriodFunc())
+		return ControllerOptions{
+			LeaseInformer:               factory.Coordination().V1().Leases(),
+			PodInformer:                 factory.Core().V1().Pods(),
+			NodeInformer:                factory.Core().V1().Nodes(),
+			DaemonSetInformer:           factory.Apps().V1().DaemonSets(),
+			KubeClient:                  kubeClient,
+			NodeMonitorPeriod:           testNodeMonitorPeriod,
+			NodeStartupGracePeriod:      testNodeStartupGracePeriod,
+			NodeMonitorGracePeriod:      testNodeMonitorGracePeriod,
+			EvictionLimiterQPS:          testRateLimiterQPS,
+			SecondaryEvictionLimiterQPS: testRateLimiterQPS,
+			LargeClusterThreshold:       testLargeClusterThreshold,
+			UnhealthyZoneThreshold:      testUnhealthyThreshold,
+		}, factory
+	}
+
+	cases := []struct {
+		name    string
+		mutate  func(t *testing.T, ctx context.Context, opts *ControllerOptions, factory informers.SharedInformerFactory)
+		wantErr bool
+	}{
+		{
+			name:    "valid options",
+			mutate:  func(_ *testing.T, _ context.Context, _ *ControllerOptions, _ informers.SharedInformerFactory) {},
+			wantErr: false,
+		},
+		{
+			name: "nil LeaseInformer",
+			mutate: func(_ *testing.T, _ context.Context, opts *ControllerOptions, _ informers.SharedInformerFactory) {
+				opts.LeaseInformer = nil
+			},
+			wantErr: true,
+		},
+		{
+			name: "nil PodInformer",
+			mutate: func(_ *testing.T, _ context.Context, opts *ControllerOptions, _ informers.SharedInformerFactory) {
+				opts.PodInformer = nil
+			},
+			wantErr: true,
+		},
+		{
+			name: "nil NodeInformer",
+			mutate: func(_ *testing.T, _ context.Context, opts *ControllerOptions, _ informers.SharedInformerFactory) {
+				opts.NodeInformer = nil
+			},
+			wantErr: true,
+		},
+		{
+			name: "nil DaemonSetInformer",
+			mutate: func(_ *testing.T, _ context.Context, opts *ControllerOptions, _ informers.SharedInformerFactory) {
+				opts.DaemonSetInformer = nil
+			},
+			wantErr: true,
+		},
+		{
+			name: "stopped pod informer without nodeName indexer",
+			mutate: func(_ *testing.T, _ context.Context, opts *ControllerOptions, factory informers.SharedInformerFactory) {
+				_ = opts.PodInformer.Informer()
+				stopCh := make(chan struct{})
+				factory.Start(stopCh)
+				close(stopCh)
+				factory.Shutdown()
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			kubeClient := fake.NewSimpleClientset()
+			opts, factory := validOpts(kubeClient)
+			tc.mutate(t, tCtx, &opts, factory)
+
+			_, err := NewNodeLifecycleController(tCtx, opts)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("NewNodeLifecycleController() error = %v, wantErr %v", err, tc.wantErr)
 			}
 		})
 	}

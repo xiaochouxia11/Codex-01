@@ -28,7 +28,9 @@ import (
 // CategoryExpander maps category strings to GroupResources.
 // Categories are classification or 'tag' of a group of resources.
 //
-// Deprecated: use CategoryExpanderWithContext instead.
+// CategoryExpanderWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use CategoryExpanderWithContext instead.
 type CategoryExpander interface {
 	Expand(category string) ([]schema.GroupResource, bool)
 }
@@ -40,9 +42,6 @@ type CategoryExpanderWithContext interface {
 }
 
 func ToCategoryExpanderWithContext(c CategoryExpander) CategoryExpanderWithContext {
-	if c == nil {
-		return nil
-	}
 	if c == nil {
 		return nil
 	}
@@ -79,7 +78,7 @@ func (e SimpleCategoryExpander) Expand(category string) ([]schema.GroupResource,
 	return ret, ok
 }
 
-// Expand fulfills CategoryExpanderWithContext
+// ExpandWithContext fulfills CategoryExpanderWithContext
 func (e SimpleCategoryExpander) ExpandWithContext(ctx context.Context, category string) ([]schema.GroupResource, bool) {
 	return e.Expand(category)
 }
@@ -94,7 +93,9 @@ type discoveryCategoryExpander struct {
 // the API, found through the discovery client. In case of any error or no category found (which likely
 // means we're at a cluster prior to categories support, fallback to the expander provided.
 //
-// Deprecated: use NewDiscoveryCategoryExpanderWithContext instead.
+// NewDiscoveryCategoryExpanderWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use NewDiscoveryCategoryExpanderWithContext instead.
 func NewDiscoveryCategoryExpander(client discovery.DiscoveryInterface) CategoryExpander {
 	return newDiscoveryCategoryExpander(discovery.ToDiscoveryInterfaceWithContext(client))
 }
@@ -115,7 +116,9 @@ func newDiscoveryCategoryExpander(client discovery.DiscoveryInterfaceWithContext
 
 // Expand fulfills CategoryExpander
 //
-// Deprecated: use ExpandWithContext instead.
+// ExpandWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ExpandWithContext instead.
 func (e discoveryCategoryExpander) Expand(category string) ([]schema.GroupResource, bool) {
 	return e.ExpandWithContext(context.Background(), category)
 }
@@ -155,7 +158,9 @@ func (e discoveryCategoryExpander) ExpandWithContext(ctx context.Context, catego
 // UnionCategoryExpander implements CategoryExpander interface.
 // It maps given category string to union of expansions returned by all the CategoryExpanders in the list.
 //
-// Deprecated: use UnionCategoryWithContext instead.
+// UnionCategoryExpanderWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use UnionCategoryExpanderWithContext instead.
 type UnionCategoryExpander []CategoryExpander
 
 var _ CategoryExpander = UnionCategoryExpander{}

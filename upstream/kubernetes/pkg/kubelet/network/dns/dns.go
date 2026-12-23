@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,7 +59,7 @@ const (
 
 // Configurer is used for setting up DNS resolver configuration when launching pods.
 type Configurer struct {
-	recorder         record.EventRecorder
+	recorder         record.EventRecorderLogger
 	getHostDNSConfig func(klog.Logger, string) (*runtimeapi.DNSConfig, error)
 	nodeRef          *v1.ObjectReference
 	nodeIPs          []net.IP
@@ -74,7 +75,7 @@ type Configurer struct {
 }
 
 // NewConfigurer returns a DNS configurer for launching pods.
-func NewConfigurer(recorder record.EventRecorder, nodeRef *v1.ObjectReference, nodeIPs []net.IP, clusterDNS []net.IP, clusterDomain, resolverConfig string) *Configurer {
+func NewConfigurer(recorder record.EventRecorderLogger, nodeRef *v1.ObjectReference, nodeIPs []net.IP, clusterDNS []net.IP, clusterDomain, resolverConfig string) *Configurer {
 	return &Configurer{
 		recorder:         recorder,
 		getHostDNSConfig: getHostDNSConfig,
@@ -140,7 +141,7 @@ func (c *Configurer) formDNSSearchFitsLimits(logger klog.Logger, composedSearch 
 
 	if limitsExceeded {
 		err := fmt.Errorf("Search Line limits were exceeded, some search paths have been omitted, the applied search line is: %s", strings.Join(composedSearch, " "))
-		c.recorder.Event(pod, v1.EventTypeWarning, "DNSConfigForming", err.Error())
+		c.recorder.WithLogger(logger).Event(pod, v1.EventTypeWarning, "DNSConfigForming", err.Error())
 		logger.Error(err, "Search Line limits exceeded")
 	}
 	return composedSearch
@@ -150,7 +151,7 @@ func (c *Configurer) formDNSNameserversFitsLimits(logger klog.Logger, nameserver
 	if len(nameservers) > validation.MaxDNSNameservers {
 		nameservers = nameservers[0:validation.MaxDNSNameservers]
 		err := fmt.Errorf("Nameserver limits were exceeded, some nameservers have been omitted, the applied nameserver line is: %s", strings.Join(nameservers, " "))
-		c.recorder.Event(pod, v1.EventTypeWarning, "DNSConfigForming", err.Error())
+		c.recorder.WithLogger(logger).Event(pod, v1.EventTypeWarning, "DNSConfigForming", err.Error())
 		logger.Error(err, "Nameserver limits exceeded")
 	}
 	return nameservers
@@ -178,7 +179,7 @@ func (c *Configurer) generateSearchesForDNSClusterFirst(hostSearch []string, pod
 func (c *Configurer) CheckLimitsForResolvConf(logger klog.Logger) {
 	f, err := os.Open(c.ResolverConfig)
 	if err != nil {
-		c.recorder.Event(c.nodeRef, v1.EventTypeWarning, "CheckLimitsForResolvConf", err.Error())
+		c.recorder.WithLogger(logger).Event(c.nodeRef, v1.EventTypeWarning, "CheckLimitsForResolvConf", err.Error())
 		logger.V(4).Info("Check limits for resolv.conf failed at file open", "err", err)
 		return
 	}
@@ -186,7 +187,7 @@ func (c *Configurer) CheckLimitsForResolvConf(logger klog.Logger) {
 
 	_, hostSearch, _, err := parseResolvConf(f)
 	if err != nil {
-		c.recorder.Event(c.nodeRef, v1.EventTypeWarning, "CheckLimitsForResolvConf", err.Error())
+		c.recorder.WithLogger(logger).Event(c.nodeRef, v1.EventTypeWarning, "CheckLimitsForResolvConf", err.Error())
 		logger.V(4).Info("Check limits for resolv.conf failed at parse resolv.conf", "err", err)
 		return
 	}
@@ -199,7 +200,7 @@ func (c *Configurer) CheckLimitsForResolvConf(logger klog.Logger) {
 
 	if len(hostSearch) > domainCountLimit {
 		log := fmt.Sprintf("Resolv.conf file '%s' contains search line consisting of more than %d domains!", c.ResolverConfig, domainCountLimit)
-		c.recorder.Event(c.nodeRef, v1.EventTypeWarning, "CheckLimitsForResolvConf", log)
+		c.recorder.WithLogger(logger).Event(c.nodeRef, v1.EventTypeWarning, "CheckLimitsForResolvConf", log)
 		logger.V(4).Info("Check limits for resolv.conf failed", "eventlog", log)
 		return
 	}
@@ -207,7 +208,7 @@ func (c *Configurer) CheckLimitsForResolvConf(logger klog.Logger) {
 	for _, search := range hostSearch {
 		if len(search) > utilvalidation.DNS1123SubdomainMaxLength {
 			log := fmt.Sprintf("Resolv.conf file %q contains a search path which length is more than allowed %d chars!", c.ResolverConfig, utilvalidation.DNS1123SubdomainMaxLength)
-			c.recorder.Event(c.nodeRef, v1.EventTypeWarning, "CheckLimitsForResolvConf", log)
+			c.recorder.WithLogger(logger).Event(c.nodeRef, v1.EventTypeWarning, "CheckLimitsForResolvConf", log)
 			logger.V(4).Info("Check limits for resolv.conf failed", "eventlog", log)
 			return
 		}
@@ -215,7 +216,7 @@ func (c *Configurer) CheckLimitsForResolvConf(logger klog.Logger) {
 
 	if len(strings.Join(hostSearch, " ")) > maxDNSSearchListChars {
 		log := fmt.Sprintf("Resolv.conf file '%s' contains search line which length is more than allowed %d chars!", c.ResolverConfig, maxDNSSearchListChars)
-		c.recorder.Event(c.nodeRef, v1.EventTypeWarning, "CheckLimitsForResolvConf", log)
+		c.recorder.WithLogger(logger).Event(c.nodeRef, v1.EventTypeWarning, "CheckLimitsForResolvConf", log)
 		logger.V(4).Info("Check limits for resolv.conf failed", "eventlog", log)
 		return
 	}
@@ -382,6 +383,45 @@ func appendDNSConfig(existingDNSConfig *runtimeapi.DNSConfig, dnsConfig *v1.PodD
 	return existingDNSConfig
 }
 
+func filterUnusableInheritedNameservers(logger klog.Logger, nameservers []string) []string {
+	filteredNameservers := make([]string, 0, len(nameservers))
+	for _, nameserver := range nameservers {
+		addr, err := netip.ParseAddr(nameserver)
+		// A nameserver line must be an IP address. Drop values that do not
+		// parse, they can never work as a pod nameserver.
+		// Ref: https://man7.org/linux/man-pages/man5/resolv.conf.5.html
+		if err != nil {
+			logger.V(4).Info("Removed inherited invalid nameserver from pod DNS config", "nameserver", nameserver)
+			continue
+		}
+		// Scoped/zoned addresses are associated to the host network namespace.
+		// The zone is a host interface index that does not exist in the pod netns.
+		if addr.Zone() != "" {
+			logger.V(4).Info("Removed inherited zoned nameserver from pod DNS config", "nameserver", nameserver)
+			continue
+		}
+		filteredNameservers = append(filteredNameservers, nameserver)
+	}
+	return filteredNameservers
+}
+
+// loopbackNameservers returns localhost nameservers derived from the node IPs,
+// falling back to 127.0.0.1 when no node IPs are set.
+func (c *Configurer) loopbackNameservers() []string {
+	servers := []string{}
+	for _, nodeIP := range c.nodeIPs {
+		if utilnet.IsIPv6(nodeIP) {
+			servers = append(servers, "::1")
+		} else {
+			servers = append(servers, "127.0.0.1")
+		}
+	}
+	if len(servers) == 0 {
+		servers = append(servers, "127.0.0.1")
+	}
+	return servers
+}
+
 // GetPodDNS returns DNS settings for the pod.
 func (c *Configurer) GetPodDNS(ctx context.Context, pod *v1.Pod) (*runtimeapi.DNSConfig, error) {
 	logger := klog.FromContext(ctx)
@@ -416,8 +456,8 @@ func (c *Configurer) GetPodDNS(ctx context.Context, pod *v1.Pod) (*runtimeapi.DN
 		}
 		// clusterDNS is not known. Pod with ClusterDNSFirst Policy cannot be created.
 		nodeErrorMsg := fmt.Sprintf("kubelet does not have ClusterDNS IP configured and cannot create Pod using %q policy. Falling back to %q policy.", v1.DNSClusterFirst, v1.DNSDefault)
-		c.recorder.Eventf(c.nodeRef, v1.EventTypeWarning, "MissingClusterDNS", nodeErrorMsg)
-		c.recorder.Eventf(pod, v1.EventTypeWarning, "MissingClusterDNS", "pod: %q. %s", format.Pod(pod), nodeErrorMsg)
+		c.recorder.WithLogger(logger).Eventf(c.nodeRef, v1.EventTypeWarning, "MissingClusterDNS", "%s", nodeErrorMsg)
+		c.recorder.WithLogger(logger).Eventf(pod, v1.EventTypeWarning, "MissingClusterDNS", "pod: %q. %s", format.Pod(pod), nodeErrorMsg)
 		// Fallback to DNSDefault.
 		fallthrough
 	case podDNSHost:
@@ -429,17 +469,17 @@ func (c *Configurer) GetPodDNS(ctx context.Context, pod *v1.Pod) (*runtimeapi.DN
 		// local machine". A nameserver setting of localhost is equivalent to
 		// this documented behavior.
 		if c.ResolverConfig == "" {
-			for _, nodeIP := range c.nodeIPs {
-				if utilnet.IsIPv6(nodeIP) {
-					dnsConfig.Servers = append(dnsConfig.Servers, "::1")
-				} else {
-					dnsConfig.Servers = append(dnsConfig.Servers, "127.0.0.1")
-				}
-			}
-			if len(dnsConfig.Servers) == 0 {
-				dnsConfig.Servers = append(dnsConfig.Servers, "127.0.0.1")
-			}
+			dnsConfig.Servers = c.loopbackNameservers()
 			dnsConfig.Searches = []string{"."}
+		} else if !kubecontainer.IsHostNetworkPod(pod) {
+			// Filter only inherited host servers. Explicit pod.spec.dnsConfig
+			// nameservers are appended below and left untouched.
+			dnsConfig.Servers = filterUnusableInheritedNameservers(logger, dnsConfig.Servers)
+			if len(dnsConfig.Servers) == 0 {
+				// Consistent with empty resolv-conf: fall back to localhost
+				// when filtering removes every inherited server.
+				dnsConfig.Servers = c.loopbackNameservers()
+			}
 		}
 	}
 

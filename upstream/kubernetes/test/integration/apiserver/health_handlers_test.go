@@ -22,7 +22,7 @@ import (
 	"testing"
 
 	kubernetes "k8s.io/client-go/kubernetes"
-	"k8s.io/kubernetes/test/utils/ktesting"
+	"k8s.io/ktesting"
 )
 
 // TestHealthHandler tests /health?verbose with etcd overrides servers.
@@ -56,6 +56,28 @@ func TestHealthHandler(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "[+]etcd ok") {
 		t.Errorf("Health check result should contain etcd ok. Raw: %v", string(raw))
+	}
+}
+
+func TestHealthHandlerLoopbackServingCertificate(t *testing.T) {
+	_, c, _, teardownFn := setup(t)
+	defer teardownFn()
+
+	paths := []string{
+		"/healthz",
+		"/livez",
+	}
+
+	for _, path := range paths {
+		raw := readinessCheck(t, c, path, "")
+		if !strings.Contains(string(raw), "[+]loopback-serving-certificate ok") {
+			t.Errorf("%s result should contain loopback-serving-certificate ok. Raw: %v", path, string(raw))
+		}
+	}
+
+	raw := readinessCheck(t, c, "/readyz", "")
+	if strings.Contains(string(raw), "[+]loopback-serving-certificate ok") {
+		t.Errorf("/readyz result should not contain loopback-serving-certificate ok. Raw: %v", string(raw))
 	}
 }
 

@@ -31,8 +31,8 @@ import (
 	"time"
 
 	authenticationv1 "k8s.io/api/authentication/v1"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	apiextensionsclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
+	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
+	apiextensionsclientset "k8s.io/apiextensions-api/pkg/client/clientset/clientset"
 	"k8s.io/apiextensions-apiserver/test/integration/fixtures"
 	auditinternal "k8s.io/apiserver/pkg/apis/audit"
 	auditv1 "k8s.io/apiserver/pkg/apis/audit/v1"
@@ -509,7 +509,7 @@ func Test_ValidateAnnotationsAndWarnings(t *testing.T) {
 			checkExpectedError(t, err, testcase.err)
 			checkFailureReason(t, err, testcase.failureReason)
 			checkExpectedWarnings(t, warnHandler, testcase.warnings)
-			checkAuditEvents(t, logFile, expectedAuditEvents(testcase.auditAnnotations, ns, code), auditAnnotationFilter)
+			checkAuditEvents(t, logFile, expectedAuditEvents(testcase.auditAnnotations, ns, testcase.err, code), auditAnnotationFilter)
 		})
 	}
 }
@@ -2230,7 +2230,7 @@ func Test_CostLimitForValidation(t *testing.T) {
 // generate n validation rules with provided expression
 func generateValidationsWithAuthzCheck(num int, exp string) []admissionregistrationv1.Validation {
 	var validations = make([]admissionregistrationv1.Validation, num)
-	for i := 0; i < num; i++ {
+	for i := range num {
 		validations[i].Expression = exp
 	}
 	return validations
@@ -2458,7 +2458,7 @@ func Test_ValidateSecondaryAuthorization(t *testing.T) {
 		rbac             *rbacv1.PolicyRule
 		expression       string
 		allowed          bool
-		extraAccountFn   func(t *testing.T, adminClient *clientset.Clientset, clientConfig *rest.Config, rules []rbacv1.PolicyRule) *clientset.Clientset
+		extraAccountFn   func(t utils.TB, adminClient *clientset.Clientset, clientConfig *rest.Config, rules []rbacv1.PolicyRule) *clientset.Clientset
 		extraAccountRbac *rbacv1.PolicyRule
 	}{
 		{
@@ -2507,7 +2507,7 @@ func Test_ValidateSecondaryAuthorization(t *testing.T) {
 
 	for i, testcase := range testcases {
 		t.Run(testcase.name, func(t *testing.T) {
-			clients := map[string]func(t *testing.T, adminClient *clientset.Clientset, clientConfig *rest.Config, rules []rbacv1.PolicyRule) *clientset.Clientset{
+			clients := map[string]func(t utils.TB, adminClient *clientset.Clientset, clientConfig *rest.Config, rules []rbacv1.PolicyRule) *clientset.Clientset{
 				"user":           secondaryAuthorizationUserClient,
 				"serviceaccount": secondaryAuthorizationServiceAccountClient,
 			}
@@ -2609,7 +2609,7 @@ func TestCRDsOnStartup(t *testing.T) {
 	}
 
 	// Create a bunch of fake CRDs to make the initial startup sync take a long time
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		crd := myCRD.DeepCopy()
 		crd.Name = fmt.Sprintf("foos%d.cr.bar.com", i)
 		crd.Spec.Names.Plural = fmt.Sprintf("foos%d", i)
@@ -2890,7 +2890,7 @@ contexts:
 	}
 }
 
-func secondaryAuthorizationUserClient(t *testing.T, adminClient *clientset.Clientset, clientConfig *rest.Config, rules []rbacv1.PolicyRule) *clientset.Clientset {
+func secondaryAuthorizationUserClient(t utils.TB, adminClient *clientset.Clientset, clientConfig *rest.Config, rules []rbacv1.PolicyRule) *clientset.Clientset {
 	clientConfig = rest.CopyConfig(clientConfig)
 	clientConfig.Impersonate = rest.ImpersonationConfig{
 		UserName: "alice",
@@ -2904,7 +2904,7 @@ func secondaryAuthorizationUserClient(t *testing.T, adminClient *clientset.Clien
 	return client
 }
 
-func secondaryAuthorizationServiceAccountClient(t *testing.T, adminClient *clientset.Clientset, clientConfig *rest.Config, rules []rbacv1.PolicyRule) *clientset.Clientset {
+func secondaryAuthorizationServiceAccountClient(t utils.TB, adminClient *clientset.Clientset, clientConfig *rest.Config, rules []rbacv1.PolicyRule) *clientset.Clientset {
 	return authutil.ServiceAccountClient("default", "test-service-acct")(t, adminClient, clientConfig, rules)
 }
 
@@ -3219,7 +3219,7 @@ func withBindingExistsLabels(labels []string, policy *admissionregistrationv1.Va
 
 func buildExistsSelector(labels []string) []metav1.LabelSelectorRequirement {
 	matchExprs := make([]metav1.LabelSelectorRequirement, len(labels))
-	for i := 0; i < len(labels); i++ {
+	for i := range labels {
 		matchExprs[i].Key = labels[i]
 		matchExprs[i].Operator = metav1.LabelSelectorOpExists
 	}
@@ -3412,23 +3412,25 @@ func (w *warningHandler) HandleWarningHeader(code int, _ string, message string)
 	w.warnings.Insert(message)
 }
 
-func expectedAuditEvents(auditAnnotations map[string]string, ns string, code int32) []utils.AuditEvent {
+func expectedAuditEvents(auditAnnotations map[string]string, ns, msg string, code int32) []utils.AuditEvent {
 	return []utils.AuditEvent{
 		{
-			Level:                  auditinternal.LevelRequest,
-			Stage:                  auditinternal.StageResponseComplete,
-			RequestURI:             fmt.Sprintf("/api/v1/namespaces/%s/configmaps", ns),
-			Verb:                   "create",
-			Code:                   code,
-			User:                   "system:apiserver",
-			ImpersonatedUser:       testReinvocationClientUsername,
-			ImpersonatedGroups:     "system:authenticated",
-			Resource:               "configmaps",
-			Namespace:              ns,
-			AuthorizeDecision:      "allow",
-			RequestObject:          true,
-			ResponseObject:         false,
-			CustomAuditAnnotations: auditAnnotations,
+			Level:                   auditinternal.LevelRequest,
+			Stage:                   auditinternal.StageResponseComplete,
+			RequestURI:              fmt.Sprintf("/api/v1/namespaces/%s/configmaps", ns),
+			Verb:                    "create",
+			Code:                    code,
+			StatusMessage:           msg,
+			User:                    "system:apiserver",
+			ImpersonatedUser:        testReinvocationClientUsername,
+			ImpersonatedGroups:      "system:authenticated",
+			ImpersonationConstraint: new("impersonate:user-info"),
+			Resource:                "configmaps",
+			Namespace:               ns,
+			AuthorizeDecision:       "allow",
+			RequestObject:           true,
+			ResponseObject:          false,
+			CustomAuditAnnotations:  auditAnnotations,
 		},
 	}
 }

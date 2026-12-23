@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	kubetypes "k8s.io/apimachinery/pkg/types"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
@@ -32,15 +33,21 @@ import (
 
 // FakeRuntimeHelper implements RuntimeHelper interfaces for testing purposes.
 type FakeRuntimeHelper struct {
-	DNSServers      []string
-	DNSSearches     []string
-	DNSOptions      []string
-	HostName        string
-	HostDomain      string
-	PodContainerDir string
-	RuntimeHandlers map[string]kubecontainer.RuntimeHandler
-	Err             error
-	PodStats        map[kubetypes.UID]*statsapi.PodStats
+	DNSServers                        []string
+	DNSSearches                       []string
+	DNSOptions                        []string
+	HostName                          string
+	HostDomain                        string
+	PodContainerDir                   string
+	RuntimeHandlers                   map[string]kubecontainer.RuntimeHandler
+	Err                               error
+	PodStats                          map[kubetypes.UID]*statsapi.PodStats
+	EffectiveEphemeralVolumeLimitFunc func(pod *v1.Pod, volumeName string) (*resource.Quantity, error)
+	// PodSwapStatsByUID is returned by PodSwapStats.
+	PodSwapStatsByUID map[kubetypes.UID]*statsapi.PodStats
+	// PodSwapStatsCalls counts PodSwapStats calls.
+	PodSwapStatsCalls        int
+	CleanedSubPathContainers []string
 }
 
 func (f *FakeRuntimeHelper) GenerateRunContainerOptions(_ context.Context, pod *v1.Pod, container *v1.Container, podIP string, podIPs []string, imageVolumes kubecontainer.ImageVolumes) (*kubecontainer.RunContainerOptions, func(), error) {
@@ -55,7 +62,7 @@ func (f *FakeRuntimeHelper) GetPodCgroupParent(pod *v1.Pod) string {
 	return ""
 }
 
-func (f *FakeRuntimeHelper) GetPodDNS(pod *v1.Pod) (*runtimeapi.DNSConfig, error) {
+func (f *FakeRuntimeHelper) GetPodDNS(_ context.Context, pod *v1.Pod) (*runtimeapi.DNSConfig, error) {
 	return &runtimeapi.DNSConfig{
 		Servers:  f.DNSServers,
 		Searches: f.DNSSearches,
@@ -118,7 +125,11 @@ func (f *FakeRuntimeHelper) UnprepareDynamicResources(ctx context.Context, pod *
 	return nil
 }
 
-func (f *FakeRuntimeHelper) SetPodWatchCondition(_ kubetypes.UID, _ string, _ func(*kubecontainer.PodStatus) bool) {
+func (f *FakeRuntimeHelper) RequestPodReinspect(_ kubetypes.UID) {
+	// Not implemented.
+}
+
+func (f *FakeRuntimeHelper) RequestPodRelist(_ kubetypes.UID) {
 	// Not implemented.
 }
 
@@ -127,4 +138,35 @@ func (f *FakeRuntimeHelper) PodCPUAndMemoryStats(_ context.Context, pod *v1.Pod,
 		return stats, nil
 	}
 	return nil, fmt.Errorf("stats for pod %q not found", pod.UID)
+}
+
+func (f *FakeRuntimeHelper) PodSwapStats(_ context.Context, pod *v1.Pod, _ *kubecontainer.PodStatus) (*statsapi.PodStats, error) {
+	f.PodSwapStatsCalls++
+	if stats, ok := f.PodSwapStatsByUID[pod.UID]; ok {
+		return stats, nil
+	}
+	return nil, fmt.Errorf("swap stats for pod %q not found", pod.UID)
+}
+
+func (f *FakeRuntimeHelper) OnPodSandboxReady(_ context.Context, _ *v1.Pod) error {
+	// Not implemented
+	return nil
+}
+
+// ResizeEphemeralVolume is not implemented
+func (f *FakeRuntimeHelper) ResizeEphemeralVolume(pod *v1.Pod, volumeName string) error {
+	return nil
+}
+
+// EffectiveEphemeralVolumeLimit returns the effective size limit for the specified volume.
+func (f *FakeRuntimeHelper) EffectiveEphemeralVolumeLimit(pod *v1.Pod, volumeName string) (*resource.Quantity, error) {
+	if f.EffectiveEphemeralVolumeLimitFunc != nil {
+		return f.EffectiveEphemeralVolumeLimitFunc(pod, volumeName)
+	}
+	return nil, nil
+}
+
+func (f *FakeRuntimeHelper) CleanContainerSubPaths(_ kubetypes.UID, containerName string) error {
+	f.CleanedSubPathContainers = append(f.CleanedSubPathContainers, containerName)
+	return nil
 }

@@ -31,6 +31,7 @@ type groupversion struct {
 }
 
 var (
+	//nolint:staticcheck // Intentionally using the old interface here.
 	_ openapi.GroupVersion            = &groupversion{}
 	_ openapi.GroupVersionWithContext = &groupversion{}
 )
@@ -46,12 +47,18 @@ func newGroupVersion(delegate openapi.GroupVersionWithContext) *groupversion {
 	}
 }
 
-// Deprecated: use SchemaWithContext instead.
+// SchemaWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use SchemaWithContext instead.
 func (g *groupversion) Schema(contentType string) ([]byte, error) {
 	return g.SchemaWithContext(context.Background(), contentType)
 }
 
 func (g *groupversion) SchemaWithContext(ctx context.Context, contentType string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	g.lock.Lock()
 	defer g.lock.Unlock()
 

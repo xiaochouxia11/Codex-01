@@ -22,36 +22,42 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/stretchr/testify/mock"
+
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/version"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	ndf "k8s.io/component-helpers/nodedeclaredfeatures"
+	ndftesting "k8s.io/component-helpers/nodedeclaredfeatures/testing"
 	"k8s.io/klog/v2/ktesting"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
-
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
-	ndf "k8s.io/component-helpers/nodedeclaredfeatures"
-	ndftesting "k8s.io/component-helpers/nodedeclaredfeatures/testing"
 )
 
 // createMockFeature is a helper function to create and configure a MockFeature.
 func createMockFeature(t *testing.T, name string, infer bool, maxVersionStr string) *ndftesting.MockFeature {
 	m := ndftesting.NewMockFeature(t)
-	m.EXPECT().Name().Return(name).Maybe()
-	m.EXPECT().InferForScheduling(mock.Anything).Return(infer).Maybe()
+	m.SetName(name)
+	m.SetInferForScheduling(func(podInfo *ndf.PodInfo) bool { return infer })
 	if maxVersionStr != "" {
-		minVersion := version.MustParseSemantic(maxVersionStr)
-		m.EXPECT().MaxVersion().Return(minVersion).Maybe()
+		m.SetMaxVersion(version.MustParseSemantic(maxVersionStr))
 	} else {
-		m.EXPECT().MaxVersion().Return(nil).Maybe()
+		m.SetMaxVersion(nil)
 	}
 	return m
 }
 
 func TestPreFilter(t *testing.T) {
+	const (
+		feature1 = "TestFeature1"
+		feature2 = "TestFeature2"
+	)
+	mapper := ndf.NewFeatureMapper([]string{feature1, feature2})
+	newFS := func(features ...string) ndf.FeatureSet {
+		return mapper.MustMapSorted(features)
+	}
 	_, ctx := ktesting.NewTestContext(t)
 	testCases := []struct {
 		name              string
@@ -68,7 +74,8 @@ func TestPreFilter(t *testing.T) {
 			pod:               st.MakePod().Name("test-pod").Obj(),
 			componenetVersion: "1.35.0",
 			nodeFeatures: []ndf.Feature{
-				createMockFeature(t, "TestFeature", true, ""),
+				createMockFeature(t, feature1, true, ""),
+				createMockFeature(t, feature2, false, ""),
 			},
 			expectedStatus: fwk.NewStatus(fwk.Skip),
 			expectedState:  nil,
@@ -79,10 +86,11 @@ func TestPreFilter(t *testing.T) {
 			pod:               st.MakePod().Name("test-pod").Obj(),
 			componenetVersion: "1.35.0",
 			nodeFeatures: []ndf.Feature{
-				createMockFeature(t, "TestFeature", true, ""),
+				createMockFeature(t, feature1, true, ""),
+				createMockFeature(t, feature2, false, ""),
 			},
 			expectedStatus: fwk.NewStatus(fwk.Success),
-			expectedState:  &preFilterState{reqs: ndf.NewFeatureSet("TestFeature")},
+			expectedState:  &preFilterState{reqs: newFS(feature1)},
 		},
 		{
 			name:              "Pod with multiple feature requirements",
@@ -90,11 +98,11 @@ func TestPreFilter(t *testing.T) {
 			pod:               st.MakePod().Name("test-pod").Obj(),
 			componenetVersion: "1.35.0",
 			nodeFeatures: []ndf.Feature{
-				createMockFeature(t, "TestFeature1", true, "1.38.0"),
-				createMockFeature(t, "TestFeature2", true, "1.38.0"),
+				createMockFeature(t, feature1, true, "1.38.0"),
+				createMockFeature(t, feature2, true, "1.38.0"),
 			},
 			expectedStatus: fwk.NewStatus(fwk.Success),
-			expectedState:  &preFilterState{reqs: ndf.NewFeatureSet("TestFeature1", "TestFeature2")},
+			expectedState:  &preFilterState{reqs: newFS(feature1, feature2)},
 		},
 		{
 			name:              "Pod with no requirements",
@@ -102,7 +110,8 @@ func TestPreFilter(t *testing.T) {
 			pod:               st.MakePod().Name("test-pod").Obj(),
 			componenetVersion: "1.35.0",
 			nodeFeatures: []ndf.Feature{
-				createMockFeature(t, "TestFeature", false, ""),
+				createMockFeature(t, feature1, false, ""),
+				createMockFeature(t, feature2, false, ""),
 			},
 			expectedStatus: fwk.NewStatus(fwk.Skip),
 			expectedState:  nil,
@@ -113,7 +122,8 @@ func TestPreFilter(t *testing.T) {
 			pod:               st.MakePod().Name("test-pod").Obj(),
 			componenetVersion: "1.34.0",
 			nodeFeatures: []ndf.Feature{
-				createMockFeature(t, "TestFeature", true, "1.33.0"),
+				createMockFeature(t, feature1, true, "1.33.0"),
+				createMockFeature(t, feature2, false, ""),
 			},
 			expectedStatus: fwk.NewStatus(fwk.Skip),
 			expectedState:  nil,
@@ -122,10 +132,7 @@ func TestPreFilter(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			ndfFramework, err := ndf.New(tc.nodeFeatures)
-			if err != nil {
-				t.Fatalf("Failed to create framework: %v", err)
-			}
+			ndfFramework := ndf.New(tc.nodeFeatures)
 
 			plugin := &NodeDeclaredFeatures{
 				ndfFramework: ndfFramework,
@@ -163,6 +170,16 @@ func TestPreFilter(t *testing.T) {
 
 func TestFilter(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
+	const (
+		featureA = "FeatureA"
+		featureB = "FeatureB"
+		featureC = "FeatureC"
+	)
+	f, _ := ndftesting.NewMockFramework(t, featureA, featureB, featureC)
+	ndftesting.SetFrameworkDuringTest(t, f)
+	newFS := func(features ...string) ndf.FeatureSet {
+		return f.MustMapSorted(features)
+	}
 
 	testCases := []struct {
 		name           string
@@ -176,7 +193,7 @@ func TestFilter(t *testing.T) {
 			name:           "plugin disabled",
 			pluginEnabled:  false,
 			pod:            st.MakePod().Name("test-pod").Obj(),
-			node:           st.MakeNode().Name("node-1").DeclaredFeatures([]string{"FeatureA", "FeatureB"}).Obj(),
+			node:           st.MakeNode().Name("node-1").DeclaredFeatures([]string{featureA, featureB}).Obj(),
 			preFilterReqs:  nil,
 			expectedStatus: nil,
 		},
@@ -184,23 +201,23 @@ func TestFilter(t *testing.T) {
 			name:           "Node matches requirements",
 			pluginEnabled:  true,
 			pod:            st.MakePod().Name("test-pod").Obj(),
-			node:           st.MakeNode().Name("node-1").DeclaredFeatures([]string{"FeatureA", "FeatureB"}).Obj(),
-			preFilterReqs:  []string{"FeatureA"},
+			node:           st.MakeNode().Name("node-1").DeclaredFeatures([]string{featureA, featureB}).Obj(),
+			preFilterReqs:  []string{featureA},
 			expectedStatus: fwk.NewStatus(fwk.Success),
 		},
 		{
 			name:           "Node does not match requirements",
 			pluginEnabled:  true,
 			pod:            st.MakePod().Name("test-pod").Obj(),
-			node:           st.MakeNode().Name("node-1").DeclaredFeatures([]string{"FeatureB"}).Obj(),
-			preFilterReqs:  []string{"FeatureA"},
-			expectedStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "node declared features check failed - unsatisfied requirements: FeatureA"),
+			node:           st.MakeNode().Name("node-1").DeclaredFeatures([]string{featureB}).Obj(),
+			preFilterReqs:  []string{featureA},
+			expectedStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, errReasonUnsatisfiedRequirements),
 		},
 		{
 			name:           "Node with multiple features, pod requires subset",
 			pod:            st.MakePod().Name("test-pod").Obj(),
-			node:           st.MakeNode().Name("node-multi").DeclaredFeatures([]string{"FeatureA", "FeatureB", "FeatureC"}).Obj(),
-			preFilterReqs:  []string{"FeatureA", "FeatureC"},
+			node:           st.MakeNode().Name("node-multi").DeclaredFeatures([]string{featureA, featureB, featureC}).Obj(),
+			preFilterReqs:  []string{featureA, featureC},
 			expectedStatus: fwk.NewStatus(fwk.Success),
 		},
 		{
@@ -208,16 +225,16 @@ func TestFilter(t *testing.T) {
 			pluginEnabled:  true,
 			pod:            st.MakePod().Name("test-pod").Obj(),
 			node:           st.MakeNode().Name("node-1").Obj(),
-			preFilterReqs:  []string{"FeatureA"},
-			expectedStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "node declared features check failed - unsatisfied requirements: FeatureA"),
+			preFilterReqs:  []string{featureA},
+			expectedStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, errReasonUnsatisfiedRequirements),
 		},
 		{
 			name:           "Node with some but not all required features",
 			pluginEnabled:  true,
 			pod:            st.MakePod().Name("test-pod").Obj(),
-			node:           st.MakeNode().Name("node-1").DeclaredFeatures([]string{"FeatureA"}).Obj(),
-			preFilterReqs:  []string{"FeatureA", "FeatureB"},
-			expectedStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "node declared features check failed - unsatisfied requirements: FeatureB"),
+			node:           st.MakeNode().Name("node-1").DeclaredFeatures([]string{featureA}).Obj(),
+			preFilterReqs:  []string{featureA, featureB},
+			expectedStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, errReasonUnsatisfiedRequirements),
 		},
 		{
 			name:           "Error getting pre-filter state",
@@ -231,23 +248,21 @@ func TestFilter(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Setting feature gate is still needed as we check for it in SetNode()
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NodeDeclaredFeatures, tc.pluginEnabled)
+			if !tc.pluginEnabled {
+				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.36"))
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NodeDeclaredFeatures, tc.pluginEnabled)
+			}
 			nodeInfo := framework.NewNodeInfo()
 			nodeInfo.SetNode(tc.node)
 
-			ndfFramework, err := ndf.New([]ndf.Feature{})
-			if err != nil {
-				t.Fatalf("Failed to create framework: %v", err)
-			}
 			plugin := &NodeDeclaredFeatures{
-				ndfFramework: ndfFramework,
+				ndfFramework: ndf.DefaultFramework,
 				version:      version.MustParseSemantic("1.35.0"),
 				enabled:      tc.pluginEnabled,
 			}
 			cycleState := framework.NewCycleState()
 			if tc.preFilterReqs != nil {
-				cycleState.Write(preFilterStateKey, &preFilterState{reqs: ndf.NewFeatureSet(tc.preFilterReqs...)})
+				cycleState.Write(preFilterStateKey, &preFilterState{reqs: newFS(tc.preFilterReqs...)})
 			}
 
 			status := plugin.Filter(ctx, cycleState, tc.pod, nodeInfo)
@@ -298,10 +313,7 @@ func TestEnqueueExtensionsNodeUpdate(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			ndfFramework, err := ndf.New([]ndf.Feature{})
-			if err != nil {
-				t.Fatalf("Failed to create framework: %v", err)
-			}
+			ndfFramework := ndf.New([]ndf.Feature{})
 			plugin := &NodeDeclaredFeatures{
 				ndfFramework: ndfFramework,
 				version:      version.MustParseSemantic("1.35.0"),
@@ -319,13 +331,12 @@ func TestEnqueueExtensionsNodeUpdate(t *testing.T) {
 	}
 }
 
-func TestEnqueueExtensionsPodUpdate(t *testing.T) {
+func TestIsSchedulableAfterTargetPodUpdate(t *testing.T) {
 	logger, _ := ktesting.NewTestContext(t)
 
 	targetPodName := "test-pod"
 	targetPodUID := "123"
 
-	// Test isSchedulableAfterPodUpdate
 	testCases := []struct {
 		name              string
 		oldPod            *v1.Pod
@@ -342,10 +353,21 @@ func TestEnqueueExtensionsPodUpdate(t *testing.T) {
 			newPod:            st.MakePod().Name(targetPodName).UID(targetPodUID).Label("foo", "bar").Obj(),
 			componenetVersion: version.MustParseSemantic("1.35.0"),
 			setupMock: func(m *ndftesting.MockFeature) {
-				m.EXPECT().InferForScheduling(mock.Anything).Return(false).Once()
-				m.EXPECT().InferForScheduling(mock.Anything).Return(true).Once()
-				m.EXPECT().Name().Return("TestFeature").Maybe()
-				m.EXPECT().MaxVersion().Return(nil).Maybe()
+				i := 0
+				m.SetInferForScheduling(func(podInfo *ndf.PodInfo) bool {
+					switch i {
+					case 0:
+						i++
+						return false
+					case 1:
+						i++
+						return true
+					default:
+						panic("unexpected calls to SetInferForScheduling")
+					}
+				})
+				m.SetName("TestFeature")
+				m.SetMaxVersion(nil)
 			},
 			expectedHint: fwk.Queue,
 		},
@@ -355,10 +377,21 @@ func TestEnqueueExtensionsPodUpdate(t *testing.T) {
 			newPod:            st.MakePod().Name(targetPodName).UID(targetPodUID).Obj(),
 			componenetVersion: version.MustParseSemantic("1.35.0"),
 			setupMock: func(m *ndftesting.MockFeature) {
-				m.EXPECT().InferForScheduling(mock.Anything).Return(true).Once()
-				m.EXPECT().InferForScheduling(mock.Anything).Return(false).Once()
-				m.EXPECT().Name().Return("TestFeature").Maybe()
-				m.EXPECT().MaxVersion().Return(nil).Maybe()
+				i := 0
+				m.SetInferForScheduling(func(podInfo *ndf.PodInfo) bool {
+					switch i {
+					case 0:
+						i++
+						return true
+					case 1:
+						i++
+						return false
+					default:
+						panic("unexpected calls to SetInferForScheduling")
+					}
+				})
+				m.SetName("TestFeature")
+				m.SetMaxVersion(nil)
 			},
 			expectedHint: fwk.Queue,
 		},
@@ -368,21 +401,9 @@ func TestEnqueueExtensionsPodUpdate(t *testing.T) {
 			newPod:            st.MakePod().Name(targetPodName).UID(targetPodUID).Obj(),
 			componenetVersion: version.MustParseSemantic("1.35.0"),
 			setupMock: func(m *ndftesting.MockFeature) {
-				m.EXPECT().InferForScheduling(mock.Anything).Return(false)
-				m.EXPECT().Name().Return("TestFeature").Maybe()
-				m.EXPECT().MaxVersion().Return(nil).Maybe()
-			},
-			expectedHint: fwk.QueueSkip,
-		},
-		{
-			name:              "Updated pod not the same as target pod",
-			oldPod:            st.MakePod().Name("another-test-pod").UID("456").Label("foo", "bar").Obj(),
-			newPod:            st.MakePod().Name("another-test-pod").UID("456").Obj(),
-			componenetVersion: version.MustParseSemantic("1.35.0"),
-			setupMock: func(m *ndftesting.MockFeature) {
-				m.EXPECT().InferForScheduling(mock.Anything).Return(false).Maybe()
-				m.EXPECT().Name().Return("TestFeature").Maybe()
-				m.EXPECT().MaxVersion().Return(nil).Maybe()
+				m.SetInferForScheduling(func(podInfo *ndf.PodInfo) bool { return false })
+				m.SetName("TestFeature")
+				m.SetMaxVersion(nil)
 			},
 			expectedHint: fwk.QueueSkip,
 		},
@@ -392,9 +413,9 @@ func TestEnqueueExtensionsPodUpdate(t *testing.T) {
 			newPod:            st.MakePod().Name(targetPodName).UID(targetPodUID).Label("foo", "bar").Obj(),
 			componenetVersion: nil,
 			setupMock: func(m *ndftesting.MockFeature) {
-				m.EXPECT().InferForScheduling(mock.Anything).Return(true).Maybe()
-				m.EXPECT().Name().Return("TestFeature").Maybe()
-				m.EXPECT().MaxVersion().Return(nil).Maybe()
+				m.SetInferForScheduling(func(podInfo *ndf.PodInfo) bool { return true })
+				m.SetName("TestFeature")
+				m.SetMaxVersion(nil)
 			},
 			expectedHint: fwk.Queue, // Queued again in case of error
 			expectedErr:  "target version cannot be nil",
@@ -406,16 +427,13 @@ func TestEnqueueExtensionsPodUpdate(t *testing.T) {
 			mockF := ndftesting.NewMockFeature(t)
 			tc.setupMock(mockF)
 
-			ndfFramework, err := ndf.New([]ndf.Feature{mockF})
-			if err != nil {
-				t.Fatalf("Failed to create framework: %v", err)
-			}
+			ndfFramework := ndf.New([]ndf.Feature{mockF})
 			plugin := &NodeDeclaredFeatures{
 				ndfFramework: ndfFramework,
 				version:      tc.componenetVersion,
 				enabled:      true,
 			}
-			hint, err := plugin.isSchedulableAfterPodUpdate(logger, st.MakePod().Name(targetPodName).UID(targetPodUID).Obj(), tc.oldPod, tc.newPod)
+			hint, err := plugin.isSchedulableAfterTargetPodUpdate(logger, st.MakePod().Name(targetPodName).UID(targetPodUID).Obj(), tc.oldPod, tc.newPod)
 			if tc.expectedErr != "" {
 				if err == nil {
 					t.Fatalf("expected error containing %q, got nil", tc.expectedErr)
@@ -428,6 +446,42 @@ func TestEnqueueExtensionsPodUpdate(t *testing.T) {
 
 			if tc.expectedHint != hint {
 				t.Errorf("unexpected hint: want %v, got %v", tc.expectedHint, hint)
+			}
+		})
+	}
+}
+
+func TestEventsToRegister(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+
+	tests := []struct {
+		name           string
+		enabled        bool
+		expectedLength int
+	}{
+		{
+			name:           "plugin disabled",
+			enabled:        false,
+			expectedLength: 0,
+		},
+		{
+			name:           "plugin enabled",
+			enabled:        true,
+			expectedLength: 2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plugin := &NodeDeclaredFeatures{
+				enabled: tt.enabled,
+			}
+			events, err := plugin.EventsToRegister(ctx)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(events) != tt.expectedLength {
+				t.Errorf("expected %d events, got %d", tt.expectedLength, len(events))
 			}
 		})
 	}

@@ -87,6 +87,11 @@ func isTransientConnectionError(err error) bool {
 }
 
 func isTransientError(err error) bool {
+	// Context cancelation is transient, retrying with a different context can work.
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+
 	if isTransientConnectionError(err) {
 		return true
 	}
@@ -137,7 +142,9 @@ func (d *memCacheClient) ServerResourcesForGroupVersionWithContext(ctx context.C
 
 // ServerGroupsAndResources returns the groups and supported resources for all groups and versions.
 //
-// Deprecated: use ServerGroupsAndResourcesWithContext instead.
+// ServerGroupsAndResourcesWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerGroupsAndResourcesWithContext instead.
 func (d *memCacheClient) ServerGroupsAndResources() ([]*metav1.APIGroup, []*metav1.APIResourceList, error) {
 	return d.ServerGroupsAndResourcesWithContext(context.Background())
 }
@@ -151,7 +158,9 @@ func (d *memCacheClient) ServerGroupsAndResourcesWithContext(ctx context.Context
 // to resources. The returned groups will never be nil, but the resources map can be nil
 // if there are no cached resources.
 //
-// Deprecated: use GroupsAndMaybeResourcesWithContext instead.
+// GroupsAndMaybeResourcesWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use GroupsAndMaybeResourcesWithContext instead.
 func (d *memCacheClient) GroupsAndMaybeResources() (*metav1.APIGroupList, map[schema.GroupVersion]*metav1.APIResourceList, map[schema.GroupVersion]error, error) {
 	return d.GroupsAndMaybeResourcesWithContext(context.Background())
 }
@@ -160,6 +169,10 @@ func (d *memCacheClient) GroupsAndMaybeResources() (*metav1.APIGroupList, map[sc
 // to resources. The returned groups will never be nil, but the resources map can be nil
 // if there are no cached resources.
 func (d *memCacheClient) GroupsAndMaybeResourcesWithContext(ctx context.Context) (*metav1.APIGroupList, map[schema.GroupVersion]*metav1.APIResourceList, map[schema.GroupVersion]error, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+
 	d.lock.Lock()
 	defer d.lock.Unlock()
 
@@ -189,7 +202,9 @@ func (d *memCacheClient) GroupsAndMaybeResourcesWithContext(ctx context.Context)
 	return d.groupList, resourcesMap, failedGVs, nil
 }
 
-// Deprecated: use ServerGroupsWithContext instead.
+// ServerGroupsWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerGroupsWithContext instead.
 func (d *memCacheClient) ServerGroups() (*metav1.APIGroupList, error) {
 	return d.ServerGroupsWithContext(context.Background())
 }
@@ -206,7 +221,9 @@ func (d *memCacheClient) RESTClient() restclient.Interface {
 	return d.delegate.RESTClient()
 }
 
-// Deprecated: use ServerPreferredResourcesWithContext instead.
+// ServerPreferredResourcesWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerPreferredResourcesWithContext instead.
 func (d *memCacheClient) ServerPreferredResources() ([]*metav1.APIResourceList, error) {
 	return d.ServerPreferredResourcesWithContext(context.Background())
 }
@@ -215,7 +232,9 @@ func (d *memCacheClient) ServerPreferredResourcesWithContext(ctx context.Context
 	return discovery.ServerPreferredResourcesWithContext(ctx, d)
 }
 
-// Deprecated: use ServerPreferredNamespacedResourcesWithContext instead.
+// ServerPreferredNamespacedResourcesWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerPreferredNamespacedResourcesWithContext instead.
 func (d *memCacheClient) ServerPreferredNamespacedResources() ([]*metav1.APIResourceList, error) {
 	return d.ServerPreferredNamespacedResourcesWithContext(context.Background())
 }
@@ -224,7 +243,9 @@ func (d *memCacheClient) ServerPreferredNamespacedResourcesWithContext(ctx conte
 	return discovery.ServerPreferredNamespacedResourcesWithContext(ctx, d)
 }
 
-// Deprecated: use ServerVersionWithContext instead.
+// ServerVersionWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerVersionWithContext instead.
 func (d *memCacheClient) ServerVersion() (*version.Info, error) {
 	return d.ServerVersionWithContext(context.Background())
 }
@@ -233,7 +254,9 @@ func (d *memCacheClient) ServerVersionWithContext(ctx context.Context) (*version
 	return d.delegate.ServerVersionWithContext(ctx)
 }
 
-// Deprecated: use OpenAPISchemaWithContext instead.
+// OpenAPISchemaWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use OpenAPISchemaWithContext instead.
 func (d *memCacheClient) OpenAPISchema() (*openapi_v2.Document, error) {
 	return d.OpenAPISchemaWithContext(context.Background())
 }
@@ -242,7 +265,9 @@ func (d *memCacheClient) OpenAPISchemaWithContext(ctx context.Context) (*openapi
 	return d.delegate.OpenAPISchemaWithContext(ctx)
 }
 
-// Deprecated: use OpenAPIV3WithContext instead.
+// OpenAPIV3WithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use OpenAPIV3WithContext instead.
 func (d *memCacheClient) OpenAPIV3() openapi.Client {
 	return d.openAPIV3(context.Background())
 }
@@ -263,7 +288,9 @@ func (d *memCacheClient) openAPIV3(ctx context.Context) *cachedopenapi.Client {
 	return d.openapiClient
 }
 
-// Deprecated: use FreshWithContext instead.
+// FreshWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use FreshWithContext instead.
 func (d *memCacheClient) Fresh() bool {
 	return d.FreshWithContext(context.Background())
 }
@@ -280,7 +307,9 @@ func (d *memCacheClient) FreshWithContext(ctx context.Context) bool {
 // Invalidate enforces that no cached data that is older than the current time
 // is used.
 //
-// Deprecated: use InvalidateWithContext instead.
+// InvalidateWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use InvalidateWithContext instead.
 func (d *memCacheClient) Invalidate() {
 	d.InvalidateWithContext(context.Background())
 }
@@ -297,6 +326,7 @@ func (d *memCacheClient) InvalidateWithContext(ctx context.Context) {
 	d.receivedAggregatedDiscovery = false
 	ad, ok := d.delegate.(discovery.CachedDiscoveryInterfaceWithContext)
 	if !ok {
+		//nolint:staticcheck // Intentionally using the old interface here.
 		ad2, ok2 := d.delegate.(discovery.CachedDiscoveryInterface)
 		if ok2 {
 			ad = discovery.ToCachedDiscoveryInterfaceWithContext(ad2)
@@ -319,6 +349,7 @@ func (d *memCacheClient) refreshLocked(ctx context.Context) error {
 
 	ad, ok := d.delegate.(discovery.AggregatedDiscoveryInterfaceWithContext)
 	if !ok {
+		//nolint:staticcheck // Intentionally using the old interface here.
 		if ad2, ok2 := d.delegate.(discovery.AggregatedDiscoveryInterface); ok2 {
 			ad = discovery.ToAggregatedDiscoveryInterfaceWithContext(ad2)
 			ok = true
@@ -400,7 +431,9 @@ func (d *memCacheClient) serverResourcesForGroupVersion(ctx context.Context, gro
 // WithLegacy returns current memory-cached discovery client;
 // current client does not support legacy-only discovery.
 //
-// Deprecated: use WithLegacyWithContext instead.
+// WithLegacyWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use WithLegacyWithContext instead.
 func (d *memCacheClient) WithLegacy() discovery.DiscoveryInterface {
 	return d
 }
@@ -417,7 +450,9 @@ func (d *memCacheClient) WithLegacyWithContext(ctx context.Context) discovery.Di
 //
 // NOTE: The client will NOT resort to live lookups on cache misses.
 //
-// Deprecated: use NewMemCacheClientWithContext instead.
+// NewMemCacheClientWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use NewMemCacheClientWithContext instead.
 func NewMemCacheClient(delegate discovery.DiscoveryInterface) discovery.CachedDiscoveryInterface {
 	return newMemCacheClient(discovery.ToDiscoveryInterfaceWithContext(delegate))
 }

@@ -19,6 +19,7 @@ package structured
 import (
 	"context"
 	"fmt"
+	"iter"
 	"strings"
 
 	v1 "k8s.io/api/core/v1"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	draapi "k8s.io/dynamic-resource-allocation/api"
 	"k8s.io/dynamic-resource-allocation/cel"
 	"k8s.io/dynamic-resource-allocation/structured/internal"
 	"k8s.io/dynamic-resource-allocation/structured/internal/experimental"
@@ -78,9 +80,47 @@ func NewConsumedCapacityCollection() ConsumedCapacityCollection {
 	return schedulerapi.NewConsumedCapacityCollection()
 }
 
-func NewDeviceConsumedCapacity(deviceID DeviceID,
-	consumedCapacity map[resourceapi.QualifiedName]resource.Quantity) DeviceConsumedCapacity {
+func NewDeviceConsumedCapacity(deviceID DeviceID, consumedCapacity map[resourceapi.QualifiedName]resource.Quantity) DeviceConsumedCapacity {
 	return schedulerapi.NewDeviceConsumedCapacity(deviceID, consumedCapacity)
+}
+
+// ForEachAllocatedDevice invokes the provided callback for each
+// device in the allocation result which was allocated
+// exclusively for the claim.
+//
+// Devices allocated with admin access can be shared with other
+// claims and are skipped without invoking the callback.
+//
+// ForEachAllocatedDevice does nothing if the allocation is nil.
+func ForEachAllocatedDevice(allocation *resourceapi.AllocationResult,
+	dedicatedDeviceCallback func(deviceID DeviceID),
+	enabledConsumableCapacity bool,
+	sharedDeviceCallback func(SharedDeviceID),
+	consumedCapacityCallback func(DeviceConsumedCapacity)) {
+	internal.ForEachAllocatedDevice(allocation, dedicatedDeviceCallback, enabledConsumableCapacity, sharedDeviceCallback, consumedCapacityCallback)
+}
+
+// AddToAllocatedState adds the devices and consumed capacity from the
+// allocation results of allocated claims to the state, using
+// [ForEachAllocatedDevice]. The state must not be nil. Nil device sets and the
+// capacity map get created. Nil allocation results are skipped. If consumable capacity
+// is disabled in the features, all devices are treated as dedicated.
+//
+// With shared consumable capacity enabled, recorded counter snapshots are
+// appended per allocation. The counter map is created only when consumption was
+// recorded. Admin access does not reserve resources and is skipped.
+func AddToAllocatedState(state *AllocatedState, allocations iter.Seq[*resourceapi.AllocationResult], features Features) {
+	internal.AddToAllocatedState(state, allocations, features)
+}
+
+// ResolveCounterConsumption is a helper for callers outside the allocator to
+// resolve counter amounts using the allocator's rounding and policy checks.
+// The allocator itself uses the internal implementation directly.
+// The boolean is false when the resolved amount violates the policy;
+// an error indicates that resolution failed.
+// A nil requested value selects the policy default or the counter's full value.
+func ResolveCounterConsumption(requestedValue *resource.Quantity, counter resourceapi.Counter, features Features) (resource.Quantity, bool, error) {
+	return experimental.ResolveCounterConsumption(requestedValue, counter, features.FractionalCapacityRange)
 }
 
 // Allocator calculates how to allocate a set of unallocated claims which use
@@ -128,7 +168,7 @@ func NewAllocator(ctx context.Context,
 	features Features,
 	allocatedState AllocatedState,
 	classLister DeviceClassLister,
-	slices []*resourceapi.ResourceSlice,
+	slices []*draapi.ResourceSlice,
 	celCache *cel.Cache,
 ) (Allocator, error) {
 	// The actual implementation may vary depending on which features are enabled.
@@ -193,7 +233,7 @@ var availableAllocators = []struct {
 		features Features,
 		allocatedState AllocatedState,
 		classLister DeviceClassLister,
-		slices []*resourceapi.ResourceSlice,
+		slices []*draapi.ResourceSlice,
 		celCache *cel.Cache,
 	) (Allocator, error)
 	nodeMatches func(node *v1.Node,
@@ -210,10 +250,10 @@ var availableAllocators = []struct {
 			features Features,
 			allocatedState AllocatedState,
 			classLister DeviceClassLister,
-			slices []*resourceapi.ResourceSlice,
+			slices []*draapi.ResourceSlice,
 			celCache *cel.Cache,
 		) (Allocator, error) {
-			return stable.NewAllocator(ctx, features, allocatedState.AllocatedDevices, classLister, slices, celCache)
+			return stable.NewAllocator(ctx, features, allocatedState, classLister, slices, celCache)
 		},
 		nodeMatches: stable.NodeMatches,
 	},
@@ -224,10 +264,10 @@ var availableAllocators = []struct {
 			features Features,
 			allocatedState AllocatedState,
 			classLister DeviceClassLister,
-			slices []*resourceapi.ResourceSlice,
+			slices []*draapi.ResourceSlice,
 			celCache *cel.Cache,
 		) (Allocator, error) {
-			return incubating.NewAllocator(ctx, features, allocatedState.AllocatedDevices, classLister, slices, celCache)
+			return incubating.NewAllocator(ctx, features, allocatedState, classLister, slices, celCache)
 		},
 		nodeMatches: incubating.NodeMatches,
 	},
@@ -238,7 +278,7 @@ var availableAllocators = []struct {
 			features Features,
 			allocateState AllocatedState,
 			classLister DeviceClassLister,
-			slices []*resourceapi.ResourceSlice,
+			slices []*draapi.ResourceSlice,
 			celCache *cel.Cache,
 		) (Allocator, error) {
 			return experimental.NewAllocator(ctx, features, allocateState, classLister, slices, celCache)
@@ -260,32 +300,7 @@ func NodeMatches(features Features, node *v1.Node, nodeNameToMatch string, allNo
 	return false, fmt.Errorf("internal error: no NodeMatches implementation available for feature set %v", features)
 }
 
-// IsDeviceAllocated checks if a device is allocated, considering both fully allocated devices
-// and partially consumed devices when consumable capacity is enabled.
+// IsDeviceAllocated checks if a device has committed allocation state.
 func IsDeviceAllocated(deviceID DeviceID, allocatedState *AllocatedState) bool {
-	// Check if device is fully allocated (traditional case)
-	if allocatedState.AllocatedDevices.Has(deviceID) {
-		return true
-	}
-
-	// Check if device is partially consumed via shared allocations (consumable capacity case).
-	// We need to check if any shared device ID corresponds to our device.
-	for sharedDeviceID := range allocatedState.AllocatedSharedDeviceIDs {
-		// Extract the base device ID from the shared device ID by recreating it
-		baseDeviceID := MakeDeviceID(
-			sharedDeviceID.Driver.String(),
-			sharedDeviceID.Pool.String(),
-			sharedDeviceID.Device.String(),
-		)
-		if baseDeviceID == deviceID {
-			return true
-		}
-	}
-
-	// Check if device has consumed capacity tracked (consumable capacity case)
-	if _, hasConsumedCapacity := allocatedState.AggregatedCapacity[deviceID]; hasConsumedCapacity {
-		return true
-	}
-
-	return false
+	return internal.IsDeviceAllocated(deviceID, allocatedState)
 }

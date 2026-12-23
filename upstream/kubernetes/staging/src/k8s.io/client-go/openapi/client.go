@@ -25,7 +25,9 @@ import (
 	"k8s.io/kube-openapi/pkg/handler3"
 )
 
-// Deprecated: use ClientWithContext instead.
+// ClientWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ClientWithContext instead.
 type Client interface {
 	Paths() (map[string]GroupVersion, error)
 }
@@ -64,7 +66,9 @@ type client struct {
 	restClient rest.Interface
 }
 
-// Deprecated: use NewClientWithContext instead.
+// NewClientWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use NewClientWithContext instead.
 func NewClient(restClient rest.Interface) Client {
 	return newClient(restClient)
 }
@@ -79,7 +83,9 @@ func newClient(restClient rest.Interface) *client {
 	}
 }
 
-// Deprecated: use PathsWithContext instead.
+// PathsWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use PathsWithContext instead.
 func (c *client) Paths() (map[string]GroupVersion, error) {
 	resultWithContext, err := c.PathsWithContext(context.Background())
 	result := make(map[string]GroupVersion, len(resultWithContext))

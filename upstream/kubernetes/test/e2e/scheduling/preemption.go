@@ -115,7 +115,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 		}
 
 		err = framework.CheckTestingNSDeletedExcept(ctx, cs, ns)
-		framework.ExpectNoError(err)
+		framework.ExpectNoError(err, "wait for other test namespaces to be deleted before testing scheduling in %q", ns)
 	})
 
 	/*
@@ -137,7 +137,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 			// Update each node to advertise 3 available extended resources
 			e2enode.AddExtendedResource(ctx, cs, node.Name, testExtendedResource, resource.MustParse("5"))
 
-			for j := 0; j < 2; j++ {
+			for j := range 2 {
 				// Request 2 of the available resources for the victim pods
 				podRes = v1.ResourceList{}
 				podRes[testExtendedResource] = resource.MustParse("2")
@@ -178,7 +178,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 		}
 		ginkgo.By("Wait for pods to be scheduled.")
 		for _, pod := range pods {
-			framework.ExpectNoError(e2epod.WaitForPodRunningInNamespace(ctx, cs, pod))
+			framework.ExpectNoError(e2epod.WaitForPodRunningInNamespace(ctx, cs, pod), "wait for Pod %q in namespace %q to run", pod.Name, pod.Namespace)
 		}
 
 		// Set the pod request to the first pod's resources (should be low priority pod)
@@ -203,7 +203,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 		}
 		for i := 1; i < len(pods); i++ {
 			livePod, err := cs.CoreV1().Pods(pods[i].Namespace).Get(ctx, pods[i].Name, metav1.GetOptions{})
-			framework.ExpectNoError(err)
+			framework.ExpectNoError(err, "get Pod %q in namespace %q", pods[i].Name, pods[i].Namespace)
 			gomega.Expect(livePod.DeletionTimestamp).To(gomega.BeNil())
 		}
 	})
@@ -224,7 +224,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 			// Update each node to advertise 3 available extended resources
 			e2enode.AddExtendedResource(ctx, cs, node.Name, testExtendedResource, resource.MustParse("5"))
 
-			for j := 0; j < 2; j++ {
+			for j := range 2 {
 				// Request 2 of the available resources for the victim pods
 				podRes = v1.ResourceList{}
 				podRes[testExtendedResource] = resource.MustParse("2")
@@ -265,7 +265,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 		}
 		ginkgo.By("Wait for pods to be scheduled.")
 		for _, pod := range pods {
-			framework.ExpectNoError(e2epod.WaitForPodRunningInNamespace(ctx, cs, pod))
+			framework.ExpectNoError(e2epod.WaitForPodRunningInNamespace(ctx, cs, pod), "wait for Pod %q in namespace %q to run", pod.Name, pod.Namespace)
 		}
 
 		// We want this pod to be preempted
@@ -293,7 +293,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 		defer func() {
 			// Clean-up the critical pod
 			err := f.ClientSet.CoreV1().Pods(metav1.NamespaceSystem).Delete(ctx, "critical-pod", *metav1.NewDeleteOptions(0))
-			framework.ExpectNoError(err)
+			framework.ExpectNoError(err, "delete Pod %q in namespace %q", "critical-pod", metav1.NamespaceSystem)
 		}()
 		// Make sure that the lowest priority pod is deleted.
 		preemptedPod, err := cs.CoreV1().Pods(pods[0].Namespace).Get(ctx, pods[0].Name, metav1.GetOptions{})
@@ -301,7 +301,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 			(err == nil && preemptedPod.DeletionTimestamp != nil)
 		for i := 1; i < len(pods); i++ {
 			livePod, err := cs.CoreV1().Pods(pods[i].Namespace).Get(ctx, pods[i].Name, metav1.GetOptions{})
-			framework.ExpectNoError(err)
+			framework.ExpectNoError(err, "get Pod %q in namespace %q", pods[i].Name, pods[i].Namespace)
 			gomega.Expect(livePod.DeletionTimestamp).To(gomega.BeNil())
 		}
 
@@ -328,7 +328,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 			e2enode.AddExtendedResource(ctx, cs, node.Name, testExtendedResource, resource.MustParse("10"))
 
 			// Create 10 low priority pods on each node, which will use up 10/10 of the node's resources.
-			for j := 0; j < 10; j++ {
+			for j := range 10 {
 				// Request 1 of the available resources for the victim pods
 				podRes = v1.ResourceList{}
 				podRes[testExtendedResource] = resource.MustParse("1")
@@ -369,7 +369,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 
 		ginkgo.By("Wait for lower priority pods to be scheduled.")
 		for _, pod := range lowPriorityPods {
-			framework.ExpectNoError(e2epod.WaitForPodRunningInNamespace(ctx, cs, pod))
+			framework.ExpectNoError(e2epod.WaitForPodRunningInNamespace(ctx, cs, pod), "wait for Pod %q in namespace %q to run", pod.Name, pod.Namespace)
 		}
 
 		highPriorityPods := make([]*v1.Pod, 0, 5*nodeListLen)
@@ -379,7 +379,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 		for i := range nodeList.Items {
 			// Create medium priority pods first
 			// to confirm the scheduler finally prioritize the high priority pods, ignoring the medium priority pods.
-			for j := 0; j < 10; j++ {
+			for j := range 10 {
 				// 5 pods per node will be unschedulable
 				// because the node only has 10 resource, and high priority pods will use 5 resource.
 				p := createPausePod(ctx, f, pausePodConfig{
@@ -405,12 +405,12 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 					return false, err
 				}
 				return preemptedPod.DeletionTimestamp != nil, nil
-			}))
+			}), "wait for low priority Pod %q in namespace %q to be marked for deletion by preemption", pod.Name, pod.Namespace)
 		}
 
 		ginkgo.By("Run high priority pods that have same requirements as that of lower priority pod")
 		for i := range nodeList.Items {
-			for j := 0; j < 5; j++ {
+			for j := range 5 {
 				p := createPausePod(ctx, f, pausePodConfig{
 					Name:              fmt.Sprintf("pod%d-%d-%v", i, j, highPriorityClassName),
 					PriorityClassName: highPriorityClassName,
@@ -433,7 +433,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 					return false, err
 				}
 				return highPod.Status.NominatedNodeName != "", nil
-			}))
+			}), "wait for high priority Pod %q in namespace %q to have a nominated node", pod.Name, pod.Namespace)
 		}
 
 		ginkgo.By("Delete all low priority pods to proceed the preemption faster.")
@@ -446,7 +446,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 
 		ginkgo.By("Wait for high priority pods to be scheduled.")
 		for _, pod := range highPriorityPods {
-			framework.ExpectNoError(e2epod.WaitForPodRunningInNamespace(ctx, cs, pod))
+			framework.ExpectNoError(e2epod.WaitForPodRunningInNamespace(ctx, cs, pod), "wait for Pod %q in namespace %q to run", pod.Name, pod.Namespace)
 		}
 
 		ginkgo.By(fmt.Sprintf("Wait for %v medium priority pods to be scheduled.", 5*nodeListLen))
@@ -467,7 +467,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 			}
 
 			return scheduled == 5*nodeListLen, nil
-		}))
+		}), "wait for %d medium priority pods to be scheduled", 5*nodeListLen)
 	})
 
 	/*
@@ -516,7 +516,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 		framework.Logf("Created pod: %v", victimPod.Name)
 
 		ginkgo.By("Wait for the victim pod to be scheduled")
-		framework.ExpectNoError(e2epod.WaitForPodRunningInNamespace(ctx, cs, victimPod))
+		framework.ExpectNoError(e2epod.WaitForPodRunningInNamespace(ctx, cs, victimPod), "wait for Pod %q in namespace %q to run", victimPod.Name, victimPod.Namespace)
 
 		// Remove the finalizer so that the victim pod can be GCed
 		defer e2epod.NewPodClient(f).RemoveFinalizer(ctx, victimPod.Name, testFinalizer)
@@ -535,7 +535,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 
 		ginkgo.By("Waiting for the victim pod to be terminating")
 		err := e2epod.WaitForPodTerminatingInNamespaceTimeout(ctx, f.ClientSet, victimPod.Name, victimPod.Namespace, framework.PodDeleteTimeout)
-		framework.ExpectNoError(err)
+		framework.ExpectNoError(err, "wait for Pod %q in namespace %q to start terminating", victimPod.Name, victimPod.Namespace)
 
 		ginkgo.By("Verifying the pod has the pod disruption condition")
 		e2epod.VerifyPodHasConditionWithType(ctx, f, victimPod, v1.DisruptionTarget)
@@ -558,7 +558,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 				e2enode.AddOrUpdateLabelOnNode(cs, nodeName, topologyKey, nodeName)
 
 				node, err := cs.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
-				framework.ExpectNoError(err)
+				framework.ExpectNoError(err, "get Node %q", nodeName)
 				// update Node API object with a fake resource
 				ginkgo.By(fmt.Sprintf("Apply 10 fake resource to node %v.", node.Name))
 				e2enode.AddExtendedResource(ctx, cs, node.Name, fakeRes, resource.MustParse("10"))
@@ -662,7 +662,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 			// Wait until the number of pods stabilizes. Note that `medium` pod can get scheduled once the
 			// second low priority pod is marked as terminating.
 			pods, err := e2epod.WaitForNumberOfPods(ctx, cs, ns, 3, framework.PollShortTimeout)
-			framework.ExpectNoError(err)
+			framework.ExpectNoError(err, "wait for %d pods in namespace %q to exist", 3, ns)
 
 			for _, pod := range pods.Items {
 				// Remove the ordinal index for low pod.
@@ -757,9 +757,8 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 			Description: Four levels of Pods in ReplicaSets with different levels of Priority, restricted by given CPU limits MUST launch. Priority 1 - 3 Pods MUST spawn first followed by Priority 4 Pod. The ReplicaSets with Replicas MUST contain the expected number of Replicas.
 		*/
 		framework.ConformanceIt("runs ReplicaSets to verify preemption running path", func(ctx context.Context) {
-			podNamesSeen := []int32{0, 0, 0}
+			var podNamesSeen [3]atomic.Int32
 
-			// create a pod controller to list/watch pod events from the test framework namespace
 			_, podController := cache.NewInformer(
 				&cache.ListWatch{
 					ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
@@ -775,17 +774,19 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 				cache.ResourceEventHandlerFuncs{
 					AddFunc: func(obj interface{}) {
 						if pod, ok := obj.(*v1.Pod); ok {
-							if strings.HasPrefix(pod.Name, "rs-pod1") {
-								atomic.AddInt32(&podNamesSeen[0], 1)
-							} else if strings.HasPrefix(pod.Name, "rs-pod2") {
-								atomic.AddInt32(&podNamesSeen[1], 1)
-							} else if strings.HasPrefix(pod.Name, "rs-pod3") {
-								atomic.AddInt32(&podNamesSeen[2], 1)
+							switch {
+							case strings.HasPrefix(pod.Name, "rs-pod1"):
+								podNamesSeen[0].Add(1)
+							case strings.HasPrefix(pod.Name, "rs-pod2"):
+								podNamesSeen[1].Add(1)
+							case strings.HasPrefix(pod.Name, "rs-pod3"):
+								podNamesSeen[2].Add(1)
 							}
 						}
 					},
 				},
 			)
+
 			go podController.Run(ctx.Done())
 
 			// prepare three ReplicaSet
@@ -838,7 +839,12 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 				runPauseRS(ctx, f, rsConfs[i])
 			}
 
-			framework.Logf("pods created so far: %v", podNamesSeen)
+			framework.Logf(
+				"pods created so far: [%d %d %d]",
+				podNamesSeen[0].Load(),
+				podNamesSeen[1].Load(),
+				podNamesSeen[2].Load(),
+			)
 			framework.Logf("length of pods created so far: %v", len(podNamesSeen))
 
 			// create a Preemptor Pod
@@ -856,7 +862,12 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 			preemptorPod := createPod(ctx, f, preemptorPodConf)
 			waitForPreemptingWithTimeout(ctx, f, preemptorPod, framework.PodGetTimeout)
 
-			framework.Logf("pods created so far: %v", podNamesSeen)
+			framework.Logf(
+				"pods created so far: [%d %d %d]",
+				podNamesSeen[0].Load(),
+				podNamesSeen[1].Load(),
+				podNamesSeen[2].Load(),
+			)
 
 			// count pods number of ReplicaSet{1,2,3}:
 			// - if it's more than expected replicas, it denotes its pods have been over-preempted
@@ -864,8 +875,8 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 			// "*2" means pods of ReplicaSet{1,2} are expected to be only preempted once.
 			expectedRSPods := []int32{1 * 2, 1 * 2, 1}
 			err := wait.PollUntilContextTimeout(ctx, framework.Poll, framework.PollShortTimeout, false, func(ctx context.Context) (bool, error) {
-				for i := 0; i < len(podNamesSeen); i++ {
-					got := atomic.LoadInt32(&podNamesSeen[i])
+				for i := range len(podNamesSeen) {
+					got := podNamesSeen[i].Load()
 					if got < expectedRSPods[i] {
 						framework.Logf("waiting for rs%d to observe %d pod creations, got %d", i+1, expectedRSPods[i], got)
 						return false, nil
@@ -876,15 +887,20 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 				return true, nil
 			})
 			if err != nil {
-				framework.Logf("pods created so far: %v", podNamesSeen)
+				framework.Logf(
+					"pods created so far: [%d %d %d]",
+					podNamesSeen[0].Load(),
+					podNamesSeen[1].Load(),
+					podNamesSeen[2].Load(),
+				)
 				framework.Failf("failed pod observation expectations: %v", err)
 			}
 
 			// If logic continues to here, we should do a final check to ensure within a time period,
 			// the state is stable; otherwise, pods may be over-preempted.
 			time.Sleep(5 * time.Second)
-			for i := 0; i < len(podNamesSeen); i++ {
-				got := atomic.LoadInt32(&podNamesSeen[i])
+			for i := range len(podNamesSeen) {
+				got := podNamesSeen[i].Load()
 				if got < expectedRSPods[i] {
 					framework.Failf("pods of ReplicaSet%d have been under-preempted: expect %v pod names, but got %d", i+1, expectedRSPods[i], got)
 				} else if got > expectedRSPods[i] {
@@ -934,7 +950,7 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 
 			// Collection deletion on created PriorityClasses.
 			err := cs.SchedulingV1().PriorityClasses().DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{LabelSelector: fmt.Sprintf("e2e=%v", testUUID)})
-			framework.ExpectNoError(err)
+			framework.ExpectNoError(err, "delete PriorityClasses for test %q", testUUID)
 		})
 
 		/*
@@ -963,21 +979,21 @@ var _ = SIGDescribe("SchedulerPreemption", framework.WithSerial(), func() {
 			pcCopy = pcs[0].DeepCopy()
 			pcCopy.Description = newDesc
 			err = patchPriorityClass(ctx, cs, pcs[0], pcCopy)
-			framework.ExpectNoError(err)
+			framework.ExpectNoError(err, "patch PriorityClass %q", pcs[0].Name)
 
 			pcCopy = pcs[1].DeepCopy()
 			pcCopy.Description = newDesc
 			_, err = cs.SchedulingV1().PriorityClasses().Update(ctx, pcCopy, metav1.UpdateOptions{})
-			framework.ExpectNoError(err)
+			framework.ExpectNoError(err, "update PriorityClass %q", pcCopy.Name)
 
 			// 3. List existing PriorityClasses.
 			_, err = cs.SchedulingV1().PriorityClasses().List(ctx, metav1.ListOptions{})
-			framework.ExpectNoError(err)
+			framework.ExpectNoError(err, "list PriorityClasses")
 
 			// 4. Verify fields of updated PriorityClasses.
 			for _, pc := range pcs {
 				livePC, err := cs.SchedulingV1().PriorityClasses().Get(ctx, pc.Name, metav1.GetOptions{})
-				framework.ExpectNoError(err)
+				framework.ExpectNoError(err, "get PriorityClass %q", pc.Name)
 				gomega.Expect(livePC.Value).To(gomega.Equal(pc.Value))
 				gomega.Expect(livePC.Description).To(gomega.Equal(newDesc))
 				gomega.Expect(livePC).To(apimachineryutils.HaveValidResourceVersion())
@@ -1019,13 +1035,13 @@ func createPauseRS(ctx context.Context, f *framework.Framework, conf pauseRSConf
 		namespace = f.Namespace.Name
 	}
 	rs, err := f.ClientSet.AppsV1().ReplicaSets(namespace).Create(ctx, initPauseRS(f, conf), metav1.CreateOptions{})
-	framework.ExpectNoError(err)
+	framework.ExpectNoError(err, "create ReplicaSet in namespace %q", namespace)
 	return rs
 }
 
 func runPauseRS(ctx context.Context, f *framework.Framework, conf pauseRSConfig) *appsv1.ReplicaSet {
 	rs := createPauseRS(ctx, f, conf)
-	framework.ExpectNoError(e2ereplicaset.WaitForReplicaSetTargetAvailableReplicasWithTimeout(ctx, f.ClientSet, rs, conf.Replicas, framework.PodGetTimeout))
+	framework.ExpectNoError(e2ereplicaset.WaitForReplicaSetTargetAvailableReplicasWithTimeout(ctx, f.ClientSet, rs, conf.Replicas, framework.PodGetTimeout), "wait for ReplicaSet %q to have %d available replicas", rs.Name, conf.Replicas)
 	return rs
 }
 
@@ -1035,7 +1051,7 @@ func createPod(ctx context.Context, f *framework.Framework, conf pausePodConfig)
 		namespace = f.Namespace.Name
 	}
 	pod, err := f.ClientSet.CoreV1().Pods(namespace).Create(ctx, initPausePod(f, conf), metav1.CreateOptions{})
-	framework.ExpectNoError(err)
+	framework.ExpectNoError(err, "create Pod in namespace %q", namespace)
 	return pod
 }
 

@@ -18,8 +18,10 @@ package cache
 
 import (
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
+	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 )
 
@@ -61,11 +63,20 @@ type Cache interface {
 	// DO NOT use outside of tests.
 	PodCount() (int, error)
 
+	// GetNode returns the copy of node stored in the cache.
+	// DO NOT use outside of tests.
+	GetNode(name string) (*framework.NodeInfo, error)
+
 	// AssumePod assumes a pod scheduled and aggregates the pod's information into its node.
 	AssumePod(logger klog.Logger, pod *v1.Pod) error
 
-	// ForgetPod removes an assumed pod from cache.
+	// ForgetPod forgets an assumed pod from the cache. It should be called when the pod
+	// still exists, as an undo operation for AssumePod.
 	ForgetPod(logger klog.Logger, pod *v1.Pod) error
+
+	// RemoveAssumedPod removes an assumed pod from the cache. It should be called when the assumed
+	// pod was removed from the cluster to correctly clean up internal state.
+	RemoveAssumedPod(logger klog.Logger, pod *v1.Pod) error
 
 	// AddPod confirms an assumed pod, or adds a newly assigned pod to the cache.
 	AddPod(logger klog.Logger, pod *v1.Pod) error
@@ -84,12 +95,10 @@ type Cache interface {
 	IsAssumedPod(pod *v1.Pod) (bool, error)
 
 	// AddNode adds overall information about node.
-	// It returns a clone of added NodeInfo object.
-	AddNode(logger klog.Logger, node *v1.Node) *framework.NodeInfo
+	AddNode(logger klog.Logger, node *v1.Node)
 
 	// UpdateNode updates overall information about node.
-	// It returns a clone of updated NodeInfo object.
-	UpdateNode(logger klog.Logger, oldNode, newNode *v1.Node) *framework.NodeInfo
+	UpdateNode(logger klog.Logger, oldNode, newNode *v1.Node)
 
 	// RemoveNode removes overall information about node.
 	RemoveNode(logger klog.Logger, node *v1.Node) error
@@ -107,6 +116,47 @@ type Cache interface {
 	// BindPod handles the pod binding by adding a bind API call to the dispatcher.
 	// This method should be used only if the SchedulerAsyncAPICalls feature gate is enabled.
 	BindPod(binding *v1.Binding) (<-chan error, error)
+
+	// PodGroupStates returns a PodGroupStateLister.
+	PodGroupStates() fwk.PodGroupStateLister
+
+	// PodGroups returns a PodGroupLister used to access the cached PodGroup objects.
+	PodGroups() fwk.PodGroupLister
+
+	// CompositePodGroupStates returns a CompositePodGroupStateLister.
+	CompositePodGroupStates() fwk.CompositePodGroupStateLister
+
+	// CompositePodGroups returns a CompositePodGroupLister used to access the cached CompositePodGroup objects.
+	CompositePodGroups() fwk.CompositePodGroupLister
+
+	// AssumeGroupInitiallyScheduled records that the InitiallyScheduled condition of the group with the given key and UID is set to True.
+	AssumeGroupInitiallyScheduled(logger klog.Logger, key fwk.EntityKey, uid types.UID)
+
+	// IsGroupInitiallyScheduled returns the cached group with the given key, or nil if it isn't in the cache,
+	// and whether its InitiallyScheduled condition is True in the cached object or was set to True by the scheduler.
+	IsGroupInitiallyScheduled(logger klog.Logger, key fwk.EntityKey) (*fwk.GenericPodGroup, bool)
+
+	// AddPodGroupMember adds not assigned and not assumed pod to its pod group state.
+	AddPodGroupMember(pod *v1.Pod)
+
+	// UpdatePodGroupMember updates a pod in its pod group state.
+	UpdatePodGroupMember(logger klog.Logger, oldPod, newPod *v1.Pod)
+
+	// RemovePodGroupMember removes a pod from its pod group state.
+	RemovePodGroupMember(pod *v1.Pod)
+
+	// AddGenericPodGroup adds a generic pod group object to the cache.
+	AddGenericPodGroup(gpg *fwk.GenericPodGroup)
+
+	// UpdateGenericPodGroup updates a generic pod group object in the cache.
+	UpdateGenericPodGroup(logger klog.Logger, gpg *fwk.GenericPodGroup)
+
+	// RemoveGenericPodGroup removes a generic pod group object from the cache.
+	RemoveGenericPodGroup(logger klog.Logger, gpg *fwk.GenericPodGroup)
+
+	// FindRootGroup returns the root *fwk.GenericPodGroup for the given EntityKey,
+	// or nil if the root group was not found.
+	FindRootGroup(key fwk.EntityKey) (*fwk.GenericPodGroup, error)
 }
 
 // Dump is a dump of the cache state.

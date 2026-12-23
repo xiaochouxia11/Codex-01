@@ -28,8 +28,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
-	"k8s.io/kubernetes/test/utils/ktesting"
+	"k8s.io/klog/v2"
+	"k8s.io/ktesting"
 	"k8s.io/utils/ptr"
 )
 
@@ -1122,6 +1124,31 @@ func TestHasAnyActiveRegularContainerStarted(t *testing.T) {
 			},
 			expected: false,
 		},
+		{
+			desc: "regular containers replaced",
+			spec: &v1.PodSpec{
+				InitContainers: []v1.Container{{Name: "init"}},
+				Containers:     []v1.Container{{Name: "new"}},
+			},
+			podStatus: &PodStatus{
+				SandboxStatuses:         []*runtimeapi.PodSandboxStatus{{Id: "current", State: runtimeapi.PodSandboxState_SANDBOX_READY}},
+				ActiveContainerStatuses: []*Status{{Name: "removed", State: ContainerStateRunning}},
+			},
+			expected: true,
+		},
+		{
+			desc: "only an ephemeral container started",
+			spec: &v1.PodSpec{
+				InitContainers:      []v1.Container{{Name: "init"}},
+				Containers:          []v1.Container{{Name: "regular"}},
+				EphemeralContainers: []v1.EphemeralContainer{{EphemeralContainerCommon: v1.EphemeralContainerCommon{Name: "debug"}}},
+			},
+			podStatus: &PodStatus{
+				SandboxStatuses:         []*runtimeapi.PodSandboxStatus{{Id: "current", State: runtimeapi.PodSandboxState_SANDBOX_READY}},
+				ActiveContainerStatuses: []*Status{{Name: "init", State: ContainerStateExited}, {Name: "debug", State: ContainerStateRunning}},
+			},
+			expected: false,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -1178,6 +1205,10 @@ type fakeRecorder struct {
 	aEvents []string
 }
 
+func (f *fakeRecorder) WithLogger(logger klog.Logger) record.EventRecorderLogger {
+	return f
+}
+
 func (f *fakeRecorder) Event(object runtime.Object, eventtype, reason, message string) {
 	f.events = append(f.events, eventtype+":"+reason+":"+message)
 }
@@ -1198,12 +1229,14 @@ func TestFilterEventRecorder(t *testing.T) {
 	obj := &v1.ObjectReference{FieldPath: "foo"}
 	filtered.Event(obj, "Normal", "Reason", "Message")
 	filtered.Eventf(obj, "Normal", "Reason", "MessageFmt")
+	//nolint:forbidigo // Legacy usage
 	filtered.AnnotatedEventf(obj, map[string]string{"a": "b"}, "Normal", "Reason", "MessageFmt")
 
 	// don't record events for implicit container
 	implicit := &v1.ObjectReference{FieldPath: "implicitly required container foo"}
 	filtered.Event(implicit, "Normal", "Reason", "Message")
 	filtered.Eventf(implicit, "Normal", "Reason", "MessageFmt")
+	//nolint:forbidigo // Legacy usage
 	filtered.AnnotatedEventf(implicit, map[string]string{"a": "b"}, "Normal", "Reason", "MessageFmt")
 
 	assert.Len(t, recorder.events, 1, "Expected only one event of each type to be recorded, got events: %v", recorder.events)
@@ -1669,5 +1702,29 @@ func TestShouldAllContainersRestart(t *testing.T) {
 			actual := ShouldAllContainersRestart(tc.pod, tc.podStatus, tc.apiPodStatus)
 			assert.Equal(t, tc.expected, actual, "ShouldAllContainersRestart(%v, %v)", tc.pod, tc.podStatus)
 		})
+	}
+}
+
+func TestSecurityProfileOCIRefs(t *testing.T) {
+	oci := func(ref string) *v1.SeccompProfile {
+		return &v1.SeccompProfile{Type: v1.SeccompProfileTypeOCI, OCI: &v1.SecurityProfileOCI{Ref: ref}}
+	}
+	pod := &v1.Pod{Spec: v1.PodSpec{
+		SecurityContext: &v1.PodSecurityContext{SeccompProfile: oci("a")},
+		InitContainers:  []v1.Container{{Name: "init", SecurityContext: &v1.SecurityContext{SeccompProfile: oci("b")}}},
+		Containers: []v1.Container{
+			{Name: "c1", SecurityContext: &v1.SecurityContext{SeccompProfile: oci("a")}},
+			{Name: "c2", SecurityContext: &v1.SecurityContext{SeccompProfile: &v1.SeccompProfile{Type: v1.SeccompProfileTypeRuntimeDefault}}},
+			{Name: "c3"},
+		},
+		EphemeralContainers: []v1.EphemeralContainer{{EphemeralContainerCommon: v1.EphemeralContainerCommon{
+			Name: "debug", SecurityContext: &v1.SecurityContext{SeccompProfile: oci("c")},
+		}}},
+	}}
+	if got, want := SecurityProfileOCIRefs(pod), []string{"a", "b", "c"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("SecurityProfileOCIRefs() = %v, want %v", got, want)
+	}
+	if got := SecurityProfileOCIRefs(&v1.Pod{}); got != nil {
+		t.Errorf("SecurityProfileOCIRefs() of an empty pod = %v, want nil", got)
 	}
 }

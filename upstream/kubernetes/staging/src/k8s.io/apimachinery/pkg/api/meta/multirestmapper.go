@@ -34,7 +34,9 @@ var (
 
 // MultiRESTMapper is a wrapper for multiple RESTMappers.
 //
-// Deprecated: use MultiRESTMapperWithContext instead.
+// MultiRESTMapperWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use MultiRESTMapperWithContext instead.
 type MultiRESTMapper []RESTMapper
 
 // MultiRESTMapperWithContext is a wrapper for multiple RESTMapperWithContext instances.
@@ -73,27 +75,37 @@ func ToMultiRESTMapperWithContext(m MultiRESTMapper) MultiRESTMapperWithContext 
 // ResourceSingularizer converts a REST resource name from plural to singular (e.g., from pods to pod)
 // This implementation supports multiple REST schemas and return the first match.
 //
-// Deprecated: use MultiRESTMapperWithContext.ResourceSingularizerWithContext instead.
+// MultiRESTMapperWithContext.ResourceSingularizerWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use MultiRESTMapperWithContext.ResourceSingularizerWithContext instead.
 func (m MultiRESTMapper) ResourceSingularizer(resource string) (singular string, err error) {
 	return ToMultiRESTMapperWithContext(m).ResourceSingularizerWithContext(context.Background(), resource)
 }
 
-// Deprecated: use MultiRESTMapperWithContext.ResourcesForWithContext instead.
+// MultiRESTMapperWithContext.ResourcesForWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use MultiRESTMapperWithContext.ResourcesForWithContext instead.
 func (m MultiRESTMapper) ResourcesFor(resource schema.GroupVersionResource) ([]schema.GroupVersionResource, error) {
 	return ToMultiRESTMapperWithContext(m).ResourcesForWithContext(context.Background(), resource)
 }
 
-// Deprecated: use MultiRESTMapperWithContext.KindsForWithContext instead.
+// MultiRESTMapperWithContext.KindsForWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use MultiRESTMapperWithContext.KindsForWithContext instead.
 func (m MultiRESTMapper) KindsFor(resource schema.GroupVersionResource) (gvk []schema.GroupVersionKind, err error) {
 	return ToMultiRESTMapperWithContext(m).KindsForWithContext(context.Background(), resource)
 }
 
-// Deprecated: use MultiRESTMapperWithContext.ResourceForWithContext instead.
+// MultiRESTMapperWithContext.ResourceForWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use MultiRESTMapperWithContext.ResourceForWithContext instead.
 func (m MultiRESTMapper) ResourceFor(resource schema.GroupVersionResource) (schema.GroupVersionResource, error) {
 	return ToMultiRESTMapperWithContext(m).ResourceForWithContext(context.Background(), resource)
 }
 
-// Deprecated: use MultiRESTMapperWithContext.KindForWithContext instead.
+// MultiRESTMapperWithContext.KindForWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use MultiRESTMapperWithContext.KindForWithContext instead.
 func (m MultiRESTMapper) KindFor(resource schema.GroupVersionResource) (schema.GroupVersionKind, error) {
 	return ToMultiRESTMapperWithContext(m).KindForWithContext(context.Background(), resource)
 }
@@ -102,7 +114,9 @@ func (m MultiRESTMapper) KindFor(resource schema.GroupVersionResource) (schema.G
 // kind and version. This implementation supports multiple REST schemas and
 // return the first match.
 //
-// Deprecated: use MultiRESTMapperWithContext.RESTMappingWithContext instead.
+// MultiRESTMapperWithContext.RESTMappingWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use MultiRESTMapperWithContext.RESTMappingWithContext instead.
 func (m MultiRESTMapper) RESTMapping(gk schema.GroupKind, versions ...string) (*RESTMapping, error) {
 	return ToMultiRESTMapperWithContext(m).RESTMappingWithContext(context.Background(), gk, versions...)
 }
@@ -110,12 +124,16 @@ func (m MultiRESTMapper) RESTMapping(gk schema.GroupKind, versions ...string) (*
 // RESTMappings returns all possible RESTMappings for the provided group kind, or an error
 // if the type is not recognized.
 //
-// Deprecated: use MultiRESTMapperWithContext.RESTMappingsWithContext instead.
+// MultiRESTMapperWithContext.RESTMappingsWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use MultiRESTMapperWithContext.RESTMappingsWithContext instead.
 func (m MultiRESTMapper) RESTMappings(gk schema.GroupKind, versions ...string) ([]*RESTMapping, error) {
 	return ToMultiRESTMapperWithContext(m).RESTMappingsWithContext(context.Background(), gk, versions...)
 }
 
-// Deprecated: use MultiRESTMapperWithContext.Reset instead.
+// MultiRESTMapperWithContext.ResetWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use MultiRESTMapperWithContext.ResetWithContext instead.
 func (m MultiRESTMapper) Reset() {
 	for _, t := range m {
 		MaybeResetRESTMapper(t)

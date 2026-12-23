@@ -19,6 +19,7 @@ package node
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -27,7 +28,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/kubernetes/pkg/features"
-	"k8s.io/kubernetes/test/e2e/feature"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
@@ -41,8 +41,7 @@ import (
 
 var _ = SIGDescribe("Container Lifecycle Hook", func() {
 	f := framework.NewDefaultFramework("container-lifecycle-hook")
-	// FIXME: This test is being run in the privileged mode because of https://github.com/kubernetes/kubernetes/issues/133091
-	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
+	f.NamespacePodSecurityLevel = admissionapi.LevelBaseline
 	var podClient *e2epod.PodClient
 	const (
 		podCheckInterval     = 1 * time.Second
@@ -52,37 +51,40 @@ var _ = SIGDescribe("Container Lifecycle Hook", func() {
 	ginkgo.Context("when create a pod with lifecycle hook", func() {
 		var (
 			targetIP, targetURL, targetNode string
-
-			httpPorts = []v1.ContainerPort{
-				{
-					ContainerPort: 8080,
-					Protocol:      v1.ProtocolTCP,
-				},
-			}
-			httpsPorts = []v1.ContainerPort{
-				{
-					ContainerPort: 9090,
-					Protocol:      v1.ProtocolTCP,
-				},
-			}
-			httpsArgs = []string{
-				"netexec",
-				"--http-port", "9090",
-				"--udp-port", "9091",
-				"--tls-cert-file", "/localhost.crt",
-				"--tls-private-key-file", "/localhost.key",
-			}
 		)
 
+		// We test the probes by creating an HTTP server and looking at its logs
+		// to verify that it got hit with the expected probes. This is tricky
+		// though: when testing PostStart, the HTTP server can't be the container
+		// we're starting, because PostStart may run before the container starts.
+		// We can solve that by using a sidecar container, but that doesn't work
+		// for PreStop, because we can't reliably ensure that the sidecar stays
+		// around long enough after we Delete the pod for us to have a chance to
+		// read the logs.
+		//
+		// To make both cases work, we run a separate pod to do the logging, and
+		// then use a sidecar container in the test pod that can receive probes at
+		// the test pod's IP and handle them by making a request to the logging
+		// pod.
+		//
+		// (The Exec case is much simpler, since we can just have it curl the
+		// logging pod directly.)
 		podHandleHookRequest := e2epod.NewAgnhostPodFromContainers(
 			"", "pod-handle-http-request", nil,
-			e2epod.NewAgnhostContainer("container-handle-http-request", nil, httpPorts, "netexec"),
-			e2epod.NewAgnhostContainer("container-handle-https-request", nil, httpsPorts, httpsArgs...),
+			e2epod.NewAgnhostContainer("container-handle-http-request", nil, nil, "netexec"),
 		)
+		// netexecConnect takes a target and a request, and returns a netexec
+		// command that will connect to `target` and request `req`.
+		netexecConnect := func(target, req string) string {
+			return fmt.Sprintf("/dial?host=%s&port=8080&request=%s",
+				target,
+				url.QueryEscape(strings.TrimLeft(req, "/")),
+			)
+		}
 
 		ginkgo.BeforeEach(func(ctx context.Context) {
 			node, err := e2enode.GetRandomReadySchedulableNode(ctx, f.ClientSet)
-			framework.ExpectNoError(err)
+			framework.ExpectNoError(err, "select a ready schedulable node")
 			targetNode = node.Name
 			nodeSelection := e2epod.NodeSelection{}
 			e2epod.SetAffinity(&nodeSelection, targetNode)
@@ -98,22 +100,47 @@ var _ = SIGDescribe("Container Lifecycle Hook", func() {
 			}
 		})
 		testPodWithHook := func(ctx context.Context, podWithHook *v1.Pod) {
+			testContainer := podWithHook.Spec.Containers[0]
+			scheme := v1.URISchemeHTTP
+			if testContainer.Lifecycle.PostStart != nil && testContainer.Lifecycle.PostStart.HTTPGet != nil {
+				scheme = testContainer.Lifecycle.PostStart.HTTPGet.Scheme
+			} else if testContainer.Lifecycle.PreStop != nil && testContainer.Lifecycle.PreStop.HTTPGet != nil {
+				scheme = testContainer.Lifecycle.PreStop.HTTPGet.Scheme
+			}
+
+			ginkgo.By("add a sidecar to the test pod")
+			sidecarArgs := []string{
+				"netexec",
+				"--udp-port", "-1",
+			}
+			if scheme == v1.URISchemeHTTPS {
+				sidecarArgs = append(sidecarArgs,
+					"--tls-cert-file", "/localhost.crt",
+					"--tls-private-key-file", "/localhost.key",
+				)
+			}
+			sidecarContainer := e2epod.NewAgnhostContainer("container-redirect", nil, nil, sidecarArgs...)
+			sidecarContainer.RestartPolicy = ptr.To(v1.ContainerRestartPolicyAlways)
+			sidecarContainer.StartupProbe = &v1.Probe{
+				ProbeHandler: v1.ProbeHandler{
+					HTTPGet: &v1.HTTPGetAction{
+						Scheme: scheme,
+						Path:   "/echo?msg=startup",
+						Port:   intstr.FromInt32(8080),
+					},
+				},
+			}
+			podWithHook.Spec.InitContainers = append(
+				[]v1.Container{sidecarContainer},
+				podWithHook.Spec.InitContainers...,
+			)
+
 			ginkgo.By("create the pod with lifecycle hook")
 			podClient.CreateSync(ctx, podWithHook)
-			const (
-				defaultHandler = iota
-				httpsHandler
-			)
-			handlerContainer := defaultHandler
 			if podWithHook.Spec.Containers[0].Lifecycle.PostStart != nil {
 				ginkgo.By("check poststart hook")
-				if podWithHook.Spec.Containers[0].Lifecycle.PostStart.HTTPGet != nil {
-					if v1.URISchemeHTTPS == podWithHook.Spec.Containers[0].Lifecycle.PostStart.HTTPGet.Scheme {
-						handlerContainer = httpsHandler
-					}
-				}
 				gomega.Eventually(ctx, func(ctx context.Context) error {
-					return podClient.MatchContainerOutput(ctx, podHandleHookRequest.Name, podHandleHookRequest.Spec.Containers[handlerContainer].Name,
+					return podClient.MatchContainerOutput(ctx, podHandleHookRequest.Name, podHandleHookRequest.Spec.Containers[0].Name,
 						`GET /echo\?msg=poststart`)
 				}, postStartWaitTimeout, podCheckInterval).Should(gomega.BeNil())
 			}
@@ -121,13 +148,8 @@ var _ = SIGDescribe("Container Lifecycle Hook", func() {
 			podClient.DeleteSync(ctx, podWithHook.Name, *metav1.NewDeleteOptions(15), f.Timeouts.PodDelete)
 			if podWithHook.Spec.Containers[0].Lifecycle.PreStop != nil {
 				ginkgo.By("check prestop hook")
-				if podWithHook.Spec.Containers[0].Lifecycle.PreStop.HTTPGet != nil {
-					if v1.URISchemeHTTPS == podWithHook.Spec.Containers[0].Lifecycle.PreStop.HTTPGet.Scheme {
-						handlerContainer = httpsHandler
-					}
-				}
 				gomega.Eventually(ctx, func(ctx context.Context) error {
-					return podClient.MatchContainerOutput(ctx, podHandleHookRequest.Name, podHandleHookRequest.Spec.Containers[handlerContainer].Name,
+					return podClient.MatchContainerOutput(ctx, podHandleHookRequest.Name, podHandleHookRequest.Spec.Containers[0].Name,
 						`GET /echo\?msg=prestop`)
 				}, preStopWaitTimeout, podCheckInterval).Should(gomega.BeNil())
 			}
@@ -174,8 +196,7 @@ var _ = SIGDescribe("Container Lifecycle Hook", func() {
 			lifecycle := &v1.Lifecycle{
 				PostStart: &v1.LifecycleHandler{
 					HTTPGet: &v1.HTTPGetAction{
-						Path: "/echo?msg=poststart",
-						Host: targetIP,
+						Path: netexecConnect(targetIP, "/echo?msg=poststart"),
 						Port: intstr.FromInt32(8080),
 					},
 				},
@@ -197,9 +218,8 @@ var _ = SIGDescribe("Container Lifecycle Hook", func() {
 				PostStart: &v1.LifecycleHandler{
 					HTTPGet: &v1.HTTPGetAction{
 						Scheme: v1.URISchemeHTTPS,
-						Path:   "/echo?msg=poststart",
-						Host:   targetIP,
-						Port:   intstr.FromInt32(9090),
+						Path:   netexecConnect(targetIP, "/echo?msg=poststart"),
+						Port:   intstr.FromInt32(8080),
 					},
 				},
 			}
@@ -219,8 +239,7 @@ var _ = SIGDescribe("Container Lifecycle Hook", func() {
 			lifecycle := &v1.Lifecycle{
 				PreStop: &v1.LifecycleHandler{
 					HTTPGet: &v1.HTTPGetAction{
-						Path: "/echo?msg=prestop",
-						Host: targetIP,
+						Path: netexecConnect(targetIP, "/echo?msg=prestop"),
 						Port: intstr.FromInt32(8080),
 					},
 				},
@@ -242,9 +261,8 @@ var _ = SIGDescribe("Container Lifecycle Hook", func() {
 				PreStop: &v1.LifecycleHandler{
 					HTTPGet: &v1.HTTPGetAction{
 						Scheme: v1.URISchemeHTTPS,
-						Path:   "/echo?msg=prestop",
-						Host:   targetIP,
-						Port:   intstr.FromInt32(9090),
+						Path:   netexecConnect(targetIP, "/echo?msg=prestop"),
+						Port:   intstr.FromInt32(8080),
 					},
 				},
 			}
@@ -258,10 +276,9 @@ var _ = SIGDescribe("Container Lifecycle Hook", func() {
 	})
 })
 
-var _ = SIGDescribe(framework.WithNodeConformance(), framework.WithFeatureGate(features.SidecarContainers), "Restartable Init Container Lifecycle Hook", func() {
+var _ = SIGDescribe(framework.WithNodeConformance(), "Restartable Init Container Lifecycle Hook", func() {
 	f := framework.NewDefaultFramework("restartable-init-container-lifecycle-hook")
-	// FIXME: This test is being run in the privileged mode because of https://github.com/kubernetes/kubernetes/issues/133091
-	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
+	f.NamespacePodSecurityLevel = admissionapi.LevelBaseline
 	var podClient *e2epod.PodClient
 	const (
 		podCheckInterval     = 1 * time.Second
@@ -271,37 +288,23 @@ var _ = SIGDescribe(framework.WithNodeConformance(), framework.WithFeatureGate(f
 	ginkgo.Context("when create a pod with lifecycle hook", func() {
 		var (
 			targetIP, targetURL, targetNode string
-
-			httpPorts = []v1.ContainerPort{
-				{
-					ContainerPort: 8080,
-					Protocol:      v1.ProtocolTCP,
-				},
-			}
-			httpsPorts = []v1.ContainerPort{
-				{
-					ContainerPort: 9090,
-					Protocol:      v1.ProtocolTCP,
-				},
-			}
-			httpsArgs = []string{
-				"netexec",
-				"--http-port", "9090",
-				"--udp-port", "9091",
-				"--tls-cert-file", "/localhost.crt",
-				"--tls-private-key-file", "/localhost.key",
-			}
 		)
 
+		// See description above in the "Container Lifecycle Hook" tests
 		podHandleHookRequest := e2epod.NewAgnhostPodFromContainers(
 			"", "pod-handle-http-request", nil,
-			e2epod.NewAgnhostContainer("container-handle-http-request", nil, httpPorts, "netexec"),
-			e2epod.NewAgnhostContainer("container-handle-https-request", nil, httpsPorts, httpsArgs...),
+			e2epod.NewAgnhostContainer("container-handle-http-request", nil, nil, "netexec"),
 		)
+		netexecConnect := func(target, req string) string {
+			return fmt.Sprintf("/dial?host=%s&port=8080&request=%s",
+				target,
+				url.QueryEscape(strings.TrimLeft(req, "/")),
+			)
+		}
 
 		ginkgo.BeforeEach(func(ctx context.Context) {
 			node, err := e2enode.GetRandomReadySchedulableNode(ctx, f.ClientSet)
-			framework.ExpectNoError(err)
+			framework.ExpectNoError(err, "select a ready schedulable node")
 			targetNode = node.Name
 			nodeSelection := e2epod.NodeSelection{}
 			e2epod.SetAffinity(&nodeSelection, targetNode)
@@ -317,36 +320,56 @@ var _ = SIGDescribe(framework.WithNodeConformance(), framework.WithFeatureGate(f
 			}
 		})
 		testPodWithHook := func(ctx context.Context, podWithHook *v1.Pod) {
+			testContainer := podWithHook.Spec.InitContainers[0]
+			scheme := v1.URISchemeHTTP
+			if testContainer.Lifecycle.PostStart != nil && testContainer.Lifecycle.PostStart.HTTPGet != nil {
+				scheme = testContainer.Lifecycle.PostStart.HTTPGet.Scheme
+			} else if testContainer.Lifecycle.PreStop != nil && testContainer.Lifecycle.PreStop.HTTPGet != nil {
+				scheme = testContainer.Lifecycle.PreStop.HTTPGet.Scheme
+			}
+
+			ginkgo.By("add a sidecar to the test pod")
+			sidecarArgs := []string{
+				"netexec",
+				"--udp-port", "-1",
+			}
+			if scheme == v1.URISchemeHTTPS {
+				sidecarArgs = append(sidecarArgs,
+					"--tls-cert-file", "/localhost.crt",
+					"--tls-private-key-file", "/localhost.key",
+				)
+			}
+			sidecarContainer := e2epod.NewAgnhostContainer("container-redirect", nil, nil, sidecarArgs...)
+			sidecarContainer.RestartPolicy = ptr.To(v1.ContainerRestartPolicyAlways)
+			sidecarContainer.StartupProbe = &v1.Probe{
+				ProbeHandler: v1.ProbeHandler{
+					HTTPGet: &v1.HTTPGetAction{
+						Scheme: scheme,
+						Path:   "/echo?msg=startup",
+						Port:   intstr.FromInt32(8080),
+					},
+				},
+			}
+			podWithHook.Spec.InitContainers = append(
+				[]v1.Container{sidecarContainer},
+				podWithHook.Spec.InitContainers...,
+			)
+
 			ginkgo.By("create the pod with lifecycle hook")
 			podClient.CreateSync(ctx, podWithHook)
-			const (
-				defaultHandler = iota
-				httpsHandler
-			)
-			handlerContainer := defaultHandler
-			if podWithHook.Spec.InitContainers[0].Lifecycle.PostStart != nil {
+			if testContainer.Lifecycle.PostStart != nil {
 				ginkgo.By("check poststart hook")
-				if podWithHook.Spec.InitContainers[0].Lifecycle.PostStart.HTTPGet != nil {
-					if v1.URISchemeHTTPS == podWithHook.Spec.InitContainers[0].Lifecycle.PostStart.HTTPGet.Scheme {
-						handlerContainer = httpsHandler
-					}
-				}
 				gomega.Eventually(ctx, func(ctx context.Context) error {
-					return podClient.MatchContainerOutput(ctx, podHandleHookRequest.Name, podHandleHookRequest.Spec.Containers[handlerContainer].Name,
+					return podClient.MatchContainerOutput(ctx, podHandleHookRequest.Name, podHandleHookRequest.Spec.Containers[0].Name,
 						`GET /echo\?msg=poststart`)
 				}, postStartWaitTimeout, podCheckInterval).Should(gomega.BeNil())
 			}
 			ginkgo.By("delete the pod with lifecycle hook")
 			podClient.DeleteSync(ctx, podWithHook.Name, *metav1.NewDeleteOptions(15), f.Timeouts.PodDelete)
-			if podWithHook.Spec.InitContainers[0].Lifecycle.PreStop != nil {
+			if testContainer.Lifecycle.PreStop != nil {
 				ginkgo.By("check prestop hook")
-				if podWithHook.Spec.InitContainers[0].Lifecycle.PreStop.HTTPGet != nil {
-					if v1.URISchemeHTTPS == podWithHook.Spec.InitContainers[0].Lifecycle.PreStop.HTTPGet.Scheme {
-						handlerContainer = httpsHandler
-					}
-				}
 				gomega.Eventually(ctx, func(ctx context.Context) error {
-					return podClient.MatchContainerOutput(ctx, podHandleHookRequest.Name, podHandleHookRequest.Spec.Containers[handlerContainer].Name,
+					return podClient.MatchContainerOutput(ctx, podHandleHookRequest.Name, podHandleHookRequest.Spec.Containers[0].Name,
 						`GET /echo\?msg=prestop`)
 				}, preStopWaitTimeout, podCheckInterval).Should(gomega.BeNil())
 			}
@@ -408,8 +431,7 @@ var _ = SIGDescribe(framework.WithNodeConformance(), framework.WithFeatureGate(f
 			lifecycle := &v1.Lifecycle{
 				PostStart: &v1.LifecycleHandler{
 					HTTPGet: &v1.HTTPGetAction{
-						Path: "/echo?msg=poststart",
-						Host: targetIP,
+						Path: netexecConnect(targetIP, "/echo?msg=poststart"),
 						Port: intstr.FromInt32(8080),
 					},
 				},
@@ -436,9 +458,8 @@ var _ = SIGDescribe(framework.WithNodeConformance(), framework.WithFeatureGate(f
 				PostStart: &v1.LifecycleHandler{
 					HTTPGet: &v1.HTTPGetAction{
 						Scheme: v1.URISchemeHTTPS,
-						Path:   "/echo?msg=poststart",
-						Host:   targetIP,
-						Port:   intstr.FromInt32(9090),
+						Path:   netexecConnect(targetIP, "/echo?msg=poststart"),
+						Port:   intstr.FromInt32(8080),
 					},
 				},
 			}
@@ -463,8 +484,7 @@ var _ = SIGDescribe(framework.WithNodeConformance(), framework.WithFeatureGate(f
 			lifecycle := &v1.Lifecycle{
 				PreStop: &v1.LifecycleHandler{
 					HTTPGet: &v1.HTTPGetAction{
-						Path: "/echo?msg=prestop",
-						Host: targetIP,
+						Path: netexecConnect(targetIP, "/echo?msg=prestop"),
 						Port: intstr.FromInt32(8080),
 					},
 				},
@@ -491,9 +511,8 @@ var _ = SIGDescribe(framework.WithNodeConformance(), framework.WithFeatureGate(f
 				PreStop: &v1.LifecycleHandler{
 					HTTPGet: &v1.HTTPGetAction{
 						Scheme: v1.URISchemeHTTPS,
-						Path:   "/echo?msg=prestop",
-						Host:   targetIP,
-						Port:   intstr.FromInt32(9090),
+						Path:   netexecConnect(targetIP, "/echo?msg=prestop"),
+						Port:   intstr.FromInt32(8080),
 					},
 				},
 			}
@@ -555,7 +574,7 @@ func validDuration(duration time.Duration, low, high int64) bool {
 	return duration >= time.Second*time.Duration(low) && duration <= time.Second*time.Duration(high)
 }
 
-var _ = SIGDescribe("Lifecycle Sleep Hook", func() {
+var _ = SIGDescribe("Lifecycle Sleep Hook", framework.WithNodeConformance(), func() {
 	f := framework.NewDefaultFramework("pod-lifecycle-sleep-action")
 	f.NamespacePodSecurityLevel = admissionapi.LevelBaseline
 	var podClient *e2epod.PodClient
@@ -694,7 +713,12 @@ var _ = SIGDescribe("Lifecycle Sleep Hook", func() {
 			ginkgo.By("create the pod with lifecycle hook using sleep action")
 			p := podClient.Create(ctx, podWithHook)
 			defer podClient.DeleteSync(ctx, podWithHook.Name, metav1.DeleteOptions{}, f.Timeouts.PodDelete)
-			framework.ExpectNoError(e2epod.WaitForContainerTerminated(ctx, f.ClientSet, f.Namespace.Name, p.Name, name, gracePeriod*time.Second))
+			// Use the framework PodDelete timeout instead of gracePeriod*time.Second so
+			// we have headroom for slower runtimes (e.g. VM-isolated containers) to
+			// transition through Terminated. The actual correctness check below uses
+			// the container's intrinsic StartedAt/FinishedAt timestamps and is unaffected
+			// by how long we waited here.
+			framework.ExpectNoError(e2epod.WaitForContainerTerminated(ctx, f.ClientSet, f.Namespace.Name, p.Name, name, f.Timeouts.PodDelete), "wait for container %q in Pod %q in namespace %q to terminate", name, p.Name, f.Namespace.Name)
 
 			p, err := podClient.Get(ctx, p.Name, metav1.GetOptions{})
 			if err != nil {
@@ -712,7 +736,7 @@ var _ = SIGDescribe("Lifecycle Sleep Hook", func() {
 	})
 })
 
-var _ = SIGDescribe("Lifecycle sleep action zero value", func() {
+var _ = SIGDescribe("Lifecycle sleep action zero value", framework.WithNodeConformance(), func() {
 	f := framework.NewDefaultFramework("pod-lifecycle-sleep-action-allow-zero")
 	f.NamespacePodSecurityLevel = admissionapi.LevelBaseline
 	var podClient *e2epod.PodClient
@@ -745,7 +769,7 @@ var _ = SIGDescribe("Lifecycle sleep action zero value", func() {
 	})
 })
 
-var _ = SIGDescribe(feature.ContainerStopSignals, framework.WithFeatureGate(features.ContainerStopSignals), func() {
+var _ = SIGDescribe("Container Stop Signals", framework.WithFeatureGate(features.ContainerStopSignals), func() {
 	f := framework.NewDefaultFramework("container-stop-signals")
 	f.NamespacePodSecurityLevel = admissionapi.LevelBaseline
 	var podClient *e2epod.PodClient

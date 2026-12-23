@@ -21,11 +21,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"strings"
 
 	"k8s.io/klog/v2"
 
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -50,7 +52,7 @@ type HandlerRunner interface {
 // able to get necessary informations like the RunContainerOptions, DNS settings, Host IP.
 type RuntimeHelper interface {
 	GenerateRunContainerOptions(ctx context.Context, pod *v1.Pod, container *v1.Container, podIP string, podIPs []string, imageVolumes ImageVolumes) (contOpts *RunContainerOptions, cleanupAction func(), err error)
-	GetPodDNS(pod *v1.Pod) (dnsConfig *runtimeapi.DNSConfig, err error)
+	GetPodDNS(ctx context.Context, pod *v1.Pod) (dnsConfig *runtimeapi.DNSConfig, err error)
 	// GetPodCgroupParent returns the CgroupName identifier, and its literal cgroupfs form on the host
 	// of a pod.
 	GetPodCgroupParent(pod *v1.Pod) string
@@ -70,11 +72,27 @@ type RuntimeHelper interface {
 	// UnprepareDynamicResources unprepares resources for a a pod.
 	UnprepareDynamicResources(ctx context.Context, pod *v1.Pod) error
 
-	// SetPodWatchCondition flags a pod to be inspected until the condition is met.
-	SetPodWatchCondition(types.UID, string, func(*PodStatus) bool)
+	// RequestPodReinspect flags a pod to be inspected on the next relist.
+	RequestPodReinspect(types.UID)
 
 	// PodCPUAndMemoryStats reads the latest CPU & memory usage stats.
 	PodCPUAndMemoryStats(context.Context, *v1.Pod, *PodStatus) (*statsapi.PodStats, error)
+
+	// PodSwapStats reads the latest swap usage stats for the pod and its containers.
+	PodSwapStats(context.Context, *v1.Pod, *PodStatus) (*statsapi.PodStats, error)
+
+	// OnPodSandboxReady callback is invoked after pod sandbox, networking, volume are ready.
+	// This is used to update the PodReadyToStartContainers condition.
+	OnPodSandboxReady(ctx context.Context, pod *v1.Pod) error
+
+	// ResizeEphemeralVolume directly triggers a resize of the specified volume.
+	ResizeEphemeralVolume(pod *v1.Pod, volumeName string) error
+
+	// EffectiveEphemeralVolumeLimit returns the effective size limit for the specified volume.
+	EffectiveEphemeralVolumeLimit(pod *v1.Pod, volumeName string) (*resource.Quantity, error)
+
+	// CleanContainerSubPaths unmounts and removes any host subPath bind mounts for a container.
+	CleanContainerSubPaths(podUID types.UID, containerName string) error
 }
 
 // ShouldContainerBeRestarted checks whether a container needs to be restarted.
@@ -277,14 +295,20 @@ func ExpandContainerCommandAndArgs(container *v1.Container, envs []EnvVar) (comm
 }
 
 // FilterEventRecorder creates an event recorder to record object's event except implicitly required container's, like infra container.
-func FilterEventRecorder(recorder record.EventRecorder) record.EventRecorder {
+func FilterEventRecorder(recorder record.EventRecorderLogger) record.EventRecorderLogger {
 	return &innerEventRecorder{
 		recorder: recorder,
 	}
 }
 
 type innerEventRecorder struct {
-	recorder record.EventRecorder
+	recorder record.EventRecorderLogger
+}
+
+func (irecorder *innerEventRecorder) WithLogger(logger klog.Logger) record.EventRecorderLogger {
+	return &innerEventRecorder{
+		recorder: irecorder.recorder.WithLogger(logger),
+	}
 }
 
 func (irecorder *innerEventRecorder) shouldRecordEvent(object runtime.Object) (*v1.ObjectReference, bool) {
@@ -315,6 +339,7 @@ func (irecorder *innerEventRecorder) Eventf(object runtime.Object, eventtype, re
 
 func (irecorder *innerEventRecorder) AnnotatedEventf(object runtime.Object, annotations map[string]string, eventtype, reason, messageFmt string, args ...interface{}) {
 	if ref, ok := irecorder.shouldRecordEvent(object); ok {
+		//nolint:forbidigo // Legacy usage
 		irecorder.recorder.AnnotatedEventf(ref, annotations, eventtype, reason, messageFmt, args...)
 	}
 
@@ -324,6 +349,14 @@ func (irecorder *innerEventRecorder) AnnotatedEventf(object runtime.Object, anno
 // Pod must not be nil.
 func IsHostNetworkPod(pod *v1.Pod) bool {
 	return pod.Spec.HostNetwork
+}
+
+// IsNetworkIsolatedPod returns whether the given Pod opted out of the default
+// pod network (spec.podNetwork "Isolated"). Pod must not be nil.
+// Validation rejects the combination with hostNetwork; a host network pod has
+// no sandbox network namespace, so hostNetwork wins should it get through.
+func IsNetworkIsolatedPod(pod *v1.Pod) bool {
+	return !pod.Spec.HostNetwork && pod.Spec.PodNetwork != nil && *pod.Spec.PodNetwork == v1.PodNetworkIsolated
 }
 
 // ConvertPodStatusToRunningPod returns Pod given PodStatus and container runtime string.
@@ -471,6 +504,7 @@ func MakePortMappings(logger klog.Logger, container *v1.Container) (ports []Port
 
 // HasAnyRegularContainerStarted returns true if any regular container has
 // started, which indicates all init containers have been initialized.
+//
 // Deprecated: This function is not accurate when its pod sandbox is recreated.
 // Use HasAnyActiveRegularContainerStarted instead.
 func HasAnyRegularContainerStarted(spec *v1.PodSpec, statuses []v1.ContainerStatus) bool {
@@ -478,13 +512,9 @@ func HasAnyRegularContainerStarted(spec *v1.PodSpec, statuses []v1.ContainerStat
 		return false
 	}
 
-	containerNames := make(map[string]struct{})
-	for _, c := range spec.Containers {
-		containerNames[c.Name] = struct{}{}
-	}
-
+	nonRegular := nonRegularContainerNames(spec)
 	for _, status := range statuses {
-		if _, ok := containerNames[status.Name]; !ok {
+		if nonRegular.Has(status.Name) {
 			continue
 		}
 		if status.State.Running != nil || status.State.Terminated != nil {
@@ -503,17 +533,50 @@ func HasAnyActiveRegularContainerStarted(spec *v1.PodSpec, podStatus *PodStatus)
 		return false
 	}
 
-	containerNames := sets.New[string]()
-	for _, c := range spec.Containers {
-		containerNames.Insert(c.Name)
-	}
-
+	nonRegular := nonRegularContainerNames(spec)
 	for _, status := range podStatus.ActiveContainerStatuses {
-		if !containerNames.Has(status.Name) {
+		if nonRegular.Has(status.Name) {
 			continue
 		}
 		return true
 	}
 
 	return false
+}
+
+// SecurityProfileOCIRefs returns the unique references of the OCI seccomp
+// profiles used by the pod, at pod level and in any container, in the order
+// they appear.
+func SecurityProfileOCIRefs(pod *v1.Pod) []string {
+	var refs []string
+	add := func(profile *v1.SeccompProfile) {
+		if profile == nil || profile.Type != v1.SeccompProfileTypeOCI || profile.OCI == nil {
+			return
+		}
+		if !slices.Contains(refs, profile.OCI.Ref) {
+			refs = append(refs, profile.OCI.Ref)
+		}
+	}
+	if pod.Spec.SecurityContext != nil {
+		add(pod.Spec.SecurityContext.SeccompProfile)
+	}
+	for container := range podutil.ContainerIter(&pod.Spec, podutil.AllContainers) {
+		if container.SecurityContext != nil {
+			add(container.SecurityContext.SeccompProfile)
+		}
+	}
+	return refs
+}
+
+// nonRegularContainerNames returns the names of the init and ephemeral containers in spec. Any other
+// container of the pod is a regular container, even one that was removed from the spec: only
+// regular containers can be removed, and API validation doesn't let an added container reuse the
+// name of a removed one while the pod reports its status, which it does while the removed
+// container has runtime containers.
+func nonRegularContainerNames(spec *v1.PodSpec) sets.Set[string] {
+	names := sets.New[string]()
+	for c := range podutil.ContainerIter(spec, podutil.InitContainers|podutil.EphemeralContainers) {
+		names.Insert(c.Name)
+	}
+	return names
 }

@@ -43,7 +43,9 @@ var _ meta.ResettableRESTMapperWithContext = shortcutExpander{}
 
 // NewShortcutExpander wraps a restmapper in a layer that expands shortcuts found via discovery
 //
-// Deprecated: use NewShortcutExpanderWithContext instead.
+// NewShortcutExpanderWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use NewShortcutExpanderWithContext instead.
 func NewShortcutExpander(delegate meta.RESTMapper, client discovery.DiscoveryInterface, warningHandler func(string)) meta.RESTMapper {
 	return newShortcutExpander(meta.ToRESTMapperWithContext(delegate), discovery.ToDiscoveryInterfaceWithContext(client), warningHandler)
 }
@@ -80,9 +82,11 @@ func (e shortcutExpander) KindForWithContext(ctx context.Context, resource schem
 
 // KindsFor fulfills meta.RESTMapper
 //
-// Deprecated: use KindsForWithContext instead.
+// KindsForWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use KindsForWithContext instead.
 func (e shortcutExpander) KindsFor(resource schema.GroupVersionResource) ([]schema.GroupVersionKind, error) {
-	return e.RESTMapper.KindsForWithContext(context.Background(), resource)
+	return e.KindsForWithContext(context.Background(), resource)
 }
 
 // KindsForWithContext fulfills meta.RESTMapperWithContext
@@ -92,7 +96,9 @@ func (e shortcutExpander) KindsForWithContext(ctx context.Context, resource sche
 
 // ResourcesFor fulfills meta.RESTMapper
 //
-// Deprecated: use ResourcesForWithContext instead.
+// ResourcesForWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ResourcesForWithContext instead.
 func (e shortcutExpander) ResourcesFor(resource schema.GroupVersionResource) ([]schema.GroupVersionResource, error) {
 	return e.ResourcesForWithContext(context.Background(), resource)
 }
@@ -104,7 +110,9 @@ func (e shortcutExpander) ResourcesForWithContext(ctx context.Context, resource 
 
 // ResourceFor fulfills meta.RESTMapper
 //
-// Deprecated: use ResourceForWithContext instead.
+// ResourceForWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ResourceForWithContext instead.
 func (e shortcutExpander) ResourceFor(resource schema.GroupVersionResource) (schema.GroupVersionResource, error) {
 	return e.ResourceForWithContext(context.Background(), resource)
 }
@@ -116,7 +124,9 @@ func (e shortcutExpander) ResourceForWithContext(ctx context.Context, resource s
 
 // ResourceSingularizer fulfills meta.RESTMapper
 //
-// Deprecated: use ResourceSingularizerWithContext instead.
+// ResourceSingularizerWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ResourceSingularizerWithContext instead.
 func (e shortcutExpander) ResourceSingularizer(resource string) (string, error) {
 	return e.ResourceSingularizerWithContext(context.Background(), resource)
 }
@@ -128,7 +138,9 @@ func (e shortcutExpander) ResourceSingularizerWithContext(ctx context.Context, r
 
 // RESTMapping fulfills meta.RESTMapper
 //
-// Deprecated: use RESTMappingWithContext instead.
+// RESTMappingWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use RESTMappingWithContext instead.
 func (e shortcutExpander) RESTMapping(gk schema.GroupKind, versions ...string) (*meta.RESTMapping, error) {
 	return e.RESTMappingWithContext(context.Background(), gk, versions...)
 }
@@ -140,7 +152,9 @@ func (e shortcutExpander) RESTMappingWithContext(ctx context.Context, gk schema.
 
 // RESTMappings fulfills meta.RESTMapper
 //
-// Deprecated: use KindForWithContext instead.
+// RESTMappingsWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use RESTMappingsWithContext instead.
 func (e shortcutExpander) RESTMappings(gk schema.GroupKind, versions ...string) ([]*meta.RESTMapping, error) {
 	return e.RESTMappingsWithContext(context.Background(), gk, versions...)
 }
@@ -259,7 +273,9 @@ func (e shortcutExpander) expandResourceShortcut(ctx context.Context, resource s
 	return resource
 }
 
-// Deprecated: use ResetWithContext instead.
+// ResetWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ResetWithContext instead.
 func (e shortcutExpander) Reset() {
 	e.ResetWithContext(context.Background())
 }

@@ -18,6 +18,7 @@ package route
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -37,6 +38,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	cloudprovider "k8s.io/cloud-provider"
 	fakecloud "k8s.io/cloud-provider/fake"
+	"k8s.io/component-base/metrics/testutil"
 	nodeutil "k8s.io/component-helpers/node/util"
 	"k8s.io/klog/v2/ktesting"
 	netutils "k8s.io/utils/net"
@@ -473,7 +475,8 @@ func TestReconcile(t *testing.T) {
 			defer e.Stop()
 
 			rc.nodeListerSynced = alwaysReady
-			require.NoError(t, rc.reconcile(ctx, testCase.nodes, testCase.initialRoutes), "failed to reconcile")
+			_, err = rc.reconcile(ctx, testCase.nodes, testCase.initialRoutes)
+			require.NoError(t, err, "failed to reconcile")
 			for _, action := range testCase.clientset.Actions() {
 				if action.GetVerb() == "update" && action.GetResource().Resource == "nodes" {
 					node := action.(core.UpdateAction).GetObject().(*v1.Node)
@@ -524,7 +527,7 @@ func TestHandleNodeUpdate(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CloudControllerManagerWatchBasedRoutesReconciliation, true)
 
 	cluster := "my-k8s"
-	node := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", UID: "01"}, Spec: v1.NodeSpec{PodCIDR: "10.120.0.0/24", PodCIDRs: []string{"10.120.0.0/24"}}, Status: v1.NodeStatus{Addresses: []v1.NodeAddress{{Type: v1.NodeInternalIP, Address: "10.0.1.1"}}}}
+	node := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", UID: "01", ResourceVersion: "1"}, Spec: v1.NodeSpec{PodCIDR: "10.120.0.0/24", PodCIDRs: []string{"10.120.0.0/24"}}, Status: v1.NodeStatus{Addresses: []v1.NodeAddress{{Type: v1.NodeInternalIP, Address: "10.0.1.1"}}}}
 
 	testCases := []struct {
 		description           string
@@ -535,27 +538,29 @@ func TestHandleNodeUpdate(t *testing.T) {
 		{
 			description:           "internal IP updated",
 			clientset:             fake.NewClientset(&v1.NodeList{Items: []v1.Node{node}}),
-			updatedNode:           v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", UID: "01"}, Spec: v1.NodeSpec{PodCIDR: "10.120.0.0/24", PodCIDRs: []string{"10.120.0.0/24"}}, Status: v1.NodeStatus{Addresses: []v1.NodeAddress{{Type: v1.NodeInternalIP, Address: "10.0.1.2"}}}},
-			expectedWorkqueueItem: "routes",
+			updatedNode:           v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", UID: "01", ResourceVersion: "2"}, Spec: v1.NodeSpec{PodCIDR: "10.120.0.0/24", PodCIDRs: []string{"10.120.0.0/24"}}, Status: v1.NodeStatus{Addresses: []v1.NodeAddress{{Type: v1.NodeInternalIP, Address: "10.0.1.2"}}}},
+			expectedWorkqueueItem: routesSyncKey,
 		},
 		{
 			description:           "pod CIDR updated",
 			clientset:             fake.NewClientset(&v1.NodeList{Items: []v1.Node{node}}),
-			updatedNode:           v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", UID: "01"}, Spec: v1.NodeSpec{PodCIDR: "10.121.0.0/24", PodCIDRs: []string{"10.121.0.0/24"}}, Status: v1.NodeStatus{Addresses: []v1.NodeAddress{{Type: v1.NodeInternalIP, Address: "10.0.1.1"}}}},
-			expectedWorkqueueItem: "routes",
+			updatedNode:           v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", UID: "01", ResourceVersion: "2"}, Spec: v1.NodeSpec{PodCIDR: "10.121.0.0/24", PodCIDRs: []string{"10.121.0.0/24"}}, Status: v1.NodeStatus{Addresses: []v1.NodeAddress{{Type: v1.NodeInternalIP, Address: "10.0.1.1"}}}},
+			expectedWorkqueueItem: routesSyncKey,
 		},
 		{
-			description: "node object not updated",
-			clientset:   fake.NewClientset(&v1.NodeList{Items: []v1.Node{node}}),
-			updatedNode: node,
+			description:           "informer resync with unchanged node",
+			clientset:             fake.NewClientset(&v1.NodeList{Items: []v1.Node{node}}),
+			updatedNode:           node,
+			expectedWorkqueueItem: routeCorrectionsKey,
 		},
 		{
 			description: "unrelated node update",
 			clientset:   fake.NewClientset(&v1.NodeList{Items: []v1.Node{node}}),
 			updatedNode: v1.Node{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: "node-1",
-					UID:  "01",
+					Name:            "node-1",
+					UID:             "01",
+					ResourceVersion: "2",
 				},
 				Spec: v1.NodeSpec{
 					PodCIDR:  "10.120.0.0/24",
@@ -597,10 +602,95 @@ func TestHandleNodeUpdate(t *testing.T) {
 
 			rc.handleNodeUpdate(&node, &testCase.updatedNode)
 
-			if testCase.expectedWorkqueueItem != "" {
-				item, shutdown := rc.workqueue.Get()
-				require.False(t, shutdown, "workqueue is shutdown")
-				assert.Equal(t, testCase.expectedWorkqueueItem, item, "unexpected item from workqueue")
+			if testCase.expectedWorkqueueItem == "" {
+				assert.Equal(t, 0, rc.workqueue.Len(), "expected no reconcile to be enqueued")
+				return
+			}
+			require.Equal(t, 1, rc.workqueue.Len(), "expected exactly one reconcile to be enqueued")
+			item, shutdown := rc.workqueue.Get()
+			require.False(t, shutdown, "workqueue is shutdown")
+			assert.Equal(t, testCase.expectedWorkqueueItem, item, "unexpected item from workqueue")
+		})
+	}
+}
+
+func TestProcessNextWorkItemRecordsRouteSync(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CloudControllerManagerWatchBasedRoutesReconciliation, true)
+
+	cluster := "my-k8s"
+	node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", UID: "01"}, Spec: v1.NodeSpec{PodCIDR: "10.120.0.0/24", PodCIDRs: []string{"10.120.0.0/24"}}, Status: v1.NodeStatus{Addresses: []v1.NodeAddress{{Type: v1.NodeInternalIP, Address: "10.0.1.1"}}}}
+	existingRoute := &cloudprovider.Route{Name: cluster + "-01", TargetNode: "node-1", TargetNodeAddresses: []v1.NodeAddress{{Type: v1.NodeInternalIP, Address: "10.0.1.1"}}, DestinationCIDR: "10.120.0.0/24"}
+
+	testCases := []struct {
+		description     string
+		key             string
+		initialRoutes   []*cloudprovider.Route
+		cloudErr        error
+		expectedOutcome string
+		expectRequeue   bool
+	}{
+		{
+			description:     "node change creates a missing route",
+			key:             routesSyncKey,
+			expectedOutcome: outcomeChanged,
+		},
+		{
+			description:     "periodic reconcile corrects a missing route",
+			key:             routeCorrectionsKey,
+			expectedOutcome: outcomeChanged,
+		},
+		{
+			description:     "periodic reconcile with routes in sync",
+			key:             routeCorrectionsKey,
+			initialRoutes:   []*cloudprovider.Route{existingRoute},
+			expectedOutcome: outcomeNoop,
+		},
+		{
+			description:     "listing routes fails",
+			key:             routesSyncKey,
+			cloudErr:        errors.New("cloud unavailable"),
+			expectedOutcome: outcomeError,
+			expectRequeue:   true,
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.description, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			cloud := &fakecloud.Cloud{RouteMap: make(map[string]*fakecloud.Route), Err: testCase.cloudErr}
+			for _, route := range testCase.initialRoutes {
+				cloud.RouteMap[route.Name] = &fakecloud.Route{ClusterName: cluster, Route: *route}
+			}
+			routes, ok := cloud.Routes()
+			require.True(t, ok, "fakecloud failed to run Routes()")
+			_, cidr, _ := netutils.ParseCIDRSloppy("10.120.0.0/16")
+
+			clientset := fake.NewClientset(node)
+			informerFactory := informers.NewSharedInformerFactory(clientset, 0)
+			nodeInformer := informerFactory.Core().V1().Nodes()
+			require.NoError(t, nodeInformer.Informer().GetIndexer().Add(node))
+
+			rc, err := New(routes, clientset, nodeInformer, cluster, []*net.IPNet{cidr})
+			require.NoError(t, err)
+			defer rc.workqueue.ShutDown()
+			rc.recorder = record.NewFakeRecorder(10)
+
+			counter := routeSyncCount.WithLabelValues(testCase.expectedOutcome, testCase.key)
+			before, err := testutil.GetCounterMetricValue(counter)
+			require.NoError(t, err)
+
+			rc.workqueue.Add(testCase.key)
+			require.True(t, rc.processNextWorkItem(ctx), "worker must keep running after a reconcile")
+
+			after, err := testutil.GetCounterMetricValue(counter)
+			require.NoError(t, err)
+			assert.InDelta(t, 1.0, after-before, 0.001, "route_sync_total{outcome=%q,trigger=%q} not incremented", testCase.expectedOutcome, testCase.key)
+
+			if testCase.expectRequeue {
+				require.Equal(t, 1, rc.workqueue.Len(), "failed reconcile must be requeued")
+				item, _ := rc.workqueue.Get()
+				assert.Equal(t, testCase.key, item, "failed reconcile must be requeued with its trigger key")
+			} else {
+				assert.Equal(t, 0, rc.workqueue.Len(), "successful reconcile must not be requeued")
 			}
 		})
 	}
@@ -635,4 +725,242 @@ func flatten(list []*cloudprovider.Route) []cloudprovider.Route {
 		structList = append(structList, *route)
 	}
 	return structList
+}
+
+func TestUpdateNetworkingCondition(t *testing.T) {
+	cluster := "test-cluster"
+	_, clusterCIDR, _ := netutils.ParseCIDRSloppy("10.244.0.0/16")
+
+	testCases := []struct {
+		description           string
+		existingCondition     *v1.NodeCondition
+		routesCreated         bool
+		expectedUpdate        bool
+		expectedConditionType v1.ConditionStatus
+		expectedReason        string
+		expectedMessage       string
+	}{
+		{
+			description:           "No existing condition, routes created - should update",
+			existingCondition:     nil,
+			routesCreated:         true,
+			expectedUpdate:        true,
+			expectedConditionType: v1.ConditionFalse,
+			expectedReason:        "RouteCreated",
+			expectedMessage:       "RouteController created a route",
+		},
+		{
+			description:           "No existing condition, routes not created - should update",
+			existingCondition:     nil,
+			routesCreated:         false,
+			expectedUpdate:        true,
+			expectedConditionType: v1.ConditionTrue,
+			expectedReason:        "NoRouteCreated",
+			expectedMessage:       "RouteController failed to create a route",
+		},
+		{
+			description: "Existing condition with same status and reason (RouteCreated) - should not update",
+			existingCondition: &v1.NodeCondition{
+				Type:    v1.NodeNetworkUnavailable,
+				Status:  v1.ConditionFalse,
+				Reason:  "RouteCreated",
+				Message: "RouteController created a route",
+			},
+			routesCreated:  true,
+			expectedUpdate: false,
+		},
+		{
+			description: "Existing condition with same status but different reason (CalicoIsUp) - should update",
+			existingCondition: &v1.NodeCondition{
+				Type:    v1.NodeNetworkUnavailable,
+				Status:  v1.ConditionFalse,
+				Reason:  "CalicoIsUp",
+				Message: "Calico is running on this node",
+			},
+			routesCreated:         true,
+			expectedUpdate:        true,
+			expectedConditionType: v1.ConditionFalse,
+			expectedReason:        "RouteCreated",
+			expectedMessage:       "RouteController created a route",
+		},
+		{
+			description: "Existing condition with Status=False but different reason - should update when routes created",
+			existingCondition: &v1.NodeCondition{
+				Type:    v1.NodeNetworkUnavailable,
+				Status:  v1.ConditionFalse,
+				Reason:  "ExternalCNI",
+				Message: "External CNI configured",
+			},
+			routesCreated:         true,
+			expectedUpdate:        true,
+			expectedConditionType: v1.ConditionFalse,
+			expectedReason:        "RouteCreated",
+			expectedMessage:       "RouteController created a route",
+		},
+		{
+			description: "Existing condition with Status=True and different reason - should update when routes not created",
+			existingCondition: &v1.NodeCondition{
+				Type:    v1.NodeNetworkUnavailable,
+				Status:  v1.ConditionTrue,
+				Reason:  "SomeOtherReason",
+				Message: "Some other message",
+			},
+			routesCreated:         false,
+			expectedUpdate:        true,
+			expectedConditionType: v1.ConditionTrue,
+			expectedReason:        "NoRouteCreated",
+			expectedMessage:       "RouteController failed to create a route",
+		},
+		{
+			description: "Existing condition with Status=False, transitioning to routes not created - should update",
+			existingCondition: &v1.NodeCondition{
+				Type:    v1.NodeNetworkUnavailable,
+				Status:  v1.ConditionFalse,
+				Reason:  "RouteCreated",
+				Message: "RouteController created a route",
+			},
+			routesCreated:         false,
+			expectedUpdate:        true,
+			expectedConditionType: v1.ConditionTrue,
+			expectedReason:        "NoRouteCreated",
+			expectedMessage:       "RouteController failed to create a route",
+		},
+		{
+			description: "Existing condition with Status=True and NoRouteCreated reason - should not update",
+			existingCondition: &v1.NodeCondition{
+				Type:    v1.NodeNetworkUnavailable,
+				Status:  v1.ConditionTrue,
+				Reason:  "NoRouteCreated",
+				Message: "RouteController failed to create a route",
+			},
+			routesCreated:  false,
+			expectedUpdate: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			node := &v1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-node",
+					UID:  "test-uid",
+				},
+				Spec: v1.NodeSpec{
+					PodCIDR:  "10.244.0.0/24",
+					PodCIDRs: []string{"10.244.0.0/24"},
+				},
+			}
+
+			// Set existing condition if specified
+			if tc.existingCondition != nil {
+				node.Status.Conditions = []v1.NodeCondition{*tc.existingCondition}
+			}
+
+			client := fake.NewClientset(node)
+			informerFactory := informers.NewSharedInformerFactory(client, 0)
+
+			rc, err := New(nil, client, informerFactory.Core().V1().Nodes(), cluster, []*net.IPNet{clusterCIDR})
+			require.NoError(t, err)
+			rc.nodeListerSynced = alwaysReady
+
+			// Call updateNetworkingCondition
+			err = rc.updateNetworkingCondition(node, tc.routesCreated)
+			require.NoError(t, err)
+
+			if tc.expectedUpdate {
+				// Verify that a patch was called
+				actions := client.Actions()
+				patchFound := false
+				for _, action := range actions {
+					if action.GetVerb() == "patch" {
+						patchFound = true
+						break
+					}
+				}
+				assert.True(t, patchFound, "Expected a patch action but none found")
+
+				// Get the updated node
+				updatedNode, err := client.CoreV1().Nodes().Get(context.TODO(), node.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+
+				// Verify the condition was updated correctly
+				_, condition := nodeutil.GetNodeCondition(&updatedNode.Status, v1.NodeNetworkUnavailable)
+				require.NotNil(t, condition, "Expected NodeNetworkUnavailable condition to exist")
+				assert.Equal(t, tc.expectedConditionType, condition.Status, "Unexpected condition status")
+				assert.Equal(t, tc.expectedReason, condition.Reason, "Unexpected condition reason")
+				assert.Equal(t, tc.expectedMessage, condition.Message, "Unexpected condition message")
+			} else {
+				// Verify that no patch was called (or only initial operations)
+				actions := client.Actions()
+				patchCount := 0
+				for _, action := range actions {
+					if action.GetVerb() == "patch" {
+						patchCount++
+					}
+				}
+				assert.Equal(t, 0, patchCount, "Expected no patch action but found %d", patchCount)
+			}
+		})
+	}
+}
+
+func TestUpdateNetworkingConditionWithCalicoScenario(t *testing.T) {
+	// This test specifically covers the bug where Calico sets NetworkUnavailable=False
+	// and RouteController should still be able to update it with its own reason
+	cluster := "test-cluster"
+	_, clusterCIDR, _ := netutils.ParseCIDRSloppy("10.244.0.0/16")
+
+	node := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "test-node",
+			UID:  "test-uid",
+		},
+		Spec: v1.NodeSpec{
+			PodCIDR:  "10.244.0.0/24",
+			PodCIDRs: []string{"10.244.0.0/24"},
+		},
+		Status: v1.NodeStatus{
+			Conditions: []v1.NodeCondition{
+				{
+					Type:    v1.NodeNetworkUnavailable,
+					Status:  v1.ConditionFalse,
+					Reason:  "CalicoIsUp",
+					Message: "Calico is running on this node",
+				},
+			},
+		},
+	}
+
+	client := fake.NewClientset(node)
+	informerFactory := informers.NewSharedInformerFactory(client, 0)
+
+	rc, err := New(nil, client, informerFactory.Core().V1().Nodes(), cluster, []*net.IPNet{clusterCIDR})
+	require.NoError(t, err)
+	rc.nodeListerSynced = alwaysReady
+
+	// Call updateNetworkingCondition with routes created
+	err = rc.updateNetworkingCondition(node, true)
+	require.NoError(t, err)
+
+	// Verify that a patch was called
+	actions := client.Actions()
+	patchFound := false
+	for _, action := range actions {
+		if action.GetVerb() == "patch" {
+			patchFound = true
+			break
+		}
+	}
+	assert.True(t, patchFound, "Expected a patch action to update the condition")
+
+	// Get the updated node
+	updatedNode, err := client.CoreV1().Nodes().Get(context.TODO(), node.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	// Verify the condition was updated with RouteCreated reason
+	_, condition := nodeutil.GetNodeCondition(&updatedNode.Status, v1.NodeNetworkUnavailable)
+	require.NotNil(t, condition, "Expected NodeNetworkUnavailable condition to exist")
+	assert.Equal(t, v1.ConditionFalse, condition.Status, "Expected Status to remain False")
+	assert.Equal(t, "RouteCreated", condition.Reason, "Expected Reason to be updated to RouteCreated")
+	assert.Equal(t, "RouteController created a route", condition.Message, "Expected Message to be updated")
 }

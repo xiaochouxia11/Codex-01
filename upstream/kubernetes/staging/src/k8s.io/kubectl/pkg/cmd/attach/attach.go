@@ -28,7 +28,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/httpstream"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 	"k8s.io/cli-runtime/pkg/resource"
@@ -43,6 +42,7 @@ import (
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
 	"k8s.io/kubectl/pkg/util/term"
+	"k8s.io/streaming/pkg/httpstream"
 )
 
 var (
@@ -66,7 +66,28 @@ var (
 const (
 	defaultPodAttachTimeout = 60 * time.Second
 	defaultPodLogsTimeout   = 20 * time.Second
+
+	defaultDetachSequence = "ctrl-p,ctrl-q"
 )
+
+// AttachFlags directly reflect the information that CLI is gathering via flags.
+type AttachFlags struct {
+	ContainerName string
+	Stdin         bool
+	TTY           bool
+	Quiet         bool
+	DetachKeys    string
+
+	genericiooptions.IOStreams
+}
+
+// NewAttachFlags returns a default AttachFlags
+func NewAttachFlags(streams genericiooptions.IOStreams) *AttachFlags {
+	return &AttachFlags{
+		DetachKeys: defaultDetachSequence,
+		IOStreams:  streams,
+	}
+}
 
 // AttachOptions declare the arguments accepted by the Attach command
 type AttachOptions struct {
@@ -74,6 +95,8 @@ type AttachOptions struct {
 
 	// whether to disable use of standard error when streaming output from tty
 	DisableStderr bool
+
+	DetachKeys string
 
 	CommandName string
 
@@ -90,20 +113,62 @@ type AttachOptions struct {
 	Config        *restclient.Config
 }
 
-// NewAttachOptions creates the options for attach
-func NewAttachOptions(streams genericiooptions.IOStreams) *AttachOptions {
-	return &AttachOptions{
-		StreamOptions: exec.StreamOptions{
-			IOStreams: streams,
-		},
-		Attach:     &DefaultRemoteAttach{},
-		AttachFunc: DefaultAttachFunc,
+// ToOptions converts from CLI inputs to runtime inputs.
+func (flags *AttachFlags) ToOptions(f cmdutil.Factory, cmd *cobra.Command, args []string) (*AttachOptions, error) {
+	namespace, _, err := f.ToRawKubeConfigLoader().Namespace()
+	if err != nil {
+		return nil, err
 	}
+
+	getPodTimeout, err := cmdutil.GetPodRunningTimeoutFlag(cmd)
+	if err != nil {
+		return nil, err
+	}
+
+	config, err := f.ToRESTConfig()
+	if err != nil {
+		return nil, err
+	}
+
+	o := &AttachOptions{
+		Namespace:     namespace,
+		ContainerName: flags.ContainerName,
+		Stdin:         flags.Stdin,
+		TTY:           flags.TTY,
+		Quiet:         flags.Quiet,
+		IOStreams:     flags.IOStreams,
+
+		DetachKeys:  flags.DetachKeys,
+		CommandName: cmd.CommandPath(),
+
+		AttachFunc:       DefaultAttachFunc,
+		Resources:        args,
+		Builder:          f.NewBuilder,
+		AttachablePodFn:  polymorphichelpers.AttachablePodForObjectFn,
+		restClientGetter: f,
+
+		Attach:        &DefaultRemoteAttach{},
+		GetPodTimeout: getPodTimeout,
+		Config:        config,
+	}
+
+	return o, nil
+}
+
+// AddFlags registers flags for the attach command.
+func (flags *AttachFlags) AddFlags(cmd *cobra.Command) {
+	cmdutil.AddPodRunningTimeoutFlag(cmd, defaultPodAttachTimeout)
+	cmdutil.AddContainerVarFlags(cmd, &flags.ContainerName, flags.ContainerName)
+	cmd.Flags().BoolVarP(&flags.Stdin, "stdin", "i", flags.Stdin, "Pass stdin to the container")
+	cmd.Flags().BoolVarP(&flags.TTY, "tty", "t", flags.TTY, "Stdin is a TTY")
+	cmd.Flags().BoolVarP(&flags.Quiet, "quiet", "q", flags.Quiet, "Only print output from the remote session")
+	cmd.Flags().StringVar(&flags.DetachKeys, "detach-keys", flags.DetachKeys, "Override the key sequence for detaching a container")
 }
 
 // NewCmdAttach returns the attach Cobra command
 func NewCmdAttach(f cmdutil.Factory, streams genericiooptions.IOStreams) *cobra.Command {
-	o := NewAttachOptions(streams)
+	flags := NewAttachFlags(streams)
+
 	cmd := &cobra.Command{
 		Use:                   "attach (POD | TYPE/NAME) -c CONTAINER",
 		DisableFlagsInUseLine: true,
@@ -112,16 +177,15 @@ func NewCmdAttach(f cmdutil.Factory, streams genericiooptions.IOStreams) *cobra.
 		Example:               attachExample,
 		ValidArgsFunction:     completion.PodResourceNameCompletionFunc(f),
 		Run: func(cmd *cobra.Command, args []string) {
-			cmdutil.CheckErr(o.Complete(f, cmd, args))
+			o, err := flags.ToOptions(f, cmd, args)
+			cmdutil.CheckErr(err)
 			cmdutil.CheckErr(o.Validate())
 			cmdutil.CheckErr(o.Run())
 		},
 	}
-	cmdutil.AddPodRunningTimeoutFlag(cmd, defaultPodAttachTimeout)
-	cmdutil.AddContainerVarFlags(cmd, &o.ContainerName, o.ContainerName)
-	cmd.Flags().BoolVarP(&o.Stdin, "stdin", "i", o.Stdin, "Pass stdin to the container")
-	cmd.Flags().BoolVarP(&o.TTY, "tty", "t", o.TTY, "Stdin is a TTY")
-	cmd.Flags().BoolVarP(&o.Quiet, "quiet", "q", o.Quiet, "Only print output from the remote session")
+
+	flags.AddFlags(cmd)
+
 	return cmd
 }
 
@@ -149,8 +213,17 @@ func DefaultAttachFunc(o *AttachOptions, containerToAttach *corev1.Container, ra
 			Stderr:    !o.DisableStderr,
 			TTY:       raw,
 		}, scheme.ParameterCodec)
-
-		return o.Attach.Attach(req.URL(), o.Config, o.In, o.Out, o.ErrOut, raw, sizeQueue)
+		stdin := o.In
+		if o.Stdin && raw {
+			if o.DetachKeys == "" {
+				o.DetachKeys = defaultDetachSequence
+			}
+			stdin, err = term.NewDetachableReader(stdin, o.DetachKeys)
+			if err != nil {
+				return fmt.Errorf("could not bind detach keys: %w", err)
+			}
+		}
+		return o.Attach.Attach(req.URL(), o.Config, stdin, o.Out, o.ErrOut, raw, sizeQueue)
 	}
 }
 
@@ -178,53 +251,15 @@ func createExecutor(url *url.URL, config *restclient.Config) (remotecommand.Exec
 	if err != nil {
 		return nil, err
 	}
-	// Fallback executor is default, unless feature flag is explicitly disabled.
-	if !cmdutil.RemoteCommandWebsockets.IsDisabled() {
-		// WebSocketExecutor must be "GET" method as described in RFC 6455 Sec. 4.1 (page 17).
-		websocketExec, err := remotecommand.NewWebSocketExecutor(config, "GET", url.String())
-		if err != nil {
-			return nil, err
-		}
-		exec, err = remotecommand.NewFallbackExecutor(websocketExec, exec, func(err error) bool {
-			return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-	return exec, nil
-}
-
-// Complete verifies command line arguments and loads data from the command environment
-func (o *AttachOptions) Complete(f cmdutil.Factory, cmd *cobra.Command, args []string) error {
-	var err error
-	o.Namespace, _, err = f.ToRawKubeConfigLoader().Namespace()
+	// WebSockets is always attempted first, falling back to SPDY.
+	// WebSocketExecutor must be "GET" method as described in RFC 6455 Sec. 4.1 (page 17).
+	websocketExec, err := remotecommand.NewWebSocketExecutor(config, "GET", url.String())
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	o.AttachablePodFn = polymorphichelpers.AttachablePodForObjectFn
-
-	o.GetPodTimeout, err = cmdutil.GetPodRunningTimeoutFlag(cmd)
-	if err != nil {
-		return cmdutil.UsageErrorf(cmd, "%s", err.Error())
-	}
-
-	o.Builder = f.NewBuilder
-	o.Resources = args
-	o.restClientGetter = f
-
-	config, err := f.ToRESTConfig()
-	if err != nil {
-		return err
-	}
-	o.Config = config
-
-	if o.CommandName == "" {
-		o.CommandName = cmd.CommandPath()
-	}
-
-	return nil
+	return remotecommand.NewFallbackExecutor(websocketExec, exec, func(err error) bool {
+		return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
+	})
 }
 
 // Validate checks that the provided attach options are specified.
@@ -352,13 +387,13 @@ func (o *AttachOptions) GetContainerName(pod *corev1.Pod) (string, error) {
 // reattachMessage returns a message to print after attach has completed, or
 // the empty string if no message should be printed.
 func (o *AttachOptions) reattachMessage(containerName string, rawTTY bool) string {
-	if o.Quiet || !o.Stdin || !rawTTY || o.Pod.Spec.RestartPolicy != corev1.RestartPolicyAlways {
+	if o.Quiet || !o.Stdin || !rawTTY {
 		return ""
 	}
 	if _, path := podcmd.FindContainerByName(o.Pod, containerName); strings.HasPrefix(path, "spec.ephemeralContainers") {
-		return fmt.Sprintf("Session ended, the ephemeral container will not be restarted but may be reattached using '%s %s -c %s -i -t' if it is still running", o.CommandName, o.Pod.Name, containerName)
+		return fmt.Sprintf("Session ended, the ephemeral container will not be restarted but may be reattached using '%s %s -c %s -n %s -i -t' if it is still running", o.CommandName, o.Pod.Name, containerName, o.Pod.Namespace)
 	}
-	return fmt.Sprintf("Session ended, resume using '%s %s -c %s -i -t' command when the pod is running", o.CommandName, o.Pod.Name, containerName)
+	return fmt.Sprintf("Session ended, resume using '%s %s -c %s -n %s -i -t' command", o.CommandName, o.Pod.Name, containerName, o.Pod.Namespace)
 }
 
 type terminalSizeQueueAdapter struct {

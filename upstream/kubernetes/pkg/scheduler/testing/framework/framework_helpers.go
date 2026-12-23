@@ -20,6 +20,7 @@ import (
 	"context"
 
 	v1 "k8s.io/api/core/v1"
+	schedulingv1beta1 "k8s.io/api/scheduling/v1beta1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	kubeschedulerconfigv1 "k8s.io/kube-scheduler/config/v1"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -53,6 +54,11 @@ func RegisterQueueSortPlugin(pluginName string, pluginNewFunc runtime.PluginFact
 	return RegisterPluginAsExtensions(pluginName, pluginNewFunc, "QueueSort")
 }
 
+// RegisterPreEnqueuePlugin returns a function to register a PreEnqueue Plugin to a given registry.
+func RegisterPreEnqueuePlugin(pluginName string, pluginNewFunc runtime.PluginFactory) RegisterPluginFunc {
+	return RegisterPluginAsExtensions(pluginName, pluginNewFunc, "PreEnqueue")
+}
+
 // RegisterPreFilterPlugin returns a function to register a PreFilter Plugin to a given registry.
 func RegisterPreFilterPlugin(pluginName string, pluginNewFunc runtime.PluginFactory) RegisterPluginFunc {
 	return RegisterPluginAsExtensions(pluginName, pluginNewFunc, "PreFilter")
@@ -61,6 +67,16 @@ func RegisterPreFilterPlugin(pluginName string, pluginNewFunc runtime.PluginFact
 // RegisterFilterPlugin returns a function to register a Filter Plugin to a given registry.
 func RegisterFilterPlugin(pluginName string, pluginNewFunc runtime.PluginFactory) RegisterPluginFunc {
 	return RegisterPluginAsExtensions(pluginName, pluginNewFunc, "Filter")
+}
+
+// RegisterPostFilterPlugin returns a function to register a PostFilter Plugin to a given registry.
+func RegisterPostFilterPlugin(pluginName string, pluginNewFunc runtime.PluginFactory) RegisterPluginFunc {
+	return RegisterPluginAsExtensions(pluginName, pluginNewFunc, "PostFilter")
+}
+
+// RegisterPodGroupPostFilterPlugin returns a function to register a PodGroupPostFilter Plugin to a given registry.
+func RegisterPodGroupPostFilterPlugin(pluginName string, pluginNewFunc runtime.PluginFactory) RegisterPluginFunc {
+	return RegisterPluginAsExtensions(pluginName, pluginNewFunc, "PodGroupPostFilter")
 }
 
 // RegisterReservePlugin returns a function to register a Reserve Plugin to a given registry.
@@ -91,6 +107,21 @@ func RegisterPreScorePlugin(pluginName string, pluginNewFunc runtime.PluginFacto
 // RegisterBindPlugin returns a function to register a Bind Plugin to a given registry.
 func RegisterBindPlugin(pluginName string, pluginNewFunc runtime.PluginFactory) RegisterPluginFunc {
 	return RegisterPluginAsExtensions(pluginName, pluginNewFunc, "Bind")
+}
+
+// RegisterPlacementGeneratePlugin returns a function to register a PlacementGenerate Plugin to a given registry.
+func RegisterPlacementGeneratePlugin(pluginName string, pluginNewFunc runtime.PluginFactory) RegisterPluginFunc {
+	return RegisterPluginAsExtensions(pluginName, pluginNewFunc, "PlacementGenerate")
+}
+
+// RegisterPlacementScorePlugin returns a function to register a PlacementScore Plugin to a given registry.
+func RegisterPlacementScorePlugin(pluginName string, pluginNewFunc runtime.PluginFactory, weight int32) RegisterPluginFunc {
+	return RegisterPluginAsExtensionsWithWeight(pluginName, weight, pluginNewFunc, "PlacementScore")
+}
+
+// RegisterPlacementFeasiblePlugin returns a function to register a PlacementFeasible Plugin to a given registry.
+func RegisterPlacementFeasiblePlugin(pluginName string, pluginNewFunc runtime.PluginFactory) RegisterPluginFunc {
+	return RegisterPluginAsExtensions(pluginName, pluginNewFunc, "PlacementFeasible")
 }
 
 // RegisterPluginAsExtensions returns a function to register a Plugin as given extensionPoints to a given registry.
@@ -125,8 +156,12 @@ func getPluginSetByExtension(plugins *schedulerapi.Plugins, extension string) *s
 	switch extension {
 	case "QueueSort":
 		return &plugins.QueueSort
+	case "PreEnqueue":
+		return &plugins.PreEnqueue
 	case "Filter":
 		return &plugins.Filter
+	case "PostFilter":
+		return &plugins.PostFilter
 	case "PreFilter":
 		return &plugins.PreFilter
 	case "PreScore":
@@ -143,6 +178,14 @@ func getPluginSetByExtension(plugins *schedulerapi.Plugins, extension string) *s
 		return &plugins.PreBind
 	case "PostBind":
 		return &plugins.PostBind
+	case "PlacementGenerate":
+		return &plugins.PlacementGenerate
+	case "PlacementScore":
+		return &plugins.PlacementScore
+	case "PlacementFeasible":
+		return &plugins.PlacementFeasible
+	case "PodGroupPostFilter":
+		return &plugins.PodGroupPostFilter
 	default:
 		return nil
 	}
@@ -156,4 +199,29 @@ func BuildNodeInfos(nodes []*v1.Node) []fwk.NodeInfo {
 		res[i].SetNode(nodes[i])
 	}
 	return res
+}
+
+// NewLeafPodGroupInfo creates a leaf PodGroupInfo from an existing PodGroup
+// and populates its UnscheduledPods with the given pods.
+func NewLeafPodGroupInfo(pg *schedulingv1beta1.PodGroup, pods ...*v1.Pod) *framework.PodGroupInfo {
+	return &framework.PodGroupInfo{
+		GenericPodGroup: fwk.NewGenericPodGroup(pg),
+		UnscheduledPods: pods,
+	}
+}
+
+// NewCompositePodGroupInfo creates a PodGroupInfo from an existing CompositePodGroup
+// and the given children PodGroupInfos, sorted by creation timestamp, name, and entity type.
+func NewCompositePodGroupInfo(cpg *schedulingv1beta1.CompositePodGroup, children ...*framework.PodGroupInfo) *framework.PodGroupInfo {
+	return framework.NewPodGroupInfo(fwk.NewGenericCompositePodGroup(cpg), children...)
+}
+
+// NewQueuedPodGroupInfo creates a QueuedPodGroupInfo for the given root PodGroupInfo and adds all given QueuedPodInfos to it.
+// The tree must not carry UnscheduledPods, as AddPod fills them in for the leaf each pod belongs to.
+func NewQueuedPodGroupInfo(root *framework.PodGroupInfo, pInfos ...*framework.QueuedPodInfo) *framework.QueuedPodGroupInfo {
+	qpgi := &framework.QueuedPodGroupInfo{PodGroupInfo: root}
+	for _, pInfo := range pInfos {
+		qpgi.AddPod(pInfo)
+	}
+	return qpgi
 }

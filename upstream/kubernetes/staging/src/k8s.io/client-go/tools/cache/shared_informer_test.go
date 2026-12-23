@@ -25,10 +25,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/onsi/gomega"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -46,6 +48,7 @@ import (
 )
 
 type testListener struct {
+	printlnFunc       func(string) // Some, but not all tests use this for per-test output.
 	lock              sync.RWMutex
 	resyncPeriod      time.Duration
 	expectedItemNames sets.Set[string]
@@ -73,32 +76,46 @@ func (l *testListener) OnUpdate(old, new interface{}) {
 func (l *testListener) OnDelete(obj interface{}) {
 }
 
+func (l *testListener) println(msg string) {
+	msg = l.name + ": " + msg
+	if l.printlnFunc != nil {
+		l.printlnFunc(msg)
+	} else {
+		fmt.Println(msg)
+	}
+}
+
 func (l *testListener) handle(obj interface{}) {
 	key, _ := MetaNamespaceKeyFunc(obj)
-	fmt.Printf("%s: handle: %v\n", l.name, key)
+	l.println(fmt.Sprintf("handle: %v", key))
 	l.lock.Lock()
 	defer l.lock.Unlock()
 	objectMeta, _ := meta.Accessor(obj)
 	l.receivedItemNames = append(l.receivedItemNames, objectMeta.GetName())
 }
 
-func (l *testListener) ok() bool {
-	fmt.Println("polling")
-	err := wait.PollImmediate(100*time.Millisecond, 2*time.Second, func() (bool, error) {
-		if l.satisfiedExpectations() {
-			return true, nil
-		}
-		return false, nil
-	})
-	if err != nil {
-		return false
-	}
+func (l *testListener) receivedItems() sets.Set[string] {
+	l.lock.RLock()
+	defer l.lock.RUnlock()
+
+	return sets.New(l.receivedItemNames...)
+}
+
+func (l *testListener) ok(t *testing.T) {
+	t.Helper()
+	l.println("polling")
+	gomega.NewWithT(t).Eventually(l.receivedItems).
+		WithTimeout(2*time.Second).
+		WithPolling(100*time.Millisecond).
+		Should(gomega.Equal(l.expectedItemNames), "%s: listener items", l.name)
 
 	// wait just a bit to allow any unexpected stragglers to come in
-	fmt.Println("sleeping")
-	time.Sleep(1 * time.Second)
-	fmt.Println("final check")
-	return l.satisfiedExpectations()
+	l.println("sleeping")
+	gomega.NewWithT(t).Consistently(l.receivedItems).
+		WithTimeout(1*time.Second).
+		WithPolling(100*time.Millisecond).
+		Should(gomega.Equal(l.expectedItemNames), "%s: unexpected stragglers", l.name)
+	l.println("final check")
 }
 
 func (l *testListener) satisfiedExpectations() bool {
@@ -106,6 +123,12 @@ func (l *testListener) satisfiedExpectations() bool {
 	defer l.lock.RUnlock()
 
 	return sets.New(l.receivedItemNames...).Equal(l.expectedItemNames)
+}
+
+func (l *testListener) reset() {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	l.receivedItemNames = nil
 }
 
 func eventHandlerCount(i SharedInformer) int {
@@ -208,6 +231,34 @@ func TestIndexer(t *testing.T) {
 }
 
 func TestListenerResyncPeriods(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { testListenerResyncPeriods(t, 0) })
+}
+
+func TestListenerResyncPeriodsDelayed(t *testing.T) {
+	// sharedProcessor used to deadlock when sharedProcessor.run happened
+	// to be reached after the first sharedProcessor.distribute.
+	// This artififical delay simulates that situation.
+	//
+	// Must not run in parallel to other tests, but it doesn't need to:
+	// it doesn't sleep in real-world time and therefore completes quickly.
+	synctest.Test(t, func(t *testing.T) { testListenerResyncPeriods(t, time.Second) })
+}
+
+func testListenerResyncPeriods(t *testing.T, startupDelay time.Duration) {
+	start := time.Now()
+	println := func(msg string) {
+		delta := time.Since(start)
+		t.Logf("%s: %s", delta, msg)
+	}
+
+	if startupDelay > 0 {
+		hook := func() {
+			time.Sleep(startupDelay)
+		}
+		sharedProcessorRunHook.Store(&hook)
+		defer sharedProcessorRunHook.Store(nil)
+	}
+
 	// source simulates an apiserver object endpoint.
 	source := newFakeControllerSource(t)
 	source.Add(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1"}})
@@ -216,20 +267,19 @@ func TestListenerResyncPeriods(t *testing.T) {
 	// create the shared informer and resync every 1s
 	informer := NewSharedInformer(source, &v1.Pod{}, 1*time.Second).(*sharedIndexInformer)
 
-	clock := testingclock.NewFakeClock(time.Now())
-	informer.clock = clock
-	informer.processor.clock = clock
-
 	// listener 1, never resync
 	listener1 := newTestListener("listener1", 0, "pod1", "pod2")
+	listener1.printlnFunc = println
 	informer.AddEventHandlerWithResyncPeriod(listener1, listener1.resyncPeriod)
 
 	// listener 2, resync every 2s
 	listener2 := newTestListener("listener2", 2*time.Second, "pod1", "pod2")
+	listener2.printlnFunc = println
 	informer.AddEventHandlerWithResyncPeriod(listener2, listener2.resyncPeriod)
 
 	// listener 3, resync every 3s
 	listener3 := newTestListener("listener3", 3*time.Second, "pod1", "pod2")
+	listener3.printlnFunc = println
 	informer.AddEventHandlerWithResyncPeriod(listener3, listener3.resyncPeriod)
 	listeners := []*testListener{listener1, listener2, listener3}
 
@@ -241,59 +291,65 @@ func TestListenerResyncPeriods(t *testing.T) {
 		wg.Wait()
 	}()
 
-	// ensure all listeners got the initial List
+	// We must potentially advance time to unblock sharedProcess.run,
+	// otherwise synctest.Wait() below returns without anything
+	// being done.
+	time.Sleep(startupDelay)
+
+	// Ensure all listeners got the initial after the initial processing, at the initial start time.
+	//
+	// synctest.Wait doesn't detect deadlocks involving mutexes: they are considered not durably
+	// blocking, so in case of such a deadlock it'll just keep waiting until the entire unit test
+	// times out. The backtraces then show the deadlock.
+	synctest.Wait()
 	for _, listener := range listeners {
-		if !listener.ok() {
-			t.Errorf("%s: expected %v, got %v", listener.name, listener.expectedItemNames, listener.receivedItemNames)
+		if !listener.satisfiedExpectations() {
+			t.Errorf("%s: %s: expected %v, got %v", time.Since(start), listener.name, listener.expectedItemNames, listener.receivedItemNames)
 		}
 	}
 
 	// reset
 	for _, listener := range listeners {
-		listener.receivedItemNames = []string{}
+		listener.reset()
 	}
 
 	// advance so listener2 gets a resync
-	clock.Step(2 * time.Second)
+	time.Sleep(2*time.Second - startupDelay)
+	synctest.Wait()
 
 	// make sure listener2 got the resync
-	if !listener2.ok() {
-		t.Errorf("%s: expected %v, got %v", listener2.name, listener2.expectedItemNames, listener2.receivedItemNames)
+	if !listener2.satisfiedExpectations() {
+		t.Errorf("%s: %s: expected %v, got %v", time.Since(start), listener2.name, listener2.expectedItemNames, listener2.receivedItemNames)
 	}
-
-	// wait a bit to give errant items a chance to go to 1 and 3
-	time.Sleep(1 * time.Second)
 
 	// make sure listeners 1 and 3 got nothing
 	if len(listener1.receivedItemNames) != 0 {
-		t.Errorf("listener1: should not have resynced (got %d)", len(listener1.receivedItemNames))
+		t.Errorf("%s: listener1: should not have resynced (got %d)", time.Since(start), len(listener1.receivedItemNames))
 	}
 	if len(listener3.receivedItemNames) != 0 {
-		t.Errorf("listener3: should not have resynced (got %d)", len(listener3.receivedItemNames))
+		t.Errorf("%s: listener3: should not have resynced (got %d)", time.Since(start), len(listener3.receivedItemNames))
 	}
 
 	// reset
 	for _, listener := range listeners {
-		listener.receivedItemNames = []string{}
+		listener.reset()
 	}
 
 	// advance so listener3 gets a resync
-	clock.Step(1 * time.Second)
+	time.Sleep(1 * time.Second)
+	synctest.Wait()
 
 	// make sure listener3 got the resync
-	if !listener3.ok() {
-		t.Errorf("%s: expected %v, got %v", listener3.name, listener3.expectedItemNames, listener3.receivedItemNames)
+	if !listener3.satisfiedExpectations() {
+		t.Errorf("%s: %s: expected %v, got %v", time.Since(start), listener3.name, listener3.expectedItemNames, listener3.receivedItemNames)
 	}
-
-	// wait a bit to give errant items a chance to go to 1 and 2
-	time.Sleep(1 * time.Second)
 
 	// make sure listeners 1 and 2 got nothing
 	if len(listener1.receivedItemNames) != 0 {
-		t.Errorf("listener1: should not have resynced (got %d)", len(listener1.receivedItemNames))
+		t.Errorf("%s: listener1: should not have resynced (got %d)", time.Since(start), len(listener1.receivedItemNames))
 	}
 	if len(listener2.receivedItemNames) != 0 {
-		t.Errorf("listener2: should not have resynced (got %d)", len(listener2.receivedItemNames))
+		t.Errorf("%s: listener2: should not have resynced (got %d)", time.Since(start), len(listener2.receivedItemNames))
 	}
 }
 
@@ -419,9 +475,7 @@ func TestSharedInformerWatchDisruption(t *testing.T) {
 	}()
 
 	for _, listener := range listeners {
-		if !listener.ok() {
-			t.Errorf("%s: expected %v, got %v", listener.name, listener.expectedItemNames, listener.receivedItemNames)
-		}
+		listener.ok(t)
 	}
 
 	// Add pod3, bump pod2 but don't broadcast it, so that the change will be seen only on relist
@@ -430,9 +484,7 @@ func TestSharedInformerWatchDisruption(t *testing.T) {
 
 	// Ensure that nobody saw any changes
 	for _, listener := range listeners {
-		if !listener.ok() {
-			t.Errorf("%s: expected %v, got %v", listener.name, listener.expectedItemNames, listener.receivedItemNames)
-		}
+		listener.ok(t)
 	}
 
 	for _, listener := range listeners {
@@ -461,9 +513,7 @@ func TestSharedInformerWatchDisruption(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 
 	for _, listener := range listeners {
-		if !listener.ok() {
-			t.Errorf("%s: expected %v, got %v", listener.name, listener.expectedItemNames, listener.receivedItemNames)
-		}
+		listener.ok(t)
 	}
 }
 
@@ -558,25 +608,24 @@ func TestSharedInformerTransformer(t *testing.T) {
 		wg.Wait()
 	}()
 
-	if !listenerTransformer.ok() {
-		t.Errorf("%s: expected %v, got %v", listenerTransformer.name, listenerTransformer.expectedItemNames, listenerTransformer.receivedItemNames)
-	}
+	listenerTransformer.ok(t)
 }
 
 func TestSharedInformerRemoveHandler(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
 	source := newFakeControllerSource(t)
 	source.Add(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1"}})
 
 	informer := NewSharedInformer(source, &v1.Pod{}, 1*time.Second)
 
 	handler1 := &ResourceEventHandlerFuncs{}
-	handle1, err := informer.AddEventHandler(handler1)
+	handle1, err := informer.AddEventHandlerWithOptions(handler1, HandlerOptions{Logger: &logger})
 	if err != nil {
 		t.Errorf("informer did not add handler1: %s", err)
 		return
 	}
 	handler2 := &ResourceEventHandlerFuncs{}
-	handle2, err := informer.AddEventHandler(handler2)
+	handle2, err := informer.AddEventHandlerWithOptions(handler2, HandlerOptions{Logger: &logger})
 	if err != nil {
 		t.Errorf("informer did not add handler2: %s", err)
 		return
@@ -918,21 +967,22 @@ func TestStateSharedInformer(t *testing.T) {
 	var wg wait.Group
 	stop := make(chan struct{})
 	wg.StartWithChannel(stop, informer.Run)
-	defer wg.Wait()
-	if !listener.ok() {
-		t.Errorf("informer did not report initial objects")
-		close(stop)
-		return
-	}
+	defer func() {
+		select {
+		case <-stop:
+		default:
+			close(stop)
+		}
+		wg.Wait()
+	}()
+	listener.ok(t)
 
 	if !isStarted(informer) {
 		t.Errorf("informer does not report to be started although handling events")
-		close(stop)
 		return
 	}
 	if informer.IsStopped() {
 		t.Errorf("informer reports to be stopped although stop channel not closed")
-		close(stop)
 		return
 	}
 
@@ -962,19 +1012,9 @@ func TestAddOnStoppedSharedInformer(t *testing.T) {
 	defer wg.Wait()
 	close(stop)
 
-	err := wait.PollImmediate(100*time.Millisecond, 2*time.Second, func() (bool, error) {
-		if informer.IsStopped() {
-			return true, nil
-		}
-		return false, nil
-	})
+	gomega.NewWithT(t).Eventually(informer.IsStopped).WithTimeout(2 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrueBecause("informer reports not to be stopped although stop channel closed"))
 
-	if err != nil {
-		t.Errorf("informer reports not to be stopped although stop channel closed")
-		return
-	}
-
-	_, err = informer.AddEventHandlerWithResyncPeriod(listener, listener.resyncPeriod)
+	_, err := informer.AddEventHandlerWithResyncPeriod(listener, listener.resyncPeriod)
 	if err == nil {
 		t.Errorf("stopped informer did not reject add handler")
 		return
@@ -1035,10 +1075,7 @@ func TestRemoveWhileActive(t *testing.T) {
 
 	source.Add(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1"}})
 
-	if !listener.ok() {
-		t.Errorf("event did not occur")
-		return
-	}
+	listener.ok(t)
 
 	informer.RemoveEventHandler(handle)
 
@@ -1049,10 +1086,7 @@ func TestRemoveWhileActive(t *testing.T) {
 
 	source.Add(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod2"}})
 
-	if !listener.ok() {
-		t.Errorf("unexpected event occurred")
-		return
-	}
+	listener.ok(t)
 }
 
 func TestAddWhileActive(t *testing.T) {
@@ -1079,13 +1113,15 @@ func TestAddWhileActive(t *testing.T) {
 
 	source.Add(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1"}})
 
-	if !listener1.ok() {
-		t.Errorf("events on listener1 did not occur")
-		return
-	}
+	listener1.ok(t)
 
-	if !handle1.HasSynced() {
-		t.Error("Not synced after Run??")
+	select {
+	case <-handle1.HasSyncedChecker().Done():
+		if !handle1.HasSynced() {
+			t.Error("Not synced after channel said we are synced??")
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("Not synced 10 seconds after Run??")
 	}
 
 	listener2.lock.Lock() // ensure we observe it before it has synced
@@ -1097,10 +1133,7 @@ func TestAddWhileActive(t *testing.T) {
 
 	source.Add(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod2"}})
 
-	if !listener2.ok() {
-		t.Errorf("event on listener2 did not occur")
-		return
-	}
+	listener2.ok(t)
 
 	if !handle2.HasSynced() {
 		t.Error("Not synced even after processing?")
@@ -1116,22 +1149,20 @@ func TestAddWhileActive(t *testing.T) {
 	}
 
 	listener1.expectedItemNames = listener2.expectedItemNames
-	if !listener1.ok() {
-		t.Errorf("events on listener1 did not occur")
-		return
-	}
+	listener1.ok(t)
 }
 
 // TestShutdown depends on goleak.VerifyTestMain in main_test.go to verify that
 // all goroutines really have stopped in the different scenarios.
 func TestShutdown(t *testing.T) {
 	t.Run("no-context", func(t *testing.T) {
+		logger, _ := ktesting.NewTestContext(t)
 		source := newFakeControllerSource(t)
 
 		informer := NewSharedInformer(source, &v1.Pod{}, 1*time.Second)
-		handler, err := informer.AddEventHandler(ResourceEventHandlerFuncs{
+		handler, err := informer.AddEventHandlerWithOptions(ResourceEventHandlerFuncs{
 			AddFunc: func(_ any) {},
-		})
+		}, HandlerOptions{Logger: &logger})
 		require.NoError(t, err)
 		defer func() {
 			assert.NoError(t, informer.RemoveEventHandler(handler))
@@ -1149,6 +1180,7 @@ func TestShutdown(t *testing.T) {
 	})
 
 	t.Run("no-context-later", func(t *testing.T) {
+		logger, _ := ktesting.NewTestContext(t)
 		source := newFakeControllerSource(t)
 		informer := NewSharedInformer(source, &v1.Pod{}, 1*time.Second)
 
@@ -1162,19 +1194,20 @@ func TestShutdown(t *testing.T) {
 
 		require.Eventually(t, informer.HasSynced, time.Minute, time.Millisecond, "informer has synced")
 
-		handler, err := informer.AddEventHandler(ResourceEventHandlerFuncs{
+		handler, err := informer.AddEventHandlerWithOptions(ResourceEventHandlerFuncs{
 			AddFunc: func(_ any) {},
-		})
+		}, HandlerOptions{Logger: &logger})
 		require.NoError(t, err)
 		assert.NoError(t, informer.RemoveEventHandler(handler))
 	})
 
 	t.Run("no-run", func(t *testing.T) {
+		logger, _ := ktesting.NewTestContext(t)
 		source := newFakeControllerSource(t)
 		informer := NewSharedInformer(source, &v1.Pod{}, 1*time.Second)
-		_, err := informer.AddEventHandler(ResourceEventHandlerFuncs{
+		_, err := informer.AddEventHandlerWithOptions(ResourceEventHandlerFuncs{
 			AddFunc: func(_ any) {},
-		})
+		}, HandlerOptions{Logger: &logger})
 		require.NoError(t, err)
 
 		// At this point, neither informer nor handler have any goroutines running
@@ -1235,7 +1268,7 @@ func TestEventPanics(t *testing.T) {
 		klog.SetLogger(logger)
 		stop := make(chan struct{})
 		informer := NewSharedInformer(source, &v1.Pod{}, 1*time.Second)
-		handle, err := informer.AddEventHandler(handler)
+		handle, err := informer.AddEventHandlerWithOptions(handler, HandlerOptions{Logger: &logger})
 		require.NoError(t, err)
 		defer func() {
 			assert.NoError(t, informer.RemoveEventHandler(handle))
@@ -1329,4 +1362,222 @@ func numOccurrences(hay, needle string) int {
 		count++
 		hay = hay[index+len(needle):]
 	}
+}
+
+func TestRemoveEventHandler_AsynchronousPanic(t *testing.T) {
+	source := newFakeControllerSource(t)
+	informer := NewSharedInformer(source, &v1.Pod{}, 0).(*sharedIndexInformer)
+
+	stop := make(chan struct{})
+	var wg wait.Group
+	wg.StartWithChannel(stop, informer.Run)
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
+
+	scheduledPods := make(chan *v1.Pod, 1)
+	blockChan := make(chan struct{})
+	handlerStarted := make(chan struct{})
+	handlerFinished := make(chan struct{})
+	var panicVal any
+	var panicked bool
+
+	handler := ResourceEventHandlerFuncs{
+		AddFunc: func(obj any) {
+			close(handlerStarted)
+			<-blockChan
+			defer close(handlerFinished)
+			defer func() {
+				if r := recover(); r != nil {
+					panicVal = r
+					panicked = true
+				}
+			}()
+			scheduledPods <- obj.(*v1.Pod)
+		},
+	}
+
+	handle, err := informer.AddEventHandler(handler)
+	if err != nil {
+		t.Fatalf("Failed to add event handler: %v", err)
+	}
+
+	// Trigger the event
+	source.Add(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1"}})
+
+	// Wait for handler to start and block
+	<-handlerStarted
+
+	// Now remove the handler. This should return immediately.
+	err = informer.RemoveEventHandler(handle)
+	if err != nil {
+		t.Fatalf("Failed to remove event handler: %v", err)
+	}
+
+	// Close the channel that the handler writes to
+	close(scheduledPods)
+
+	// Unblock the handler
+	close(blockChan)
+
+	// Wait for handler to finish
+	<-handlerFinished
+
+	if !panicked {
+		t.Fatalf("Expected handler to panic (send on closed channel), but it did not")
+	}
+	t.Logf("Caught expected panic: %v", panicVal)
+}
+
+func TestRemoveEventHandler_SynchronousShutdown(t *testing.T) {
+	source := newFakeControllerSource(t)
+	informer := NewSharedInformer(source, &v1.Pod{}, 0).(*sharedIndexInformer)
+
+	stop := make(chan struct{})
+	var wg wait.Group
+	wg.StartWithChannel(stop, informer.Run)
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
+
+	scheduledPods := make(chan *v1.Pod, 1)
+	blockChan := make(chan struct{})
+	handlerStarted := make(chan struct{})
+	handlerFinished := make(chan struct{})
+	var panicVal any
+	var panicked bool
+
+	handler := ResourceEventHandlerFuncs{
+		AddFunc: func(obj any) {
+			close(handlerStarted)
+			<-blockChan
+			defer close(handlerFinished)
+			defer func() {
+				if r := recover(); r != nil {
+					panicVal = r
+					panicked = true
+				}
+			}()
+			scheduledPods <- obj.(*v1.Pod)
+		},
+	}
+
+	handle, err := informer.AddEventHandler(handler)
+	if err != nil {
+		t.Fatalf("Failed to add event handler: %v", err)
+	}
+
+	// Trigger the event
+	source.Add(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1"}})
+
+	// Wait for handler to start and block
+	<-handlerStarted
+
+	// Unblock the handler so it can run and exit
+	close(blockChan)
+
+	// Now remove the handler and wait for it to fully stop.
+	err = ShutDownEventHandler(informer, handle)
+	if err != nil {
+		t.Fatalf("Failed to shutdown event handler: %v", err)
+	}
+
+	// NOW it is safe to close the channel
+	close(scheduledPods)
+
+	// Wait for handler function to finish (should already be done)
+	<-handlerFinished
+
+	if panicked {
+		t.Fatalf("Handler panicked unexpectedly: %v", panicVal)
+	}
+}
+
+func TestShutDownEventHandler_Lifecycles(t *testing.T) {
+	t.Run("InformerNeverStarted", func(t *testing.T) {
+		source := newFakeControllerSource(t)
+		informer := NewSharedInformer(source, &v1.Pod{}, 0).(*sharedIndexInformer)
+
+		handler := ResourceEventHandlerFuncs{
+			AddFunc: func(obj any) {},
+		}
+		handle, err := informer.AddEventHandler(handler)
+		if err != nil {
+			t.Fatalf("Failed to add event handler: %v", err)
+		}
+
+		// Shutdown should return immediately because the informer was never started.
+		err = ShutDownEventHandler(informer, handle)
+		if err != nil {
+			t.Fatalf("Failed to shutdown event handler: %v", err)
+		}
+	})
+
+	t.Run("StartedThenAddedThenShutDown", func(t *testing.T) {
+		source := newFakeControllerSource(t)
+		informer := NewSharedInformer(source, &v1.Pod{}, 0).(*sharedIndexInformer)
+
+		stop := make(chan struct{})
+		var wg wait.Group
+		wg.StartWithChannel(stop, informer.Run)
+		defer func() {
+			close(stop)
+			wg.Wait()
+		}()
+
+		// Wait deterministically for the informer to sync (proving it has started)
+		syncCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if !WaitFor(syncCtx, "informer sync", informer.HasSyncedChecker()) {
+			t.Fatalf("Informer did not sync")
+		}
+
+		handler := ResourceEventHandlerFuncs{
+			AddFunc: func(obj any) {},
+		}
+		handle, err := informer.AddEventHandler(handler)
+		if err != nil {
+			t.Fatalf("Failed to add event handler: %v", err)
+		}
+
+		err = ShutDownEventHandler(informer, handle)
+		if err != nil {
+			t.Fatalf("Failed to shutdown event handler: %v", err)
+		}
+	})
+
+	t.Run("AddedThenStartedThenShutDown", func(t *testing.T) {
+		source := newFakeControllerSource(t)
+		informer := NewSharedInformer(source, &v1.Pod{}, 0).(*sharedIndexInformer)
+
+		handler := ResourceEventHandlerFuncs{
+			AddFunc: func(obj any) {},
+		}
+		handle, err := informer.AddEventHandler(handler)
+		if err != nil {
+			t.Fatalf("Failed to add event handler: %v", err)
+		}
+
+		stop := make(chan struct{})
+		var wg wait.Group
+		wg.StartWithChannel(stop, informer.Run)
+		defer func() {
+			close(stop)
+			wg.Wait()
+		}()
+
+		// Wait deterministically for the informer to sync (proving it has started)
+		syncCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if !WaitFor(syncCtx, "informer sync", informer.HasSyncedChecker()) {
+			t.Fatalf("Informer did not sync")
+		}
+
+		err = ShutDownEventHandler(informer, handle)
+		if err != nil {
+			t.Fatalf("Failed to shutdown event handler: %v", err)
+		}
+	})
 }

@@ -17,6 +17,12 @@ limitations under the License.
 package app
 
 import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/mldsa"
+	"crypto/rsa"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -26,7 +32,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	yaml "go.yaml.in/yaml/v2"
+	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	certutil "k8s.io/client-go/util/cert"
 	"k8s.io/kubernetes/cmd/kubelet/app/options"
 	kubeletconfiginternal "k8s.io/kubernetes/pkg/kubelet/apis/config"
 )
@@ -70,6 +79,137 @@ func TestValueOfAllocatableResources(t *testing.T) {
 				t.Errorf("%s: unexpected error: %v, %v", test.name, err1, err2)
 			}
 		}
+	}
+}
+
+func TestParseResourceList(t *testing.T) {
+	testCases := []struct {
+		input    map[string]string
+		expected string
+		name     string
+	}{
+		{
+			input:    map[string]string{"cpu": "200m"},
+			expected: "200m",
+			name:     "whole millicores",
+		},
+		{
+			input:    map[string]string{"cpu": "200.5m"},
+			expected: "201m",
+			name:     "decimal millicores rounded up",
+		},
+		{
+			input:    map[string]string{"cpu": "200.4m"},
+			expected: "200m",
+			name:     "decimal millicores rounded down",
+		},
+	}
+
+	for _, test := range testCases {
+		rl, err := parseResourceList(test.input)
+		require.NoError(t, err, test.name)
+		q := rl[v1.ResourceCPU]
+		require.Equal(t, test.expected, q.String(), test.name)
+	}
+}
+
+func TestParseResourceListCPUOverflowsMicro(t *testing.T) {
+	// The old rounding read the quantity through a wrapping micro projection, so
+	// a reservation past that range was stored as a negative number of cores.
+	for _, v := range []string{"1e30", "10000000000000", "9223372036854775808u"} {
+		rl, err := parseResourceList(map[string]string{"cpu": v})
+		require.NoError(t, err, v)
+		q := rl[v1.ResourceCPU]
+		require.Equal(t, 1, q.Sign(), v)
+		require.Zero(t, q.Cmp(resource.MustParse(v)), "%s: kept unrounded, got %s", v, q.String())
+	}
+
+	// The largest micro value that fits, where adding 500 before dividing does not.
+	rl, err := parseResourceList(map[string]string{"cpu": "9223372036854775807u"})
+	require.NoError(t, err)
+	q := rl[v1.ResourceCPU]
+	require.Equal(t, int64(9223372036854776), q.MilliValue())
+
+	// Rounding stops at the cutoff rather than continuing past it, so the largest
+	// rounded value sits above the smallest kept one.
+	require.Equal(t, 1, q.Cmp(resource.MustParse("9223372036854775808u")))
+}
+
+func TestParseResourceListHugepages(t *testing.T) {
+	validCases := []struct {
+		name     string
+		input    map[string]string
+		expected v1.ResourceList
+	}{
+		{
+			name:  "2Mi hugepages",
+			input: map[string]string{"hugepages-2Mi": "512Mi"},
+			expected: v1.ResourceList{
+				v1.ResourceName("hugepages-2Mi"): resource.MustParse("512Mi"),
+			},
+		},
+		{
+			name:  "1Gi hugepages",
+			input: map[string]string{"hugepages-1Gi": "2Gi"},
+			expected: v1.ResourceList{
+				v1.ResourceName("hugepages-1Gi"): resource.MustParse("2Gi"),
+			},
+		},
+		{
+			name:  "mixed resources including hugepages",
+			input: map[string]string{"cpu": "200m", "memory": "100Mi", "hugepages-2Mi": "512Mi"},
+			expected: v1.ResourceList{
+				v1.ResourceCPU:                   resource.MustParse("200m"),
+				v1.ResourceMemory:                resource.MustParse("100Mi"),
+				v1.ResourceName("hugepages-2Mi"): resource.MustParse("512Mi"),
+			},
+		},
+		{
+			name:  "zero hugepages",
+			input: map[string]string{"hugepages-2Mi": "0"},
+			expected: v1.ResourceList{
+				v1.ResourceName("hugepages-2Mi"): resource.MustParse("0"),
+			},
+		},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rl, err := parseResourceList(tc.input)
+			require.NoError(t, err)
+			for k, expected := range tc.expected {
+				actual, ok := rl[k]
+				require.True(t, ok, "expected resource %q not found", k)
+				require.Equal(t, 0, expected.Cmp(actual), "resource %q: expected %s, got %s", k, expected.String(), actual.String())
+			}
+		})
+	}
+
+	errorCases := []struct {
+		name  string
+		input map[string]string
+	}{
+		{
+			name:  "hugepage value not divisible by page size",
+			input: map[string]string{"hugepages-2Mi": "3Mi"},
+		},
+		{
+			name:  "negative hugepage value",
+			input: map[string]string{"hugepages-2Mi": "-4Mi"},
+		},
+		{
+			name:  "invalid hugepage quantity",
+			input: map[string]string{"hugepages-2Mi": "abc"},
+		},
+		{
+			name:  "invalid hugepage resource name",
+			input: map[string]string{"hugepages-foo": "4Mi"},
+		},
+	}
+	for _, tc := range errorCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseResourceList(tc.input)
+			require.Error(t, err, "expected error for input %v", tc.input)
+		})
 	}
 }
 
@@ -413,6 +553,225 @@ port: [this is not valid
 				field := value.FieldByName(fieldName)
 				require.Equal(t, expectedValue, field.Interface(), "Field mismatch: "+fieldName)
 			}
+		})
+	}
+}
+
+func TestMergeKubeletConfigsWithSubdirs(t *testing.T) {
+	testCases := []struct {
+		name                    string
+		kubeletConfig           *kubeletconfiginternal.KubeletConfiguration
+		dropins                 map[string]string // map[relativePath]content
+		overwrittenConfigFields map[string]interface{}
+	}{
+		{
+			name: "subdirectories are processed in lexical order",
+			kubeletConfig: &kubeletconfiginternal.KubeletConfiguration{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "KubeletConfiguration",
+					APIVersion: "kubelet.config.k8s.io/v1beta1",
+				},
+				Port:         int32(9090),
+				ReadOnlyPort: int32(10257),
+			},
+			dropins: map[string]string{
+				"10-kubelet.conf": `
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+port: 8080
+`,
+				"subdir/20-kubelet.conf": `
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+port: 7777
+readOnlyPort: 9999
+`,
+			},
+			overwrittenConfigFields: map[string]interface{}{
+				"Port":         int32(7777),
+				"ReadOnlyPort": int32(9999),
+			},
+		},
+		{
+			name: "same filename in multiple directories - lexical order applies",
+			kubeletConfig: &kubeletconfiginternal.KubeletConfiguration{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "KubeletConfiguration",
+					APIVersion: "kubelet.config.k8s.io/v1beta1",
+				},
+				Port:         int32(9090),
+				ReadOnlyPort: int32(10255),
+			},
+			dropins: map[string]string{
+				"10-kubelet.conf": `
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+port: 8080
+`,
+				"sub-dir1/10-kubelet.conf": `
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+port: 7070
+readOnlyPort: 8888
+`,
+				"sub-dir2/10-kubelet.conf": `
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+port: 6060
+readOnlyPort: 9999
+`,
+			},
+			overwrittenConfigFields: map[string]interface{}{
+				"Port":         int32(6060),
+				"ReadOnlyPort": int32(9999),
+			},
+		},
+	}
+
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			kubeletConfDir := filepath.Join(tempDir, "kubelet.conf.d")
+			err := os.Mkdir(kubeletConfDir, 0755)
+			require.NoError(t, err, "Failed to create kubelet.conf.d directory")
+
+			// Create drop-in files including those in subdirectories
+			for relPath, content := range test.dropins {
+				fullPath := filepath.Join(kubeletConfDir, relPath)
+				// Create subdirectory if needed
+				dir := filepath.Dir(fullPath)
+				if dir != kubeletConfDir {
+					err = os.MkdirAll(dir, 0755)
+					require.NoError(t, err, "Failed to create subdirectory: "+dir)
+				}
+				err = os.WriteFile(fullPath, []byte(content), 0644)
+				require.NoError(t, err, "Failed to create drop-in file: "+relPath)
+			}
+
+			// Merge the kubelet configurations
+			_, err = mergeKubeletConfigurations(test.kubeletConfig, kubeletConfDir)
+			require.NoError(t, err, "failed to merge kubelet drop-in configs")
+
+			// Verify the merged configuration fields
+			for fieldName, expectedValue := range test.overwrittenConfigFields {
+				value := reflect.ValueOf(test.kubeletConfig).Elem()
+				field := value.FieldByName(fieldName)
+				require.Equal(t, expectedValue, field.Interface(), "Field mismatch: "+fieldName)
+			}
+		})
+	}
+}
+
+func TestMarshalKubeletConfigForLog(t *testing.T) {
+	kc := &kubeletconfiginternal.KubeletConfiguration{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "KubeletConfiguration",
+			APIVersion: "kubelet.config.k8s.io/v1beta1",
+		},
+		// Non-default values that must round-trip into the marshaled output.
+		FailSwapOn:   false,
+		EvictionHard: map[string]string{"memory.available": "200Mi"},
+		// Sensitive field that must be masked.
+		StaticPodURLHeader: map[string][]string{
+			"Authorization": {"Bearer super-secret-token"},
+		},
+	}
+
+	out, err := marshalKubeletConfigForLog(kc)
+	require.NoError(t, err)
+
+	// (2) The output carries the external GroupVersionKind, mirroring /configz.
+	require.Contains(t, out, "apiVersion: kubelet.config.k8s.io/v1beta1")
+	require.Contains(t, out, "kind: KubeletConfiguration")
+
+	// (1) Non-default effective values are present.
+	require.Contains(t, out, "failSwapOn: false")
+	require.Contains(t, out, "memory.available: 200Mi")
+
+	// (3) Sensitive StaticPodURLHeader values are masked, never leaked.
+	require.Contains(t, out, "<masked>")
+	require.NotContains(t, out, "super-secret-token")
+
+	// The helper must not mutate the caller's config when masking.
+	require.Equal(t, []string{"Bearer super-secret-token"}, kc.StaticPodURLHeader["Authorization"])
+}
+
+// describePublicKey names the exact key a certificate carries, so that P-256
+// and P-384 (both x509.ECDSA) and the three ML-DSA variants stay distinct.
+func describePublicKey(t *testing.T, pub crypto.PublicKey) string {
+	t.Helper()
+	switch k := pub.(type) {
+	case *ecdsa.PublicKey:
+		return "ECDSA " + k.Curve.Params().Name
+	case *rsa.PublicKey:
+		return fmt.Sprintf("RSA %d", k.N.BitLen())
+	case *mldsa.PublicKey:
+		switch k.Parameters() {
+		case mldsa.MLDSA44():
+			return "ML-DSA-44"
+		case mldsa.MLDSA65():
+			return "ML-DSA-65"
+		case mldsa.MLDSA87():
+			return "ML-DSA-87"
+		default:
+			t.Fatalf("certificate carries an ML-DSA key with unrecognized parameters")
+		}
+	default:
+		t.Fatalf("certificate carries an unrecognized key type %T", pub)
+	}
+	return ""
+}
+
+// verifySelfSignedKey runs InitializeTLS against an empty cert directory and
+// names the key of the certificate it generates.
+func verifySelfSignedKey(t *testing.T, algorithm *kubeletconfiginternal.CertificateKeyAlgorithmType, wantKey string) {
+	t.Helper()
+	kf := &options.KubeletFlags{
+		CertDirectory:    t.TempDir(),
+		HostnameOverride: "test-node",
+	}
+	kc := &kubeletconfiginternal.KubeletConfiguration{
+		TLSMinVersion:                 "VersionTLS13",
+		ServerCertificateKeyAlgorithm: algorithm,
+	}
+
+	if _, err := InitializeTLS(context.Background(), kf, kc); err != nil {
+		t.Fatalf("InitializeTLS() failed: %v", err)
+	}
+
+	certs, err := certutil.CertsFromFile(kc.TLSCertFile)
+	if err != nil {
+		t.Fatalf("reading the generated cert: %v", err)
+	}
+	if got := describePublicKey(t, certs[0].PublicKey); got != wantKey {
+		t.Errorf("generated cert key = %s, want %s", got, wantKey)
+	}
+}
+
+func TestInitializeTLSSelfSignedKeyAlgorithm(t *testing.T) {
+	wantKeys := map[kubeletconfiginternal.CertificateKeyAlgorithmType]string{
+		kubeletconfiginternal.CertificateKeyAlgorithmECDSAP256: "ECDSA P-256",
+		kubeletconfiginternal.CertificateKeyAlgorithmECDSAP384: "ECDSA P-384",
+		kubeletconfiginternal.CertificateKeyAlgorithmRSA2048:   "RSA 2048",
+		kubeletconfiginternal.CertificateKeyAlgorithmRSA3072:   "RSA 3072",
+		kubeletconfiginternal.CertificateKeyAlgorithmRSA4096:   "RSA 4096",
+		kubeletconfiginternal.CertificateKeyAlgorithmMLDSA44:   "ML-DSA-44",
+		kubeletconfiginternal.CertificateKeyAlgorithmMLDSA65:   "ML-DSA-65",
+		kubeletconfiginternal.CertificateKeyAlgorithmMLDSA87:   "ML-DSA-87",
+	}
+
+	t.Run("unset uses the documented ECDSA-P256 default", func(t *testing.T) {
+		verifySelfSignedKey(t, nil, "ECDSA P-256")
+	})
+
+	for _, algorithm := range kubeletconfiginternal.ValidCertificateKeyAlgorithms {
+		wantKey, ok := wantKeys[algorithm]
+		if !ok {
+			t.Errorf("no expected key recorded for supported algorithm %q", algorithm)
+			continue
+		}
+		t.Run(string(algorithm), func(t *testing.T) {
+			verifySelfSignedKey(t, &algorithm, wantKey)
 		})
 	}
 }

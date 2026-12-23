@@ -168,6 +168,7 @@ type ControllerExpectationsInterface interface {
 // ControllerExpectations is a cache mapping controllers to what they expect to see before being woken up for a sync.
 type ControllerExpectations struct {
 	cache.Store
+	clock clock.Clock
 }
 
 // GetExpectations returns the ControlleeExpectations of the given controller.
@@ -197,7 +198,7 @@ func (r *ControllerExpectations) SatisfiedExpectations(logger klog.Logger, contr
 		if exp.Fulfilled() {
 			logger.V(4).Info("Controller expectations fulfilled", "expectations", exp)
 			return true
-		} else if exp.isExpired() {
+		} else if exp.isExpired(r.clock) {
 			logger.V(4).Info("Controller expectations expired", "expectations", exp)
 			return true
 		} else {
@@ -219,16 +220,13 @@ func (r *ControllerExpectations) SatisfiedExpectations(logger klog.Logger, contr
 	return true
 }
 
-// TODO: Extend ExpirationCache to support explicit expiration.
-// TODO: Make this possible to disable in tests.
-// TODO: Support injection of clock.
-func (exp *ControlleeExpectations) isExpired() bool {
-	return clock.RealClock{}.Since(exp.timestamp) > ExpectationsTimeout
+func (e *ControlleeExpectations) isExpired(clk clock.Clock) bool {
+	return clk.Since(e.timestamp) > ExpectationsTimeout
 }
 
 // SetExpectations registers new expectations for the given controller. Forgets existing expectations.
 func (r *ControllerExpectations) SetExpectations(logger klog.Logger, controllerKey string, add, del int) error {
-	exp := &ControlleeExpectations{add: int64(add), del: int64(del), key: controllerKey, timestamp: clock.RealClock{}.Now()}
+	exp := &ControlleeExpectations{add: int64(add), del: int64(del), key: controllerKey, timestamp: r.clock.Now()}
 	logger.V(4).Info("Setting expectations", "expectations", exp)
 	return r.Add(exp)
 }
@@ -310,9 +308,21 @@ func (e *ControlleeExpectations) MarshalLog() interface{} {
 	}
 }
 
+// ExpectationsClock is the clock NewControllerExpectations uses. It is not safe
+// to change while controllers are being constructed.
+var ExpectationsClock clock.Clock = clock.RealClock{}
+
 // NewControllerExpectations returns a store for ControllerExpectations.
 func NewControllerExpectations() *ControllerExpectations {
-	return &ControllerExpectations{cache.NewStore(ExpKeyFunc)}
+	return NewControllerExpectationsWithClock(ExpectationsClock)
+}
+
+// NewControllerExpectationsWithClock returns a store for ControllerExpectations using the specified clock.
+func NewControllerExpectationsWithClock(clk clock.Clock) *ControllerExpectations {
+	return &ControllerExpectations{
+		Store: cache.NewStore(ExpKeyFunc),
+		clock: clk,
+	}
 }
 
 // UIDSetKeyFunc to parse out the key from a UIDSet.
@@ -482,6 +492,7 @@ type PodControlInterface interface {
 type RealPodControl struct {
 	KubeClient clientset.Interface
 	Recorder   record.EventRecorder
+	OnWrite    func(*v1.Pod, *metav1.OwnerReference)
 }
 
 var _ PodControlInterface = &RealPodControl{}
@@ -551,11 +562,15 @@ func (r RealPodControl) CreatePodsWithGenerateName(ctx context.Context, namespac
 	if len(generateName) > 0 {
 		pod.ObjectMeta.GenerateName = generateName
 	}
-	return r.createPods(ctx, namespace, pod, controllerObject)
+	return r.createPods(ctx, namespace, pod, controllerObject, controllerRef)
 }
 
 func (r RealPodControl) PatchPod(ctx context.Context, namespace, name string, data []byte) error {
-	_, err := r.KubeClient.CoreV1().Pods(namespace).Patch(ctx, name, types.StrategicMergePatchType, data, metav1.PatchOptions{})
+	pod, err := r.KubeClient.CoreV1().Pods(namespace).Patch(ctx, name, types.StrategicMergePatchType, data, metav1.PatchOptions{})
+	if err == nil && r.OnWrite != nil {
+		ownerRef := metav1.GetControllerOfNoCopy(pod)
+		r.OnWrite(pod, ownerRef)
+	}
 	return err
 }
 
@@ -584,7 +599,7 @@ func GetPodFromTemplate(template *v1.PodTemplateSpec, parentObject runtime.Objec
 	return pod, nil
 }
 
-func (r RealPodControl) createPods(ctx context.Context, namespace string, pod *v1.Pod, object runtime.Object) error {
+func (r RealPodControl) createPods(ctx context.Context, namespace string, pod *v1.Pod, object runtime.Object, controllerRef *metav1.OwnerReference) error {
 	if len(labels.Set(pod.Labels)) == 0 {
 		return fmt.Errorf("unable to create pods, no labels")
 	}
@@ -597,6 +612,9 @@ func (r RealPodControl) createPods(ctx context.Context, namespace string, pod *v
 		return err
 	}
 	logger := klog.FromContext(ctx)
+	if r.OnWrite != nil {
+		r.OnWrite(newPod, controllerRef)
+	}
 	accessor, err := meta.Accessor(object)
 	if err != nil {
 		logger.Error(err, "parentObject does not have ObjectMeta")
@@ -635,6 +653,7 @@ type FakePodControl struct {
 	DeletePodName   []string
 	Patches         [][]byte
 	Err             error
+	DeleteErr       error
 	CreateLimit     int
 	CreateCallCount int
 }
@@ -662,6 +681,9 @@ func (f *FakePodControl) CreatePodsWithGenerateName(ctx context.Context, namespa
 	if f.CreateLimit != 0 && f.CreateCallCount > f.CreateLimit {
 		return fmt.Errorf("not creating pod, limit %d already reached (create call %d)", f.CreateLimit, f.CreateCallCount)
 	}
+	// spec usually points into an informer-cached object; copy before writing
+	// so the fake doesn't mutate the cache (RealPodControl copies too).
+	spec = spec.DeepCopy()
 	spec.GenerateName = generateNamePrefix
 	f.Templates = append(f.Templates, *spec)
 	f.ControllerRefs = append(f.ControllerRefs, *controllerRef)
@@ -675,6 +697,9 @@ func (f *FakePodControl) DeletePod(ctx context.Context, namespace string, podID 
 	f.Lock()
 	defer f.Unlock()
 	f.DeletePodName = append(f.DeletePodName, podID)
+	if f.DeleteErr != nil {
+		return f.DeleteErr
+	}
 	if f.Err != nil {
 		return f.Err
 	}
@@ -872,18 +897,14 @@ func (s ActivePodsWithRanks) Less(i, j int) bool {
 		readyTime1 := podReadyTime(s.Pods[i])
 		readyTime2 := podReadyTime(s.Pods[j])
 		if !readyTime1.Equal(readyTime2) {
-			if !utilfeature.DefaultFeatureGate.Enabled(features.LogarithmicScaleDown) {
+			if s.Now.IsZero() || readyTime1.IsZero() || readyTime2.IsZero() {
 				return afterOrZero(readyTime1, readyTime2)
-			} else {
-				if s.Now.IsZero() || readyTime1.IsZero() || readyTime2.IsZero() {
-					return afterOrZero(readyTime1, readyTime2)
-				}
-				rankDiff := logarithmicRankDiff(*readyTime1, *readyTime2, s.Now)
-				if rankDiff == 0 {
-					return s.Pods[i].UID < s.Pods[j].UID
-				}
-				return rankDiff < 0
 			}
+			rankDiff := logarithmicRankDiff(*readyTime1, *readyTime2, s.Now)
+			if rankDiff == 0 {
+				return s.Pods[i].UID < s.Pods[j].UID
+			}
+			return rankDiff < 0
 		}
 	}
 	// 7. Pods with containers with higher restart counts < lower restart counts
@@ -892,18 +913,14 @@ func (s ActivePodsWithRanks) Less(i, j int) bool {
 	}
 	// 8. Empty creation time pods < newer pods < older pods
 	if !s.Pods[i].CreationTimestamp.Equal(&s.Pods[j].CreationTimestamp) {
-		if !utilfeature.DefaultFeatureGate.Enabled(features.LogarithmicScaleDown) {
+		if s.Now.IsZero() || s.Pods[i].CreationTimestamp.IsZero() || s.Pods[j].CreationTimestamp.IsZero() {
 			return afterOrZero(&s.Pods[i].CreationTimestamp, &s.Pods[j].CreationTimestamp)
-		} else {
-			if s.Now.IsZero() || s.Pods[i].CreationTimestamp.IsZero() || s.Pods[j].CreationTimestamp.IsZero() {
-				return afterOrZero(&s.Pods[i].CreationTimestamp, &s.Pods[j].CreationTimestamp)
-			}
-			rankDiff := logarithmicRankDiff(s.Pods[i].CreationTimestamp, s.Pods[j].CreationTimestamp, s.Now)
-			if rankDiff == 0 {
-				return s.Pods[i].UID < s.Pods[j].UID
-			}
-			return rankDiff < 0
 		}
+		rankDiff := logarithmicRankDiff(s.Pods[i].CreationTimestamp, s.Pods[j].CreationTimestamp, s.Now)
+		if rankDiff == 0 {
+			return s.Pods[i].UID < s.Pods[j].UID
+		}
+		return rankDiff < 0
 	}
 	return false
 }

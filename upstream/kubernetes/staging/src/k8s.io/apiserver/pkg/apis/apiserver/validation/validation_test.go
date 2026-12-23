@@ -32,7 +32,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
-	"k8s.io/apimachinery/pkg/util/version"
 	api "k8s.io/apiserver/pkg/apis/apiserver"
 	authenticationcel "k8s.io/apiserver/pkg/authentication/cel"
 	authorizationcel "k8s.io/apiserver/pkg/authorization/cel"
@@ -48,7 +47,6 @@ func TestValidateAuthenticationConfiguration(t *testing.T) {
 		name                                         string
 		in                                           *api.AuthenticationConfiguration
 		disallowedIssuers                            []string
-		structuredAuthnFeatureOverride               *bool
 		structuredAuthnEgressSelectorFeatureOverride *bool
 		gaOnly                                       bool
 		want                                         string
@@ -307,40 +305,6 @@ func TestValidateAuthenticationConfiguration(t *testing.T) {
 			},
 			disallowedIssuers: []string{"a", "b", "c"},
 			want:              `jwt[0].issuer.egressSelectorType: Invalid value: "panda": egress selector must be either controlplane or cluster`,
-		},
-		{
-			name: "valid authentication configuration with valid egress type with StructuredAuthenticationConfiguration feature disabled",
-			in: &api.AuthenticationConfiguration{
-				JWT: []api.JWTAuthenticator{
-					{
-						Issuer: api.Issuer{
-							URL:                "https://issuer-url",
-							Audiences:          []string{"audience"},
-							EgressSelectorType: "controlplane",
-						},
-						ClaimValidationRules: []api.ClaimValidationRule{
-							{
-								Claim:         "foo",
-								RequiredValue: "bar",
-							},
-						},
-						ClaimMappings: api.ClaimMappings{
-							Username: api.PrefixedClaimOrExpression{
-								Claim:  "sub",
-								Prefix: ptr.To("prefix"),
-							},
-						},
-					},
-				},
-			},
-			disallowedIssuers:              []string{"a", "b", "c"},
-			structuredAuthnFeatureOverride: ptr.To(false),
-			want: "[" +
-				`jwt[0].issuer.egressSelectorType: Invalid value: "controlplane": egress selector is not supported when StructuredAuthenticationConfiguration feature gate is disabled` +
-				", " +
-				// this feature did not exist in v1.33 so it is automatically disabled as well
-				`jwt[0].issuer.egressSelectorType: Invalid value: "controlplane": egress selector is not supported when StructuredAuthenticationConfigurationEgressSelector feature gate is disabled` +
-				"]",
 		},
 		{
 			name: "valid authentication configuration with valid egress type with StructuredAuthenticationConfigurationEgressSelector feature disabled",
@@ -820,10 +784,6 @@ func TestValidateAuthenticationConfiguration(t *testing.T) {
 
 	for _, tt := range testCases {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.structuredAuthnFeatureOverride != nil {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.33")) // go back to when the feature could be disabled
-				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StructuredAuthenticationConfiguration, *tt.structuredAuthnFeatureOverride)
-			}
 			if tt.structuredAuthnEgressSelectorFeatureOverride != nil {
 				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StructuredAuthenticationConfigurationEgressSelector, *tt.structuredAuthnEgressSelectorFeatureOverride)
 			}
@@ -907,98 +867,80 @@ func TestValidateIssuerDiscoveryURL(t *testing.T) {
 	fldPath := field.NewPath("issuer", "discoveryURL")
 
 	testCases := []struct {
-		name                          string
-		in                            string
-		issuerURL                     string
-		want                          string
-		structuredAuthnFeatureEnabled bool
+		name      string
+		in        string
+		issuerURL string
+		want      string
 	}{
 		{
-			name:                          "url is empty",
-			in:                            "",
-			want:                          "",
-			structuredAuthnFeatureEnabled: true,
+			name: "url is empty",
+			in:   "",
+			want: "",
 		},
 		{
-			name:                          "url parse error",
-			in:                            "https://oidc.oidc-namespace.svc:invalid-port",
-			want:                          `issuer.discoveryURL: Invalid value: "https://oidc.oidc-namespace.svc:invalid-port": parse "https://oidc.oidc-namespace.svc:invalid-port": invalid port ":invalid-port" after host`,
-			structuredAuthnFeatureEnabled: true,
+			name: "url parse error",
+			in:   "https://oidc.oidc-namespace.svc:invalid-port",
+			want: `issuer.discoveryURL: Invalid value: "https://oidc.oidc-namespace.svc:invalid-port": parse "https://oidc.oidc-namespace.svc:invalid-port": invalid port ":invalid-port" after host`,
 		},
 		{
-			name:                          "url is not https",
-			in:                            "http://oidc.oidc-namespace.svc",
-			want:                          `issuer.discoveryURL: Invalid value: "http://oidc.oidc-namespace.svc": URL scheme must be https`,
-			structuredAuthnFeatureEnabled: true,
+			name: "url is not https",
+			in:   "http://oidc.oidc-namespace.svc",
+			want: `issuer.discoveryURL: Invalid value: "http://oidc.oidc-namespace.svc": URL scheme must be https`,
 		},
 		{
-			name:                          "url user info is not allowed",
-			in:                            "https://user:pass@oidc.oidc-namespace.svc",
-			want:                          `issuer.discoveryURL: Invalid value: "https://user:pass@oidc.oidc-namespace.svc": URL must not contain a username or password`,
-			structuredAuthnFeatureEnabled: true,
+			name: "url user info is not allowed",
+			in:   "https://user:pass@oidc.oidc-namespace.svc",
+			want: `issuer.discoveryURL: Invalid value: "https://user:pass@oidc.oidc-namespace.svc": URL must not contain a username or password`,
 		},
 		{
-			name:                          "url raw query is not allowed",
-			in:                            "https://oidc.oidc-namespace.svc?query",
-			want:                          `issuer.discoveryURL: Invalid value: "https://oidc.oidc-namespace.svc?query": URL must not contain a query`,
-			structuredAuthnFeatureEnabled: true,
+			name: "url raw query is not allowed",
+			in:   "https://oidc.oidc-namespace.svc?query",
+			want: `issuer.discoveryURL: Invalid value: "https://oidc.oidc-namespace.svc?query": URL must not contain a query`,
 		},
 		{
-			name:                          "url fragment is not allowed",
-			in:                            "https://oidc.oidc-namespace.svc#fragment",
-			want:                          `issuer.discoveryURL: Invalid value: "https://oidc.oidc-namespace.svc#fragment": URL must not contain a fragment`,
-			structuredAuthnFeatureEnabled: true,
+			name: "url fragment is not allowed",
+			in:   "https://oidc.oidc-namespace.svc#fragment",
+			want: `issuer.discoveryURL: Invalid value: "https://oidc.oidc-namespace.svc#fragment": URL must not contain a fragment`,
 		},
 		{
-			name:                          "valid url",
-			in:                            "https://oidc.oidc-namespace.svc",
-			want:                          "",
-			structuredAuthnFeatureEnabled: true,
-		},
-		{
-			name:                          "valid url with path",
-			in:                            "https://oidc.oidc-namespace.svc/path",
-			want:                          "",
-			structuredAuthnFeatureEnabled: true,
-		},
-		{
-			name:                          "discovery url same as issuer url",
-			issuerURL:                     "https://issuer-url",
-			in:                            "https://issuer-url",
-			want:                          `issuer.discoveryURL: Invalid value: "https://issuer-url": discoveryURL must be different from URL`,
-			structuredAuthnFeatureEnabled: true,
-		},
-		{
-			name:                          "discovery url same as issuer url, with trailing slash",
-			issuerURL:                     "https://issuer-url",
-			in:                            "https://issuer-url/",
-			want:                          `issuer.discoveryURL: Invalid value: "https://issuer-url/": discoveryURL must be different from URL`,
-			structuredAuthnFeatureEnabled: true,
-		},
-		{
-			name:                          "discovery url same as issuer url, with multiple trailing slashes",
-			issuerURL:                     "https://issuer-url",
-			in:                            "https://issuer-url///",
-			want:                          `issuer.discoveryURL: Invalid value: "https://issuer-url///": discoveryURL must be different from URL`,
-			structuredAuthnFeatureEnabled: true,
-		},
-		{
-			name:                          "discovery url same as issuer url, issuer url with trailing slash",
-			issuerURL:                     "https://issuer-url/",
-			in:                            "https://issuer-url",
-			want:                          `issuer.discoveryURL: Invalid value: "https://issuer-url": discoveryURL must be different from URL`,
-			structuredAuthnFeatureEnabled: true,
-		},
-		{
-			name: "discovery url set but structured authn feature disabled",
+			name: "valid url",
 			in:   "https://oidc.oidc-namespace.svc",
-			want: `issuer.discoveryURL: Invalid value: "https://oidc.oidc-namespace.svc": discoveryURL is not supported when StructuredAuthenticationConfiguration feature gate is disabled`,
+			want: "",
+		},
+		{
+			name: "valid url with path",
+			in:   "https://oidc.oidc-namespace.svc/path",
+			want: "",
+		},
+		{
+			name:      "discovery url same as issuer url",
+			issuerURL: "https://issuer-url",
+			in:        "https://issuer-url",
+			want:      `issuer.discoveryURL: Invalid value: "https://issuer-url": discoveryURL must be different from URL`,
+		},
+		{
+			name:      "discovery url same as issuer url, with trailing slash",
+			issuerURL: "https://issuer-url",
+			in:        "https://issuer-url/",
+			want:      `issuer.discoveryURL: Invalid value: "https://issuer-url/": discoveryURL must be different from URL`,
+		},
+		{
+			name:      "discovery url same as issuer url, with multiple trailing slashes",
+			issuerURL: "https://issuer-url",
+			in:        "https://issuer-url///",
+			want:      `issuer.discoveryURL: Invalid value: "https://issuer-url///": discoveryURL must be different from URL`,
+		},
+		{
+			name:      "discovery url same as issuer url, issuer url with trailing slash",
+			issuerURL: "https://issuer-url/",
+			in:        "https://issuer-url",
+			want:      `issuer.discoveryURL: Invalid value: "https://issuer-url": discoveryURL must be different from URL`,
 		},
 	}
 
 	for _, tt := range testCases {
 		t.Run(tt.name, func(t *testing.T) {
-			got := validateIssuerDiscoveryURL(tt.issuerURL, tt.in, fldPath, tt.structuredAuthnFeatureEnabled).ToAggregate()
+			got := validateIssuerDiscoveryURL(tt.issuerURL, tt.in, fldPath).ToAggregate()
 			if d := cmp.Diff(tt.want, errString(got)); d != "" {
 				t.Fatalf("URL validation mismatch (-want +got):\n%s", d)
 			}
@@ -1011,11 +953,10 @@ func TestValidateAudiences(t *testing.T) {
 	audienceMatchPolicyFldPath := field.NewPath("issuer", "audienceMatchPolicy")
 
 	testCases := []struct {
-		name                          string
-		in                            []string
-		matchPolicy                   string
-		want                          string
-		structuredAuthnFeatureEnabled bool
+		name        string
+		in          []string
+		matchPolicy string
+		want        string
 	}{
 		{
 			name: "audiences is empty",
@@ -1045,36 +986,27 @@ func TestValidateAudiences(t *testing.T) {
 			want:        "",
 		},
 		{
-			name:                          "duplicate audience",
-			in:                            []string{"audience", "audience"},
-			matchPolicy:                   "MatchAny",
-			want:                          `issuer.audiences[1]: Duplicate value: "audience"`,
-			structuredAuthnFeatureEnabled: true,
+			name:        "duplicate audience",
+			in:          []string{"audience", "audience"},
+			matchPolicy: "MatchAny",
+			want:        `issuer.audiences[1]: Duplicate value: "audience"`,
 		},
 		{
-			name:                          "match policy not set with multiple audiences",
-			in:                            []string{"audience1", "audience2"},
-			want:                          `issuer.audienceMatchPolicy: Invalid value: "": audienceMatchPolicy must be MatchAny for multiple audiences`,
-			structuredAuthnFeatureEnabled: true,
+			name: "match policy not set with multiple audiences",
+			in:   []string{"audience1", "audience2"},
+			want: `issuer.audienceMatchPolicy: Invalid value: "": audienceMatchPolicy must be MatchAny for multiple audiences`,
 		},
 		{
-			name:                          "valid multiple audiences",
-			in:                            []string{"audience1", "audience2"},
-			matchPolicy:                   "MatchAny",
-			want:                          "",
-			structuredAuthnFeatureEnabled: true,
-		},
-		{
-			name:        "multiple audiences set when structured authn feature is disabled",
+			name:        "valid multiple audiences",
 			in:          []string{"audience1", "audience2"},
 			matchPolicy: "MatchAny",
-			want:        `issuer.audiences: Invalid value: ["audience1","audience2"]: multiple audiences are not supported when StructuredAuthenticationConfiguration feature gate is disabled`,
+			want:        "",
 		},
 	}
 
 	for _, tt := range testCases {
 		t.Run(tt.name, func(t *testing.T) {
-			got := validateAudiences(tt.in, api.AudienceMatchPolicyType(tt.matchPolicy), fldPath, audienceMatchPolicyFldPath, tt.structuredAuthnFeatureEnabled).ToAggregate()
+			got := validateAudiences(tt.in, api.AudienceMatchPolicyType(tt.matchPolicy), fldPath, audienceMatchPolicyFldPath).ToAggregate()
 			if d := cmp.Diff(tt.want, errString(got)); d != "" {
 				t.Fatalf("Audiences validation mismatch (-want +got):\n%s", d)
 			}
@@ -1131,42 +1063,37 @@ func TestValidateClaimValidationRules(t *testing.T) {
 	fldPath := field.NewPath("issuer", "claimValidationRules")
 
 	testCases := []struct {
-		name                          string
-		in                            []api.ClaimValidationRule
-		structuredAuthnFeatureEnabled bool
-		want                          string
-		wantCELMapper                 bool
-		wantUsesEmailVerifiedClaim    bool
+		name                       string
+		in                         []api.ClaimValidationRule
+		want                       string
+		wantCELMapper              bool
+		wantUsesEmailVerifiedClaim bool
 	}{
 		{
-			name:                          "claim and expression are empty, structured authn feature enabled",
-			in:                            []api.ClaimValidationRule{{}},
-			structuredAuthnFeatureEnabled: true,
-			want:                          "issuer.claimValidationRules[0]: Required value: claim or expression is required",
+			name: "claim and expression are empty, structured authn feature enabled",
+			in:   []api.ClaimValidationRule{{}},
+			want: "issuer.claimValidationRules[0]: Required value: claim or expression is required",
 		},
 		{
 			name: "claim and expression are set",
 			in: []api.ClaimValidationRule{
 				{Claim: "claim", Expression: "expression"},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimValidationRules[0]: Invalid value: "claim": claim and expression can't both be set`,
+			want: `issuer.claimValidationRules[0]: Invalid value: "claim": claim and expression can't both be set`,
 		},
 		{
 			name: "message set when claim is set",
 			in: []api.ClaimValidationRule{
 				{Claim: "claim", Message: "message"},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimValidationRules[0].message: Invalid value: "message": may not be specified when claim is set`,
+			want: `issuer.claimValidationRules[0].message: Invalid value: "message": may not be specified when claim is set`,
 		},
 		{
 			name: "requiredValue set when expression is set",
 			in: []api.ClaimValidationRule{
 				{Expression: "claims.foo == 'bar'", RequiredValue: "value"},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimValidationRules[0].requiredValue: Invalid value: "value": may not be specified when expression is set`,
+			want: `issuer.claimValidationRules[0].requiredValue: Invalid value: "value": may not be specified when expression is set`,
 		},
 		{
 			name: "duplicate claim",
@@ -1174,8 +1101,7 @@ func TestValidateClaimValidationRules(t *testing.T) {
 				{Claim: "claim"},
 				{Claim: "claim"},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimValidationRules[1].claim: Duplicate value: "claim"`,
+			want: `issuer.claimValidationRules[1].claim: Duplicate value: "claim"`,
 		},
 		{
 			name: "duplicate expression",
@@ -1183,24 +1109,14 @@ func TestValidateClaimValidationRules(t *testing.T) {
 				{Expression: "claims.foo == 'bar'"},
 				{Expression: "claims.foo == 'bar'"},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimValidationRules[1].expression: Duplicate value: "claims.foo == 'bar'"`,
-		},
-		{
-			name: "expression set when structured authn feature is disabled",
-			in: []api.ClaimValidationRule{
-				{Expression: "claims.foo == 'bar'"},
-			},
-			structuredAuthnFeatureEnabled: false,
-			want:                          `issuer.claimValidationRules[0].expression: Invalid value: "claims.foo == 'bar'": not supported when StructuredAuthenticationConfiguration feature gate is disabled`,
+			want: `issuer.claimValidationRules[1].expression: Duplicate value: "claims.foo == 'bar'"`,
 		},
 		{
 			name: "CEL expression compilation error",
 			in: []api.ClaimValidationRule{
 				{Expression: "foo.bar"},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want: `issuer.claimValidationRules[0].expression: Invalid value: "foo.bar": compilation failed: ERROR: <input>:1:1: undeclared reference to 'foo' (in container '')
+			want: `issuer.claimValidationRules[0].expression: Invalid value: "foo.bar": compilation failed: ERROR: <input>:1:1: undeclared reference to 'foo'
  | foo.bar
  | ^`,
 		},
@@ -1209,17 +1125,15 @@ func TestValidateClaimValidationRules(t *testing.T) {
 			in: []api.ClaimValidationRule{
 				{Expression: "claims.foo"},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimValidationRules[0].expression: Invalid value: "claims.foo": must evaluate to bool`,
+			want: `issuer.claimValidationRules[0].expression: Invalid value: "claims.foo": must evaluate to bool`,
 		},
 		{
 			name: "valid claim validation rule with expression",
 			in: []api.ClaimValidationRule{
 				{Expression: "claims.foo == 'bar'"},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          "",
-			wantCELMapper:                 true,
+			want:          "",
+			wantCELMapper: true,
 		},
 		{
 			name: "valid claim validation rule with multiple rules and email_verified check",
@@ -1228,9 +1142,8 @@ func TestValidateClaimValidationRules(t *testing.T) {
 				{Claim: "claim2", RequiredValue: "value2"},
 				{Expression: "has(claims.email_verified)"},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          "",
-			wantUsesEmailVerifiedClaim:    true,
+			want:                       "",
+			wantUsesEmailVerifiedClaim: true,
 		},
 		{
 			name: "valid claim validation rule with multiple rules and almost email_verified check",
@@ -1239,9 +1152,8 @@ func TestValidateClaimValidationRules(t *testing.T) {
 				{Claim: "claim2", RequiredValue: "value2"},
 				{Expression: "has(claims.email_verified_)"},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          "",
-			wantUsesEmailVerifiedClaim:    false,
+			want:                       "",
+			wantUsesEmailVerifiedClaim: false,
 		},
 		{
 			name: "valid claim validation rule with multiple rules",
@@ -1249,16 +1161,15 @@ func TestValidateClaimValidationRules(t *testing.T) {
 				{Claim: "claim1", RequiredValue: "value1"},
 				{Claim: "claim2", RequiredValue: "claims.email_verified"}, // not a CEL expression
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          "",
-			wantUsesEmailVerifiedClaim:    false,
+			want:                       "",
+			wantUsesEmailVerifiedClaim: false,
 		},
 	}
 
 	for _, tt := range testCases {
 		t.Run(tt.name, func(t *testing.T) {
 			state := &validationState{}
-			got := validateClaimValidationRules(authenticationcel.NewDefaultCompiler(), state, tt.in, fldPath, tt.structuredAuthnFeatureEnabled).ToAggregate()
+			got := validateClaimValidationRules(authenticationcel.NewDefaultCompiler(), state, tt.in, fldPath).ToAggregate()
 			if d := cmp.Diff(tt.want, errString(got)); d != "" {
 				t.Fatalf("ClaimValidationRules validation mismatch (-want +got):\n%s", d)
 			}
@@ -1276,12 +1187,11 @@ func TestValidateClaimMappings(t *testing.T) {
 	fldPath := field.NewPath("issuer", "claimMappings")
 
 	testCases := []struct {
-		name                          string
-		in                            api.ClaimMappings
-		usesEmailVerifiedClaim        bool
-		structuredAuthnFeatureEnabled bool
-		want                          string
-		wantCELMapper                 bool
+		name                   string
+		in                     api.ClaimMappings
+		usesEmailVerifiedClaim bool
+		want                   string
+		wantCELMapper          bool
 	}{
 		{
 			name: "username expression and claim are set",
@@ -1291,14 +1201,12 @@ func TestValidateClaimMappings(t *testing.T) {
 					Expression: "claims.username",
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimMappings.username: Invalid value: "": claim and expression can't both be set`,
+			want: `issuer.claimMappings.username: Invalid value: "": claim and expression can't both be set`,
 		},
 		{
-			name:                          "username expression and claim are empty",
-			in:                            api.ClaimMappings{Username: api.PrefixedClaimOrExpression{}},
-			structuredAuthnFeatureEnabled: true,
-			want:                          "issuer.claimMappings.username: Required value: claim or expression is required",
+			name: "username expression and claim are empty",
+			in:   api.ClaimMappings{Username: api.PrefixedClaimOrExpression{}},
+			want: "issuer.claimMappings.username: Required value: claim or expression is required",
 		},
 		{
 			name: "username prefix set when expression is set",
@@ -1308,8 +1216,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					Prefix:     ptr.To("prefix"),
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimMappings.username.prefix: Invalid value: "prefix": may not be specified when expression is set`,
+			want: `issuer.claimMappings.username.prefix: Invalid value: "prefix": may not be specified when expression is set`,
 		},
 		{
 			name: "username prefix is nil when claim is set",
@@ -1318,8 +1225,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					Claim: "claim",
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimMappings.username.prefix: Required value: prefix is required when claim is set. It can be set to an empty string to disable prefixing`,
+			want: `issuer.claimMappings.username.prefix: Required value: prefix is required when claim is set. It can be set to an empty string to disable prefixing`,
 		},
 		{
 			name: "username expression is invalid",
@@ -1328,8 +1234,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					Expression: "foo.bar",
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want: `issuer.claimMappings.username.expression: Invalid value: "foo.bar": compilation failed: ERROR: <input>:1:1: undeclared reference to 'foo' (in container '')
+			want: `issuer.claimMappings.username.expression: Invalid value: "foo.bar": compilation failed: ERROR: <input>:1:1: undeclared reference to 'foo'
  | foo.bar
  | ^`,
 		},
@@ -1345,8 +1250,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					Expression: "claims.groups",
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimMappings.groups: Invalid value: "": claim and expression can't both be set`,
+			want: `issuer.claimMappings.groups: Invalid value: "": claim and expression can't both be set`,
 		},
 		{
 			name: "groups prefix set when expression is set",
@@ -1360,8 +1264,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					Prefix:     ptr.To("prefix"),
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimMappings.groups.prefix: Invalid value: "prefix": may not be specified when expression is set`,
+			want: `issuer.claimMappings.groups.prefix: Invalid value: "prefix": may not be specified when expression is set`,
 		},
 		{
 			name: "groups prefix is nil when claim is set",
@@ -1374,8 +1277,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					Claim: "claim",
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimMappings.groups.prefix: Required value: prefix is required when claim is set. It can be set to an empty string to disable prefixing`,
+			want: `issuer.claimMappings.groups.prefix: Required value: prefix is required when claim is set. It can be set to an empty string to disable prefixing`,
 		},
 		{
 			name: "groups expression is invalid",
@@ -1388,8 +1290,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					Expression: "foo.bar",
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want: `issuer.claimMappings.groups.expression: Invalid value: "foo.bar": compilation failed: ERROR: <input>:1:1: undeclared reference to 'foo' (in container '')
+			want: `issuer.claimMappings.groups.expression: Invalid value: "foo.bar": compilation failed: ERROR: <input>:1:1: undeclared reference to 'foo'
  | foo.bar
  | ^`,
 		},
@@ -1405,8 +1306,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					Expression: "claims.uid",
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimMappings.uid: Invalid value: "": claim and expression can't both be set`,
+			want: `issuer.claimMappings.uid: Invalid value: "": claim and expression can't both be set`,
 		},
 		{
 			name: "uid expression is invalid",
@@ -1419,8 +1319,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					Expression: "foo.bar",
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want: `issuer.claimMappings.uid.expression: Invalid value: "foo.bar": compilation failed: ERROR: <input>:1:1: undeclared reference to 'foo' (in container '')
+			want: `issuer.claimMappings.uid.expression: Invalid value: "foo.bar": compilation failed: ERROR: <input>:1:1: undeclared reference to 'foo'
  | foo.bar
  | ^`,
 		},
@@ -1435,8 +1334,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "", ValueExpression: "claims.extra"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimMappings.extra[0].key: Required value`,
+			want: `issuer.claimMappings.extra[0].key: Required value`,
 		},
 		{
 			name: "extra mapping value expression is empty",
@@ -1449,8 +1347,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.org/foo", ValueExpression: ""},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimMappings.extra[0].valueExpression: Required value`,
+			want: `issuer.claimMappings.extra[0].valueExpression: Required value`,
 		},
 		{
 			name: "extra mapping value expression is invalid",
@@ -1463,82 +1360,9 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.org/foo", ValueExpression: "foo.bar"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want: `issuer.claimMappings.extra[0].valueExpression: Invalid value: "foo.bar": compilation failed: ERROR: <input>:1:1: undeclared reference to 'foo' (in container '')
+			want: `issuer.claimMappings.extra[0].valueExpression: Invalid value: "foo.bar": compilation failed: ERROR: <input>:1:1: undeclared reference to 'foo'
  | foo.bar
  | ^`,
-		},
-		{
-			name: "username expression is invalid when structured authn feature is disabled",
-			in: api.ClaimMappings{
-				Username: api.PrefixedClaimOrExpression{
-					Expression: "foo.bar",
-				},
-			},
-			structuredAuthnFeatureEnabled: false,
-			want: `[issuer.claimMappings.username.expression: Invalid value: "foo.bar": not supported when StructuredAuthenticationConfiguration feature gate is disabled, issuer.claimMappings.username.expression: Invalid value: "foo.bar": compilation failed: ERROR: <input>:1:1: undeclared reference to 'foo' (in container '')
- | foo.bar
- | ^]`,
-		},
-		{
-			name: "groups expression is invalid when structured authn feature is disabled",
-			in: api.ClaimMappings{
-				Username: api.PrefixedClaimOrExpression{
-					Claim:  "claim",
-					Prefix: ptr.To("prefix"),
-				},
-				Groups: api.PrefixedClaimOrExpression{
-					Expression: "foo.bar",
-				},
-			},
-			structuredAuthnFeatureEnabled: false,
-			want: `[issuer.claimMappings.groups.expression: Invalid value: "foo.bar": not supported when StructuredAuthenticationConfiguration feature gate is disabled, issuer.claimMappings.groups.expression: Invalid value: "foo.bar": compilation failed: ERROR: <input>:1:1: undeclared reference to 'foo' (in container '')
- | foo.bar
- | ^]`,
-		},
-		{
-			name: "uid expression is invalid when structured authn feature is disabled",
-			in: api.ClaimMappings{
-				Username: api.PrefixedClaimOrExpression{
-					Claim:  "claim",
-					Prefix: ptr.To("prefix"),
-				},
-				UID: api.ClaimOrExpression{
-					Expression: "foo.bar",
-				},
-			},
-			structuredAuthnFeatureEnabled: false,
-			want: `[issuer.claimMappings.uid: Invalid value: "": claim mapping is not supported when StructuredAuthenticationConfiguration feature gate is disabled, issuer.claimMappings.uid.expression: Invalid value: "foo.bar": compilation failed: ERROR: <input>:1:1: undeclared reference to 'foo' (in container '')
- | foo.bar
- | ^]`,
-		},
-		{
-			name: "uid claim is invalid when structured authn feature is disabled",
-			in: api.ClaimMappings{
-				Username: api.PrefixedClaimOrExpression{
-					Claim:  "claim",
-					Prefix: ptr.To("prefix"),
-				},
-				UID: api.ClaimOrExpression{
-					Claim: "claim",
-				},
-			},
-			structuredAuthnFeatureEnabled: false,
-			want:                          `issuer.claimMappings.uid: Invalid value: "": claim mapping is not supported when StructuredAuthenticationConfiguration feature gate is disabled`,
-		},
-		{
-			name: "extra mapping is invalid when structured authn feature is disabled",
-			in: api.ClaimMappings{
-				Username: api.PrefixedClaimOrExpression{
-					Claim:  "claim",
-					Prefix: ptr.To("prefix"),
-				},
-				Extra: []api.ExtraMapping{
-					{Key: "example.org/foo", ValueExpression: "claims.extra"},
-				},
-			},
-			structuredAuthnFeatureEnabled: false,
-			want:                          `issuer.claimMappings.extra: Invalid value: "": claim mapping is not supported when StructuredAuthenticationConfiguration feature gate is disabled`,
 		},
 		{
 			name: "duplicate extra mapping key",
@@ -1550,8 +1374,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.org/foo", ValueExpression: "claims.extras"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimMappings.extra[1].key: Duplicate value: "example.org/foo"`,
+			want: `issuer.claimMappings.extra[1].key: Duplicate value: "example.org/foo"`,
 		},
 		{
 			name: "extra mapping key is not domain prefix path",
@@ -1562,8 +1385,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "foo", ValueExpression: "claims.extra"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimMappings.extra[0].key: Invalid value: "foo": must be a domain-prefixed path (such as "acme.io/foo")`,
+			want: `issuer.claimMappings.extra[0].key: Invalid value: "foo": must be a domain-prefixed path (such as "acme.io/foo")`,
 		},
 		{
 			name: "extra mapping key is not lower case",
@@ -1574,8 +1396,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.org/Foo", ValueExpression: "claims.extra"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimMappings.extra[0].key: Invalid value: "example.org/Foo": must be lowercase`,
+			want: `issuer.claimMappings.extra[0].key: Invalid value: "example.org/Foo": must be lowercase`,
 		},
 		{
 			name: "extra mapping key prefix is k8.io",
@@ -1586,8 +1407,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "k8s.io/foo", ValueExpression: "claims.extra"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimMappings.extra[0].key: Invalid value: "k8s.io/foo": k8s.io, kubernetes.io and their subdomains are reserved for Kubernetes use`,
+			want: `issuer.claimMappings.extra[0].key: Invalid value: "k8s.io/foo": k8s.io, kubernetes.io and their subdomains are reserved for Kubernetes use`,
 		},
 		{
 			name: "extra mapping key prefix contains k8.io",
@@ -1598,8 +1418,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.k8s.io/foo", ValueExpression: "claims.extra"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimMappings.extra[0].key: Invalid value: "example.k8s.io/foo": k8s.io, kubernetes.io and their subdomains are reserved for Kubernetes use`,
+			want: `issuer.claimMappings.extra[0].key: Invalid value: "example.k8s.io/foo": k8s.io, kubernetes.io and their subdomains are reserved for Kubernetes use`,
 		},
 		{
 			name: "extra mapping key prefix is kubernetes.io",
@@ -1610,8 +1429,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "kubernetes.io/foo", ValueExpression: "claims.extra"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimMappings.extra[0].key: Invalid value: "kubernetes.io/foo": k8s.io, kubernetes.io and their subdomains are reserved for Kubernetes use`,
+			want: `issuer.claimMappings.extra[0].key: Invalid value: "kubernetes.io/foo": k8s.io, kubernetes.io and their subdomains are reserved for Kubernetes use`,
 		},
 		{
 			name: "extra mapping key prefix contains kubernetes.io",
@@ -1622,8 +1440,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.kubernetes.io/foo", ValueExpression: "claims.extra"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.claimMappings.extra[0].key: Invalid value: "example.kubernetes.io/foo": k8s.io, kubernetes.io and their subdomains are reserved for Kubernetes use`,
+			want: `issuer.claimMappings.extra[0].key: Invalid value: "example.kubernetes.io/foo": k8s.io, kubernetes.io and their subdomains are reserved for Kubernetes use`,
 		},
 		{
 			name: "extra mapping key prefix with ak8s.io, *.ak8s.io, bkubernetes.io, *.bkubernetes.io are still valid",
@@ -1637,8 +1454,7 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.bkubernetes.io/foo", ValueExpression: "claims.extra"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          "",
+			want: "",
 		},
 		{
 			name: "valid claim mappings but uses email without verification",
@@ -1650,9 +1466,8 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.org/foo", ValueExpression: "claims.extra"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			wantCELMapper:                 true,
-			want:                          `issuer.claimMappings.username.expression: Invalid value: "claims.email": claims.email_verified must be used in claimMappings.username.expression or claimMappings.extra[*].valueExpression or claimValidationRules[*].expression when claims.email is used in claimMappings.username.expression`,
+			wantCELMapper: true,
+			want:          `issuer.claimMappings.username.expression: Invalid value: "claims.email": claims.email_verified must be used in claimMappings.username.expression or claimMappings.extra[*].valueExpression or claimValidationRules[*].expression when claims.email is used in claimMappings.username.expression`,
 		},
 		{
 			name: "valid claim mappings but uses email in complex CEL expression without verification",
@@ -1664,9 +1479,8 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.org/foo", ValueExpression: "claims.extra"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			wantCELMapper:                 true,
-			want:                          `issuer.claimMappings.username.expression: Invalid value: "has(claims.email) ? claims.email : claims.sub": claims.email_verified must be used in claimMappings.username.expression or claimMappings.extra[*].valueExpression or claimValidationRules[*].expression when claims.email is used in claimMappings.username.expression`,
+			wantCELMapper: true,
+			want:          `issuer.claimMappings.username.expression: Invalid value: "has(claims.email) ? claims.email : claims.sub": claims.email_verified must be used in claimMappings.username.expression or claimMappings.extra[*].valueExpression or claimValidationRules[*].expression when claims.email is used in claimMappings.username.expression`,
 		},
 		{
 			name: "valid claim mappings but uses email in CEL expression function without verification",
@@ -1678,9 +1492,8 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.org/foo", ValueExpression: "claims.extra"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			wantCELMapper:                 true,
-			want:                          `issuer.claimMappings.username.expression: Invalid value: "claims.email.trim()": claims.email_verified must be used in claimMappings.username.expression or claimMappings.extra[*].valueExpression or claimValidationRules[*].expression when claims.email is used in claimMappings.username.expression`,
+			wantCELMapper: true,
+			want:          `issuer.claimMappings.username.expression: Invalid value: "claims.email.trim()": claims.email_verified must be used in claimMappings.username.expression or claimMappings.extra[*].valueExpression or claimValidationRules[*].expression when claims.email is used in claimMappings.username.expression`,
 		},
 		{
 			name: "valid claim mappings and uses email with verification via extra",
@@ -1692,9 +1505,8 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.org/foo", ValueExpression: "claims.email_verified"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			wantCELMapper:                 true,
-			want:                          "",
+			wantCELMapper: true,
+			want:          "",
 		},
 		{
 			name: "valid claim mappings and uses email with verification via extra optional",
@@ -1706,9 +1518,8 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.org/foo", ValueExpression: `has(claims.email_verified) ? string(claims.email_verified) : "false"`},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			wantCELMapper:                 true,
-			want:                          "",
+			wantCELMapper: true,
+			want:          "",
 		},
 		{
 			name: "valid claim mappings and almost uses email with verification via extra optional",
@@ -1720,9 +1531,8 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.org/foo", ValueExpression: `has(claims.email_verified_) ? string(claims.email_verified_) : "false"`},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			wantCELMapper:                 true,
-			want:                          `issuer.claimMappings.username.expression: Invalid value: "claims.email": claims.email_verified must be used in claimMappings.username.expression or claimMappings.extra[*].valueExpression or claimValidationRules[*].expression when claims.email is used in claimMappings.username.expression`,
+			wantCELMapper: true,
+			want:          `issuer.claimMappings.username.expression: Invalid value: "claims.email": claims.email_verified must be used in claimMappings.username.expression or claimMappings.extra[*].valueExpression or claimValidationRules[*].expression when claims.email is used in claimMappings.username.expression`,
 		},
 		{
 			name: "valid claim mappings and uses email with verification via hasVerifiedEmail",
@@ -1734,10 +1544,9 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.org/foo", ValueExpression: "claims.extra"},
 				},
 			},
-			usesEmailVerifiedClaim:        true,
-			structuredAuthnFeatureEnabled: true,
-			wantCELMapper:                 true,
-			want:                          "",
+			usesEmailVerifiedClaim: true,
+			wantCELMapper:          true,
+			want:                   "",
 		},
 		{
 			name: "valid claim mappings that almost use claims.email",
@@ -1749,9 +1558,8 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.org/foo", ValueExpression: "claims.extra"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			wantCELMapper:                 true,
-			want:                          "",
+			wantCELMapper: true,
+			want:          "",
 		},
 		{
 			name: "valid claim mappings that almost use claims.email via nesting",
@@ -1763,9 +1571,8 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.org/foo", ValueExpression: "claims.extra"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			wantCELMapper:                 true,
-			want:                          "",
+			wantCELMapper: true,
+			want:          "",
 		},
 		{
 			name: "valid claim mappings",
@@ -1777,16 +1584,15 @@ func TestValidateClaimMappings(t *testing.T) {
 					{Key: "example.org/foo", ValueExpression: "claims.extra"},
 				},
 			},
-			structuredAuthnFeatureEnabled: true,
-			wantCELMapper:                 true,
-			want:                          "",
+			wantCELMapper: true,
+			want:          "",
 		},
 	}
 
 	for _, tt := range testCases {
 		t.Run(tt.name, func(t *testing.T) {
 			state := &validationState{usesEmailVerifiedClaim: tt.usesEmailVerifiedClaim}
-			got := validateClaimMappings(authenticationcel.NewDefaultCompiler(), state, tt.in, fldPath, tt.structuredAuthnFeatureEnabled).ToAggregate()
+			got := validateClaimMappings(authenticationcel.NewDefaultCompiler(), state, tt.in, fldPath).ToAggregate()
 			if d := cmp.Diff(tt.want, errString(got)); d != "" {
 				fmt.Println(errString(got))
 				t.Fatalf("ClaimMappings validation mismatch (-want +got):\n%s", d)
@@ -1813,17 +1619,15 @@ func TestValidateUserValidationRules(t *testing.T) {
 	fldPath := field.NewPath("issuer", "userValidationRules")
 
 	testCases := []struct {
-		name                          string
-		in                            []api.UserValidationRule
-		structuredAuthnFeatureEnabled bool
-		want                          string
-		wantCELMapper                 bool
+		name          string
+		in            []api.UserValidationRule
+		want          string
+		wantCELMapper bool
 	}{
 		{
-			name:                          "user info validation rule, expression is empty",
-			in:                            []api.UserValidationRule{{}},
-			structuredAuthnFeatureEnabled: true,
-			want:                          "issuer.userValidationRules[0].expression: Required value",
+			name: "user info validation rule, expression is empty",
+			in:   []api.UserValidationRule{{}},
+			want: "issuer.userValidationRules[0].expression: Required value",
 		},
 		{
 			name: "duplicate expression",
@@ -1831,24 +1635,14 @@ func TestValidateUserValidationRules(t *testing.T) {
 				{Expression: "user.username == 'foo'"},
 				{Expression: "user.username == 'foo'"},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.userValidationRules[1].expression: Duplicate value: "user.username == 'foo'"`,
-		},
-		{
-			name: "user validation rule is invalid when structured authn feature is disabled",
-			in: []api.UserValidationRule{
-				{Expression: "user.username == 'foo'"},
-			},
-			structuredAuthnFeatureEnabled: false,
-			want:                          `issuer.userValidationRules: Invalid value: "": user validation rules are not supported when StructuredAuthenticationConfiguration feature gate is disabled`,
+			want: `issuer.userValidationRules[1].expression: Duplicate value: "user.username == 'foo'"`,
 		},
 		{
 			name: "expression is invalid",
 			in: []api.UserValidationRule{
 				{Expression: "foo.bar"},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want: `issuer.userValidationRules[0].expression: Invalid value: "foo.bar": compilation failed: ERROR: <input>:1:1: undeclared reference to 'foo' (in container '')
+			want: `issuer.userValidationRules[0].expression: Invalid value: "foo.bar": compilation failed: ERROR: <input>:1:1: undeclared reference to 'foo'
  | foo.bar
  | ^`,
 		},
@@ -1857,8 +1651,7 @@ func TestValidateUserValidationRules(t *testing.T) {
 			in: []api.UserValidationRule{
 				{Expression: "user.username"},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          `issuer.userValidationRules[0].expression: Invalid value: "user.username": must evaluate to bool`,
+			want: `issuer.userValidationRules[0].expression: Invalid value: "user.username": must evaluate to bool`,
 		},
 		{
 			name: "valid user info validation rule",
@@ -1866,16 +1659,15 @@ func TestValidateUserValidationRules(t *testing.T) {
 				{Expression: "user.username == 'foo'"},
 				{Expression: "!user.username.startsWith('system:')", Message: "username cannot used reserved system: prefix"},
 			},
-			structuredAuthnFeatureEnabled: true,
-			want:                          "",
-			wantCELMapper:                 true,
+			want:          "",
+			wantCELMapper: true,
 		},
 	}
 
 	for _, tt := range testCases {
 		t.Run(tt.name, func(t *testing.T) {
 			state := &validationState{}
-			got := validateUserValidationRules(authenticationcel.NewDefaultCompiler(), state, tt.in, fldPath, tt.structuredAuthnFeatureEnabled).ToAggregate()
+			got := validateUserValidationRules(authenticationcel.NewDefaultCompiler(), state, tt.in, fldPath).ToAggregate()
 			if d := cmp.Diff(tt.want, errString(got)); d != "" {
 				t.Fatalf("UserValidationRules validation mismatch (-want +got):\n%s", d)
 			}
@@ -1900,6 +1692,14 @@ type (
 		expectedErrList field.ErrorList
 		knownTypes      sets.Set[string]
 		repeatableTypes sets.Set[string]
+		// conditionalAuthorizationGate forces the ConditionalAuthorization
+		// feature gate to this value for the duration of the subtest. Cases
+		// that don't touch ConditionsReview leave this at the zero value
+		// (false), matching the gate's own default.
+		conditionalAuthorizationGate bool
+		// checkErrorFields additionally compares each error's full field path.
+		// Older cases only set the leaf name, so this is opt-in.
+		checkErrorFields bool
 	}
 )
 
@@ -2666,10 +2466,255 @@ func TestValidateAuthorizationConfiguration(t *testing.T) {
 			knownTypes:      sets.New("Webhook"),
 			repeatableTypes: sets.New("Webhook"),
 		},
+		{
+			// Verifies the ConditionsReview wiring in ValidateAuthorizationConfiguration: a valid ConditionsReview
+			// is silently accepted when the ConditionalAuthorization gate is on.
+			// KubeConfigContextName is only allowed when connectionType=KubeConfigFile,
+			// so this happy-path fixture pairs the two.
+			name:                         "conditionsReview valid when feature gate is on and connectionType=KubeConfigFile",
+			conditionalAuthorizationGate: true,
+			configuration: api.AuthorizationConfiguration{
+				Authorizers: []api.AuthorizerConfiguration{
+					{
+						Type: "Webhook",
+						Name: "default",
+						Webhook: &api.WebhookConfiguration{
+							Timeout:                                  metav1.Duration{Duration: 5 * time.Second},
+							AuthorizedTTL:                            metav1.Duration{Duration: 5 * time.Minute},
+							UnauthorizedTTL:                          metav1.Duration{Duration: 30 * time.Second},
+							FailurePolicy:                            "NoOpinion",
+							SubjectAccessReviewVersion:               "v1",
+							MatchConditionSubjectAccessReviewVersion: "v1",
+							ConnectionInfo: api.WebhookConnectionInfo{
+								Type:           "KubeConfigFile",
+								KubeConfigFile: &tempKubeConfigFilePath,
+							},
+							ConditionsReview: &api.ConditionsReviewConfiguration{
+								KubeConfigContextName: "conditions-review",
+								Version:               "v1alpha1",
+							},
+						},
+					},
+				},
+			},
+			expectedErrList: field.ErrorList{},
+			knownTypes:      sets.New("Webhook"),
+			repeatableTypes: sets.New("Webhook"),
+		},
+		{
+			// InClusterConfig is a legitimate happy path too — the whole
+			// KubeConfigContextName field is simply omitted (the webhook itself
+			// dictates where the conditions review endpoint lives).
+			name:                         "conditionsReview valid with connectionType=InClusterConfig and no kubeConfigContextName",
+			conditionalAuthorizationGate: true,
+			configuration: api.AuthorizationConfiguration{
+				Authorizers: []api.AuthorizerConfiguration{
+					{
+						Type: "Webhook",
+						Name: "default",
+						Webhook: &api.WebhookConfiguration{
+							Timeout:                                  metav1.Duration{Duration: 5 * time.Second},
+							AuthorizedTTL:                            metav1.Duration{Duration: 5 * time.Minute},
+							UnauthorizedTTL:                          metav1.Duration{Duration: 30 * time.Second},
+							FailurePolicy:                            "NoOpinion",
+							SubjectAccessReviewVersion:               "v1",
+							MatchConditionSubjectAccessReviewVersion: "v1",
+							ConnectionInfo: api.WebhookConnectionInfo{
+								Type: "InClusterConfig",
+							},
+							ConditionsReview: &api.ConditionsReviewConfiguration{
+								Version: "v1alpha1",
+							},
+						},
+					},
+				},
+			},
+			expectedErrList: field.ErrorList{},
+			knownTypes:      sets.New("Webhook"),
+			repeatableTypes: sets.New("Webhook"),
+		},
+		{
+			// Verifies the gate check propagates through the parent: even an
+			// otherwise-valid ConditionsReview yields Forbidden when the gate
+			// is off. Guards against the ConditionsReview nil-check being
+			// bypassed if we ever refactor the delegation.
+			name:                         "conditionsReview forbidden when feature gate is off",
+			conditionalAuthorizationGate: false,
+			checkErrorFields:             true,
+			configuration: api.AuthorizationConfiguration{
+				Authorizers: []api.AuthorizerConfiguration{
+					{
+						Type: "Webhook",
+						Name: "default",
+						Webhook: &api.WebhookConfiguration{
+							Timeout:                                  metav1.Duration{Duration: 5 * time.Second},
+							AuthorizedTTL:                            metav1.Duration{Duration: 5 * time.Minute},
+							UnauthorizedTTL:                          metav1.Duration{Duration: 30 * time.Second},
+							FailurePolicy:                            "NoOpinion",
+							SubjectAccessReviewVersion:               "v1",
+							MatchConditionSubjectAccessReviewVersion: "v1",
+							ConnectionInfo: api.WebhookConnectionInfo{
+								Type:           "KubeConfigFile",
+								KubeConfigFile: &tempKubeConfigFilePath,
+							},
+							ConditionsReview: &api.ConditionsReviewConfiguration{
+								KubeConfigContextName: "conditions-review",
+								Version:               "v1alpha1",
+							},
+						},
+					},
+				},
+			},
+			expectedErrList: field.ErrorList{
+				field.Forbidden(field.NewPath("authorizers").Index(0).Child("conditionsReview"), ""),
+			},
+			knownTypes:      sets.New("Webhook"),
+			repeatableTypes: sets.New("Webhook"),
+		},
+		{
+			// Verifies the connectionType-linked check at the leaf surfaces
+			// through the parent: kubeConfigContextName cannot be set when
+			// connectionType != KubeConfigFile. This case pairs InClusterConfig
+			// with a non-empty KubeConfigContextName.
+			name:                         "conditionsReview kubeConfigContextName forbidden with connectionType=InClusterConfig",
+			conditionalAuthorizationGate: true,
+			checkErrorFields:             true,
+			configuration: api.AuthorizationConfiguration{
+				Authorizers: []api.AuthorizerConfiguration{
+					{
+						Type: "Webhook",
+						Name: "default",
+						Webhook: &api.WebhookConfiguration{
+							Timeout:                                  metav1.Duration{Duration: 5 * time.Second},
+							AuthorizedTTL:                            metav1.Duration{Duration: 5 * time.Minute},
+							UnauthorizedTTL:                          metav1.Duration{Duration: 30 * time.Second},
+							FailurePolicy:                            "NoOpinion",
+							SubjectAccessReviewVersion:               "v1",
+							MatchConditionSubjectAccessReviewVersion: "v1",
+							ConnectionInfo: api.WebhookConnectionInfo{
+								Type: "InClusterConfig",
+							},
+							ConditionsReview: &api.ConditionsReviewConfiguration{
+								KubeConfigContextName: "conditions-review",
+								Version:               "v1alpha1",
+							},
+						},
+					},
+				},
+			},
+			expectedErrList: field.ErrorList{
+				field.Forbidden(field.NewPath("authorizers").Index(0).Child("conditionsReview", "kubeConfigContextName"), ""),
+			},
+			knownTypes:      sets.New("Webhook"),
+			repeatableTypes: sets.New("Webhook"),
+		},
+		{
+			// Verifies that leaf-level failures under ConditionsReview surface
+			// through ValidateAuthorizationConfiguration, not just when the leaf
+			// function is called directly. Combines "unsupported version" with
+			// the connectionType-linked kubeConfigContextName check.
+			name:                         "conditionsReview leaf errors propagate through parent (forbidden kubeConfigContextName + unsupported version)",
+			conditionalAuthorizationGate: true,
+			checkErrorFields:             true,
+			configuration: api.AuthorizationConfiguration{
+				Authorizers: []api.AuthorizerConfiguration{
+					{
+						Type: "Webhook",
+						Name: "default",
+						Webhook: &api.WebhookConfiguration{
+							Timeout:                                  metav1.Duration{Duration: 5 * time.Second},
+							AuthorizedTTL:                            metav1.Duration{Duration: 5 * time.Minute},
+							UnauthorizedTTL:                          metav1.Duration{Duration: 30 * time.Second},
+							FailurePolicy:                            "NoOpinion",
+							SubjectAccessReviewVersion:               "v1",
+							MatchConditionSubjectAccessReviewVersion: "v1",
+							ConnectionInfo: api.WebhookConnectionInfo{
+								Type: "InClusterConfig",
+							},
+							ConditionsReview: &api.ConditionsReviewConfiguration{
+								KubeConfigContextName: "conditions-review",
+								Version:               "v99beta1",
+							},
+						},
+					},
+				},
+			},
+			expectedErrList: field.ErrorList{
+				field.Forbidden(field.NewPath("authorizers").Index(0).Child("conditionsReview", "kubeConfigContextName"), ""),
+				field.NotSupported(field.NewPath("authorizers").Index(0).Child("conditionsReview", "version"), "v99beta1", []string{"v1alpha1"}),
+			},
+			knownTypes:      sets.New("Webhook"),
+			repeatableTypes: sets.New("Webhook"),
+		},
+		{
+			// Conditions reviews are only supported together with SubjectAccessReview v1,
+			// as v1beta1 cannot express conditional decisions.
+			name:                         "conditionsReview can only be set for SAR v1",
+			conditionalAuthorizationGate: true,
+			checkErrorFields:             true,
+			configuration: api.AuthorizationConfiguration{
+				Authorizers: []api.AuthorizerConfiguration{
+					{
+						Type: "Webhook",
+						Name: "default",
+						Webhook: &api.WebhookConfiguration{
+							Timeout:                                  metav1.Duration{Duration: 5 * time.Second},
+							AuthorizedTTL:                            metav1.Duration{Duration: 5 * time.Minute},
+							UnauthorizedTTL:                          metav1.Duration{Duration: 30 * time.Second},
+							FailurePolicy:                            "NoOpinion",
+							SubjectAccessReviewVersion:               "v1beta1",
+							MatchConditionSubjectAccessReviewVersion: "v1",
+							ConnectionInfo: api.WebhookConnectionInfo{
+								Type: "InClusterConfig",
+							},
+							ConditionsReview: &api.ConditionsReviewConfiguration{
+								Version: "v1alpha1",
+							},
+						},
+					},
+				},
+			},
+			expectedErrList: field.ErrorList{
+				field.Forbidden(field.NewPath("authorizers").Index(0).Child("conditionsReview"), "may only be set when subjectAccessReviewVersion=v1"),
+			},
+			knownTypes:      sets.New("Webhook"),
+			repeatableTypes: sets.New("Webhook"),
+		},
+		{
+			// Verifies that a nil ConditionsReview yields no ConditionsReview
+			// errors even when the feature gate is off — the whole check is
+			// gated on `c.ConditionsReview != nil`, so
+			// legacy configs that never set the field must remain valid.
+			name:                         "conditionsReview absent, feature gate off, is valid",
+			conditionalAuthorizationGate: false,
+			configuration: api.AuthorizationConfiguration{
+				Authorizers: []api.AuthorizerConfiguration{
+					{
+						Type: "Webhook",
+						Name: "default",
+						Webhook: &api.WebhookConfiguration{
+							Timeout:                                  metav1.Duration{Duration: 5 * time.Second},
+							AuthorizedTTL:                            metav1.Duration{Duration: 5 * time.Minute},
+							UnauthorizedTTL:                          metav1.Duration{Duration: 30 * time.Second},
+							FailurePolicy:                            "NoOpinion",
+							SubjectAccessReviewVersion:               "v1",
+							MatchConditionSubjectAccessReviewVersion: "v1",
+							ConnectionInfo: api.WebhookConnectionInfo{
+								Type: "InClusterConfig",
+							},
+						},
+					},
+				},
+			},
+			expectedErrList: field.ErrorList{},
+			knownTypes:      sets.New("Webhook"),
+			repeatableTypes: sets.New("Webhook"),
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ConditionalAuthorization, test.conditionalAuthorizationGate)
 			errList := ValidateAuthorizationConfiguration(authorizationcel.NewDefaultCompiler(), nil, &test.configuration, test.knownTypes, test.repeatableTypes)
 			if len(errList) != len(test.expectedErrList) {
 				t.Errorf("expected %d errs, got %d, errors %v", len(test.expectedErrList), len(errList), errList)
@@ -2686,6 +2731,11 @@ func TestValidateAuthorizationConfiguration(t *testing.T) {
 							expected.BadValue,
 							errList[i].BadValue)
 					}
+					if test.checkErrorFields && expected.Field != errList[i].Field {
+						t.Errorf("expected err field %s, got %s",
+							expected.Field,
+							errList[i].Field)
+					}
 				}
 			}
 		})
@@ -2693,7 +2743,115 @@ func TestValidateAuthorizationConfiguration(t *testing.T) {
 	}
 }
 
-func TestValidateAndCompileMatchConditions(t *testing.T) {
+func TestValidateConditionsReviewConfiguration(t *testing.T) {
+	tests := []struct {
+		name           string
+		gateEnabled    bool
+		connectionType string
+		crc            *api.ConditionsReviewConfiguration
+		want           string
+	}{
+		{
+			name:           "valid with KubeConfigFile + kubeConfigContextName set",
+			gateEnabled:    true,
+			connectionType: api.AuthorizationWebhookConnectionInfoTypeKubeConfigFile,
+			crc: &api.ConditionsReviewConfiguration{
+				KubeConfigContextName: "conditions-review",
+				Version:               "v1alpha1",
+			},
+			want: "",
+		},
+		{
+			name:           "valid with KubeConfigFile and kubeConfigContextName omitted (defaults are allowed)",
+			gateEnabled:    true,
+			connectionType: api.AuthorizationWebhookConnectionInfoTypeKubeConfigFile,
+			crc: &api.ConditionsReviewConfiguration{
+				Version: "v1alpha1",
+			},
+			want: "",
+		},
+		{
+			name:           "valid with InClusterConfig and no kubeConfigContextName",
+			gateEnabled:    true,
+			connectionType: api.AuthorizationWebhookConnectionInfoTypeInCluster,
+			crc: &api.ConditionsReviewConfiguration{
+				Version: "v1alpha1",
+			},
+			want: "",
+		},
+		{
+			name:           "feature gate off is forbidden even for otherwise-valid config",
+			gateEnabled:    false,
+			connectionType: api.AuthorizationWebhookConnectionInfoTypeKubeConfigFile,
+			crc: &api.ConditionsReviewConfiguration{
+				KubeConfigContextName: "conditions-review",
+				Version:               "v1alpha1",
+			},
+			want: `webhook.conditionsReview: Forbidden: the ConditionalAuthorization feature gate must be on to use this field`,
+		},
+		{
+			name:           "kubeConfigContextName forbidden when connectionType=InClusterConfig",
+			gateEnabled:    true,
+			connectionType: api.AuthorizationWebhookConnectionInfoTypeInCluster,
+			crc: &api.ConditionsReviewConfiguration{
+				KubeConfigContextName: "conditions-review",
+				Version:               "v1alpha1",
+			},
+			want: `webhook.conditionsReview.kubeConfigContextName: Forbidden: may only be specified when webhook.connectionInfo.type=KubeConfigFile`,
+		},
+		{
+			name:           "kubeConfigContextName forbidden when connectionType is empty (unrecognized)",
+			gateEnabled:    true,
+			connectionType: "",
+			crc: &api.ConditionsReviewConfiguration{
+				KubeConfigContextName: "conditions-review",
+				Version:               "v1alpha1",
+			},
+			want: `webhook.conditionsReview.kubeConfigContextName: Forbidden: may only be specified when webhook.connectionInfo.type=KubeConfigFile`,
+		},
+		{
+			name:           "version required",
+			gateEnabled:    true,
+			connectionType: api.AuthorizationWebhookConnectionInfoTypeKubeConfigFile,
+			crc: &api.ConditionsReviewConfiguration{
+				KubeConfigContextName: "conditions-review",
+			},
+			want: `webhook.conditionsReview.version: Required value`,
+		},
+		{
+			name:           "version unsupported",
+			gateEnabled:    true,
+			connectionType: api.AuthorizationWebhookConnectionInfoTypeKubeConfigFile,
+			crc: &api.ConditionsReviewConfiguration{
+				KubeConfigContextName: "conditions-review",
+				Version:               "v2",
+			},
+			want: `webhook.conditionsReview.version: Unsupported value: "v2": supported values: "v1alpha1"`,
+		},
+		{
+			name:           "feature gate off + kubeConfigContextName forbidden + version unsupported: all three errors fire",
+			gateEnabled:    false,
+			connectionType: api.AuthorizationWebhookConnectionInfoTypeInCluster,
+			crc: &api.ConditionsReviewConfiguration{
+				KubeConfigContextName: "conditions-review",
+				Version:               "v99beta1",
+			},
+			want: `[webhook.conditionsReview: Forbidden: the ConditionalAuthorization feature gate must be on to use this field, webhook.conditionsReview.kubeConfigContextName: Forbidden: may only be specified when webhook.connectionInfo.type=KubeConfigFile, webhook.conditionsReview.version: Unsupported value: "v99beta1": supported values: "v1alpha1"]`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ConditionalAuthorization, tc.gateEnabled)
+			got := ValidateConditionsReviewConfiguration(field.NewPath("webhook", "conditionsReview"), field.NewPath("webhook"), tc.crc, tc.connectionType).ToAggregate()
+			if d := cmp.Diff(tc.want, errString(got)); d != "" {
+				t.Fatalf("ConditionsReviewConfiguration validation mismatch (-want +got):\n%s", d)
+			}
+		})
+	}
+}
+
+func TestNewWebhookMatcher(t *testing.T) {
 	testCases := []struct {
 		name            string
 		matchConditions []api.WebhookMatchCondition
@@ -2744,7 +2902,7 @@ func TestValidateAndCompileMatchConditions(t *testing.T) {
 					Expression: "test",
 				},
 			},
-			expectedErr: "matchConditions[0].expression: Invalid value: \"test\": compilation failed: ERROR: <input>:1:1: undeclared reference to 'test' (in container '')\n | test\n | ^",
+			expectedErr: "matchConditions[0].expression: Invalid value: \"test\": compilation failed: ERROR: <input>:1:1: undeclared reference to 'test'\n | test\n | ^",
 		},
 		{
 			name: "match conditions with bad return type",
@@ -2759,13 +2917,16 @@ func TestValidateAndCompileMatchConditions(t *testing.T) {
 
 	for _, tt := range testCases {
 		t.Run(tt.name, func(t *testing.T) {
-			celMatcher, errList := ValidateAndCompileMatchConditions(authorizationcel.NewDefaultCompiler(), tt.matchConditions)
-			if len(tt.expectedErr) == 0 && len(tt.matchConditions) > 0 && len(errList) == 0 && celMatcher == nil {
-				t.Errorf("celMatcher should not be nil when there are matchCondition and no error returned")
+			matcher, err := NewWebhookMatcher(authorizationcel.NewDefaultCompiler(), tt.matchConditions, "wh", authorizationcel.NoopMatcherMetrics{})
+			got := ""
+			if err != nil {
+				got = err.Error()
 			}
-			got := errList.ToAggregate()
-			if d := cmp.Diff(tt.expectedErr, errString(got)); d != "" {
-				t.Fatalf("ValidateAndCompileMatchConditions validation mismatch (-want +got):\n%s", d)
+			if d := cmp.Diff(tt.expectedErr, got); d != "" {
+				t.Fatalf("NewWebhookMatcher error mismatch (-want +got):\n%s", d)
+			}
+			if err == nil && (matcher == nil || matcher.AuthorizerName != "wh" || len(matcher.CompilationResults) != len(tt.matchConditions)) {
+				t.Errorf("unexpected matcher %+v", matcher)
 			}
 		})
 	}

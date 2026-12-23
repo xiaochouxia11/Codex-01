@@ -23,11 +23,18 @@ import (
 )
 
 const (
-	ListImages  = "ListImages"
-	ImageStatus = "ImageStatus"
-	PullImage   = "PullImage"
-	RemoveImage = "RemoveImage"
-	ImageFsInfo = "ImageFsInfo"
+	ListImages            = "ListImages"
+	ImageStatus           = "ImageStatus"
+	PullImage             = "PullImage"
+	RemoveImage           = "RemoveImage"
+	ImageFsInfo           = "ImageFsInfo"
+	PullSecurityProfile   = "PullSecurityProfile"
+	ListSecurityProfiles  = "ListSecurityProfiles"
+	RemoveSecurityProfile = "RemoveSecurityProfile"
+	// Streaming APIs
+	StreamImages = "StreamImages"
+	// Per-send injection point for streaming APIs, called before each stream.Send().
+	StreamImagesSend = "StreamImagesSend"
 )
 
 // ListImages lists existing images.
@@ -75,6 +82,44 @@ func (p *RemoteRuntime) PullImage(ctx context.Context, req *kubeapi.PullImageReq
 	}, nil
 }
 
+// PullSecurityProfile pulls a security profile with authentication config.
+func (p *RemoteRuntime) PullSecurityProfile(ctx context.Context, req *kubeapi.PullSecurityProfileRequest) (*kubeapi.PullSecurityProfileResponse, error) {
+	if err := p.runInjectors(PullSecurityProfile); err != nil {
+		return nil, err
+	}
+
+	return p.imageService.PullSecurityProfile(ctx, req.Image, req.Auth, req.SandboxConfig, req.ProfileKind)
+}
+
+// ListSecurityProfiles lists the pulled security profiles.
+func (p *RemoteRuntime) ListSecurityProfiles(ctx context.Context, req *kubeapi.ListSecurityProfilesRequest) (*kubeapi.ListSecurityProfilesResponse, error) {
+	if err := p.runInjectors(ListSecurityProfiles); err != nil {
+		return nil, err
+	}
+
+	profiles, err := p.imageService.ListSecurityProfiles(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return &kubeapi.ListSecurityProfilesResponse{
+		Profiles: profiles,
+	}, nil
+}
+
+// RemoveSecurityProfile removes a pulled security profile.
+func (p *RemoteRuntime) RemoveSecurityProfile(ctx context.Context, req *kubeapi.RemoveSecurityProfileRequest) (*kubeapi.RemoveSecurityProfileResponse, error) {
+	if err := p.runInjectors(RemoveSecurityProfile); err != nil {
+		return nil, err
+	}
+
+	if err := p.imageService.RemoveSecurityProfile(ctx, req.Digest); err != nil {
+		return nil, err
+	}
+
+	return &kubeapi.RemoveSecurityProfileResponse{}, nil
+}
+
 // RemoveImage removes the image.
 // This call is idempotent, and must not return an error if the image has
 // already been removed.
@@ -101,4 +146,25 @@ func (p *RemoteRuntime) ImageFsInfo(ctx context.Context, req *kubeapi.ImageFsInf
 		return nil, err
 	}
 	return resp, nil
+}
+
+// StreamImages returns a stream of images.
+func (p *RemoteRuntime) StreamImages(req *kubeapi.StreamImagesRequest, stream kubeapi.ImageService_StreamImagesServer) error {
+	if err := p.runInjectors(StreamImages); err != nil {
+		return err
+	}
+
+	images, err := p.imageService.ListImages(stream.Context(), req.Filter)
+	if err != nil {
+		return err
+	}
+	for _, image := range images {
+		if err := p.runInjectors(StreamImagesSend); err != nil {
+			return err
+		}
+		if err := stream.Send(&kubeapi.StreamImagesResponse{Images: []*kubeapi.Image{image}}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -31,10 +31,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	_ "k8s.io/ktesting/format" // activate YAML object dumps
 	"k8s.io/kubernetes/test/e2e/framework"
 	"k8s.io/kubernetes/test/e2e/framework/internal/output"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
-	_ "k8s.io/kubernetes/test/utils/format" // activate YAML object dumps
 )
 
 // The line number of the following code is checked in TestFailureOutput below.
@@ -160,6 +160,7 @@ The function passed to Eventually returned the following error:
                     ResourceVersion: "",
                     Continue: "",
                     RemainingItemCount: nil,
+                    ShardInfo: nil,
                 },
                 Status: "Failure",
                 Message: "pods \"no-such-pod\" not found",
@@ -191,6 +192,7 @@ The function passed to Eventually returned the following error:
                     ResourceVersion: "",
                     Continue: "",
                     RemainingItemCount: nil,
+                    ShardInfo: nil,
                 },
                 Status: "Failure",
                 Message: "pods \"no-such-pod\" not found",
@@ -222,6 +224,7 @@ The function passed to Eventually returned the following error:
                     ResourceVersion: "",
                     Continue: "",
                     RemainingItemCount: nil,
+                    ShardInfo: nil,
                 },
                 Status: "Failure",
                 Message: "pods \"no-such-pod\" not found",
@@ -248,6 +251,7 @@ The function passed to Eventually returned the following error:
                     ResourceVersion: "",
                     Continue: "",
                     RemainingItemCount: nil,
+                    ShardInfo: nil,
                 },
                 Status: "Failure",
                 Message: "pods \"no-such-pod\" not found",
@@ -279,6 +283,7 @@ The function passed to Eventually returned the following error:
                     ResourceVersion: "",
                     Continue: "",
                     RemainingItemCount: nil,
+                    ShardInfo: nil,
                 },
                 Status: "Failure",
                 Message: "pods \"no-such-pod\" not found",
@@ -305,6 +310,7 @@ The function passed to Eventually returned the following error:
                     ResourceVersion: "",
                     Continue: "",
                     RemainingItemCount: nil,
+                    ShardInfo: nil,
                 },
                 Status: "Failure",
                 Message: "pods \"no-such-pod\" not found",

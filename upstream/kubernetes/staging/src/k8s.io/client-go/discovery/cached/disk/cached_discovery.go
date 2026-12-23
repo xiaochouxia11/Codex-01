@@ -66,13 +66,16 @@ type CachedDiscoveryClient struct {
 }
 
 var (
+	//nolint:staticcheck // Intentionally using the old interface here.
 	_ discovery.CachedDiscoveryInterface            = &CachedDiscoveryClient{}
 	_ discovery.CachedDiscoveryInterfaceWithContext = &CachedDiscoveryClient{}
 )
 
 // ServerResourcesForGroupVersion returns the supported resources for a group and version.
 //
-// Deprecated: use ServerResourcesForGroupVersionWithContext instead.
+// ServerResourcesForGroupVersionWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerResourcesForGroupVersionWithContext instead.
 func (d *CachedDiscoveryClient) ServerResourcesForGroupVersion(groupVersion string) (*metav1.APIResourceList, error) {
 	return d.ServerResourcesForGroupVersionWithContext(context.Background(), groupVersion)
 }
@@ -109,7 +112,9 @@ func (d *CachedDiscoveryClient) ServerResourcesForGroupVersionWithContext(ctx co
 
 // ServerGroupsAndResources returns the supported groups and resources for all groups and versions.
 //
-// Deprecated: use ServerGroupsAndResourcesWithContext instead.
+// ServerGroupsAndResourcesWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerGroupsAndResourcesWithContext instead.
 func (d *CachedDiscoveryClient) ServerGroupsAndResources() ([]*metav1.APIGroup, []*metav1.APIResourceList, error) {
 	return d.ServerGroupsAndResourcesWithContext(context.Background())
 }
@@ -122,7 +127,9 @@ func (d *CachedDiscoveryClient) ServerGroupsAndResourcesWithContext(ctx context.
 // ServerGroups returns the supported groups, with information like supported versions and the
 // preferred version.
 //
-// Deprecated: use ServerGroupsWithContext instead.
+// ServerGroupsWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerGroupsWithContext instead.
 func (d *CachedDiscoveryClient) ServerGroups() (*metav1.APIGroupList, error) {
 	return d.ServerGroupsWithContext(context.Background())
 }
@@ -246,7 +253,9 @@ func (d *CachedDiscoveryClient) RESTClient() restclient.Interface {
 // ServerPreferredResources returns the supported resources with the version preferred by the
 // server.
 //
-// Deprecated: use ServerPreferredResourcesWithContext instead.
+// ServerPreferredResourcesWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerPreferredResourcesWithContext instead.
 func (d *CachedDiscoveryClient) ServerPreferredResources() ([]*metav1.APIResourceList, error) {
 	return d.ServerPreferredResourcesWithContext(context.Background())
 }
@@ -260,7 +269,9 @@ func (d *CachedDiscoveryClient) ServerPreferredResourcesWithContext(ctx context.
 // ServerPreferredNamespacedResources returns the supported namespaced resources with the
 // version preferred by the server.
 //
-// Deprecated: use ServerPreferredNamespacedResourcesWithContext instead.
+// ServerPreferredNamespacedResourcesWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerPreferredNamespacedResourcesWithContext instead.
 func (d *CachedDiscoveryClient) ServerPreferredNamespacedResources() ([]*metav1.APIResourceList, error) {
 	return d.ServerPreferredNamespacedResourcesWithContext(context.Background())
 }
@@ -273,7 +284,9 @@ func (d *CachedDiscoveryClient) ServerPreferredNamespacedResourcesWithContext(ct
 
 // ServerVersion retrieves and parses the server's version (git version).
 //
-// Deprecated: use ServerVersionWithContext instead.
+// ServerVersionWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ServerVersionWithContext instead.
 func (d *CachedDiscoveryClient) ServerVersion() (*version.Info, error) {
 	return d.ServerVersionWithContext(context.Background())
 }
@@ -285,7 +298,9 @@ func (d *CachedDiscoveryClient) ServerVersionWithContext(ctx context.Context) (*
 
 // OpenAPISchema retrieves and parses the swagger API schema the server supports.
 //
-// Deprecated: use OpenAPISchemaWithContext instead.
+// OpenAPISchemaWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use OpenAPISchemaWithContext instead.
 func (d *CachedDiscoveryClient) OpenAPISchema() (*openapi_v2.Document, error) {
 	return d.OpenAPISchemaWithContext(context.Background())
 }
@@ -322,7 +337,9 @@ func (d *CachedDiscoveryClient) openAPIV3(ctx context.Context) *cachedopenapi.Cl
 // Fresh is supposed to tell the caller whether or not to retry if the cache
 // fails to find something (false = retry, true = no need to retry).
 //
-// Deprecated: use FreshWithContext instead.
+// FreshWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use FreshWithContext instead.
 func (d *CachedDiscoveryClient) Fresh() bool {
 	return d.FreshWithContext(context.Background())
 }
@@ -338,7 +355,9 @@ func (d *CachedDiscoveryClient) FreshWithContext(ctx context.Context) bool {
 
 // Invalidate enforces that no cached data is used in the future that is older than the current time.
 //
-// Deprecated: use InvalidateWithContext instead.
+// InvalidateWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use InvalidateWithContext instead.
 func (d *CachedDiscoveryClient) Invalidate() {
 	d.InvalidateWithContext(context.Background())
 }
@@ -354,6 +373,7 @@ func (d *CachedDiscoveryClient) InvalidateWithContext(ctx context.Context) {
 	d.openapiClient = nil
 	ad, ok := d.delegate.(discovery.CachedDiscoveryInterfaceWithContext)
 	if !ok {
+		//nolint:staticcheck // Intentionally using the old interface here.
 		if ad2, ok2 := d.delegate.(discovery.CachedDiscoveryInterface); ok2 {
 			ad = discovery.ToCachedDiscoveryInterfaceWithContext(ad2)
 			ok = true

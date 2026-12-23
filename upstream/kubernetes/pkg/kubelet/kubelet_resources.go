@@ -17,13 +17,13 @@ limitations under the License.
 package kubelet
 
 import (
+	"context"
 	"fmt"
 
 	"k8s.io/klog/v2"
 
 	corev1 "k8s.io/api/core/v1"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	resourcehelper "k8s.io/component-helpers/resource"
 	"k8s.io/kubernetes/pkg/api/v1/resource"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 )
@@ -35,24 +35,22 @@ import (
 // If a container has no limits specified, it defaults to the pod-level resources.
 // If neither container-level nor pod-level resources limits are specified, it defaults
 // to the node's allocatable resources.
-func (kl *Kubelet) defaultPodLimitsForDownwardAPI(pod *corev1.Pod, container *corev1.Container) (*corev1.Pod, *corev1.Container, error) {
+func (kl *Kubelet) defaultPodLimitsForDownwardAPI(ctx context.Context, pod *corev1.Pod, container *corev1.Container) (*corev1.Pod, *corev1.Container, error) {
+	logger := klog.FromContext(ctx)
+
 	if pod == nil {
 		return nil, nil, fmt.Errorf("invalid input, pod cannot be nil")
 	}
 
-	node, err := kl.getNodeAnyWay()
+	node, err := kl.getNodeAnyWay(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to find node object, expected a node")
 	}
 	allocatable := node.Status.Allocatable
-	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources) && resourcehelper.IsPodLevelLimitsSet(pod) {
+	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources) && pod.Spec.Resources != nil {
 		allocatable = allocatable.DeepCopy()
 		// Resources supported by the Downward API
 		for _, resource := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage} {
-			// Skip resources not supported by Pod Level Resources
-			if !resourcehelper.IsSupportedPodLevelResource(resource) {
-				continue
-			}
 			if val, exists := pod.Spec.Resources.Limits[resource]; exists && !val.IsZero() {
 				if _, exists := allocatable[resource]; exists {
 					allocatable[resource] = val.DeepCopy()
@@ -61,7 +59,7 @@ func (kl *Kubelet) defaultPodLimitsForDownwardAPI(pod *corev1.Pod, container *co
 		}
 	}
 
-	klog.InfoS("Allocatable", "allocatable", allocatable)
+	logger.Info("Allocatable", "allocatable", allocatable)
 	outputPod := pod.DeepCopy()
 	for idx := range outputPod.Spec.Containers {
 		resource.MergeContainerResourceLimits(&outputPod.Spec.Containers[idx], allocatable)

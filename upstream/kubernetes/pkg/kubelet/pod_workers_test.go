@@ -21,11 +21,13 @@ import (
 	"errors"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	v1 "k8s.io/api/core/v1"
@@ -34,10 +36,14 @@ import (
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/component-base/metrics/legacyregistry"
+	"k8s.io/component-base/metrics/testutil"
+	"k8s.io/klog/v2"
+	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/kubelet/allocation"
-	"k8s.io/kubernetes/pkg/kubelet/cm"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	containertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
+	"k8s.io/kubernetes/pkg/kubelet/metrics"
 	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
 	"k8s.io/kubernetes/pkg/kubelet/util/queue"
 	"k8s.io/utils/clock"
@@ -49,7 +55,7 @@ import (
 type fakePodWorkers struct {
 	lock      sync.Mutex
 	syncPodFn syncPodFnType
-	cache     kubecontainer.Cache
+	cache     kubecontainer.ROCache
 	t         TestingInterface
 
 	triggeredDeletion []types.UID
@@ -66,7 +72,7 @@ type fakePodWorkers struct {
 	terminatingStaticPods map[string]bool
 }
 
-func (f *fakePodWorkers) UpdatePod(options UpdatePodOptions) {
+func (f *fakePodWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions) {
 	f.lock.Lock()
 	defer f.lock.Unlock()
 	var uid types.UID
@@ -78,7 +84,7 @@ func (f *fakePodWorkers) UpdatePod(options UpdatePodOptions) {
 	default:
 		return
 	}
-	status, err := f.cache.Get(uid)
+	status, err := f.cache.Get(ctx, uid)
 	if err != nil {
 		f.t.Errorf("Unexpected error: %v", err)
 	}
@@ -86,7 +92,7 @@ func (f *fakePodWorkers) UpdatePod(options UpdatePodOptions) {
 	case kubetypes.SyncPodKill:
 		f.triggeredDeletion = append(f.triggeredDeletion, uid)
 	default:
-		isTerminal, err := f.syncPodFn(context.Background(), options.UpdateType, options.Pod, options.MirrorPod, status)
+		isTerminal, _, err := f.syncPodFn(ctx, options.UpdateType, options.Pod, options.MirrorPod, status, options.AllocatedGeneration)
 		if err != nil {
 			f.t.Errorf("Unexpected error: %v", err)
 		}
@@ -96,7 +102,7 @@ func (f *fakePodWorkers) UpdatePod(options UpdatePodOptions) {
 	}
 }
 
-func (f *fakePodWorkers) SyncKnownPods(desiredPods []*v1.Pod) map[types.UID]PodWorkerSync {
+func (f *fakePodWorkers) SyncKnownPods(_ klog.Logger, desiredPods []*v1.Pod) map[types.UID]PodWorkerSync {
 	return map[types.UID]PodWorkerSync{}
 }
 
@@ -261,11 +267,11 @@ type timeIncrementingWorkers struct {
 // UpdatePod increments the clock after UpdatePod is called, but before the workers
 // are invoked, and then drains all workers before returning. The provided functions
 // are invoked while holding the lock to prevent workers from receiving updates.
-func (w *timeIncrementingWorkers) UpdatePod(options UpdatePodOptions, afterFns ...func()) {
+func (w *timeIncrementingWorkers) UpdatePod(ctx context.Context, options UpdatePodOptions, afterFns ...func()) {
 	func() {
 		w.lock.Lock()
 		defer w.lock.Unlock()
-		w.w.UpdatePod(options)
+		w.w.UpdatePod(ctx, options)
 		w.w.clock.(*clocktesting.FakePassiveClock).SetTime(w.w.clock.Now().Add(time.Second))
 		for _, fn := range afterFns {
 			fn()
@@ -276,11 +282,11 @@ func (w *timeIncrementingWorkers) UpdatePod(options UpdatePodOptions, afterFns .
 
 // SyncKnownPods increments the clock after SyncKnownPods is called, but before the workers
 // are invoked, and then drains all workers before returning.
-func (w *timeIncrementingWorkers) SyncKnownPods(desiredPods []*v1.Pod) (knownPods map[types.UID]PodWorkerSync) {
+func (w *timeIncrementingWorkers) SyncKnownPods(logger klog.Logger, desiredPods []*v1.Pod) (knownPods map[types.UID]PodWorkerSync) {
 	func() {
 		w.lock.Lock()
 		defer w.lock.Unlock()
-		knownPods = w.w.SyncKnownPods(desiredPods)
+		knownPods = w.w.SyncKnownPods(logger, desiredPods)
 		w.w.clock.(*clocktesting.FakePassiveClock).SetTime(w.w.clock.Now().Add(time.Second))
 	}()
 	w.drainUnpausedWorkers()
@@ -369,8 +375,8 @@ func (w *timeIncrementingWorkers) tick() {
 // createTimeIncrementingPodWorkers will guarantee that each call to UpdatePod and each worker goroutine invocation advances the clock by one second,
 // although multiple workers will advance the clock in an unpredictable order. Use to observe
 // successive internal updates to each update pod state when only a single pod is being updated.
-func createTimeIncrementingPodWorkers() (*timeIncrementingWorkers, map[types.UID][]syncPodRecord) {
-	nested, runtime, processed := createPodWorkers()
+func createTimeIncrementingPodWorkers(logger klog.Logger) (*timeIncrementingWorkers, map[types.UID][]syncPodRecord) {
+	nested, runtime, processed := createPodWorkers(logger)
 	w := &timeIncrementingWorkers{
 		w:       nested,
 		runtime: runtime,
@@ -392,7 +398,11 @@ func createTimeIncrementingPodWorkers() (*timeIncrementingWorkers, map[types.UID
 	return w, processed
 }
 
-func createPodWorkers() (*podWorkers, *containertest.FakeRuntime, map[types.UID][]syncPodRecord) {
+func createPodWorkers(logger klog.Logger) (*podWorkers, *containertest.FakeRuntime, map[types.UID][]syncPodRecord) {
+	return createPodWorkersWithLogger(logger)
+}
+
+func createPodWorkersWithLogger(logger klog.Logger) (*podWorkers, *containertest.FakeRuntime, map[types.UID][]syncPodRecord) {
 	lock := sync.Mutex{}
 	processed := make(map[types.UID][]syncPodRecord)
 	fakeRecorder := &record.FakeRecorder{}
@@ -402,7 +412,7 @@ func createPodWorkers() (*podWorkers, *containertest.FakeRuntime, map[types.UID]
 	clock := clocktesting.NewFakePassiveClock(time.Unix(1, 0))
 	w := newPodWorkers(
 		&podSyncerFuncs{
-			syncPod: func(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus) (bool, error) {
+			syncPod: func(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus, _ int64) (bool, func(), error) {
 				func() {
 					lock.Lock()
 					defer lock.Unlock()
@@ -412,7 +422,7 @@ func createPodWorkers() (*podWorkers, *containertest.FakeRuntime, map[types.UID]
 						updateType: updateType,
 					})
 				}()
-				return false, nil
+				return false, nil, nil
 			},
 			syncTerminatingPod: func(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus, gracePeriod *int64, podStatusFn func(*v1.PodStatus)) error {
 				func() {
@@ -455,7 +465,8 @@ func createPodWorkers() (*podWorkers, *containertest.FakeRuntime, map[types.UID]
 		time.Second,
 		time.Millisecond,
 		fakeCache,
-		allocation.NewInMemoryManager(cm.NodeConfig{}, nil, nil, nil, nil, nil, nil, nil),
+		allocation.NewInMemoryManager(logger, nil, nil, nil, nil),
+		nil,
 	)
 	workers := w.(*podWorkers)
 	workers.clock = clock
@@ -524,12 +535,13 @@ func drainAllWorkers(podWorkers *podWorkers) {
 }
 
 func TestUpdatePodParallel(t *testing.T) {
-	podWorkers, _, processed := createPodWorkers()
+	logger, tCtx := ktesting.NewTestContext(t)
+	podWorkers, _, processed := createPodWorkers(logger)
 
 	numPods := 20
 	for i := 0; i < numPods; i++ {
 		for j := i; j < numPods; j++ {
-			podWorkers.UpdatePod(UpdatePodOptions{
+			podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 				Pod:        newNamedPod(strconv.Itoa(j), "ns", strconv.Itoa(i), false),
 				UpdateType: kubetypes.SyncPodCreate,
 			})
@@ -558,8 +570,8 @@ func TestUpdatePodParallel(t *testing.T) {
 
 func TestUpdatePod(t *testing.T) {
 	one := int64(1)
-	hasContext := func(status *podSyncStatus) *podSyncStatus {
-		status.ctx, status.cancelFn = context.Background(), func() {}
+	hasCancelFn := func(status *podSyncStatus) *podSyncStatus {
+		status.cancelFn = func() {}
 		return status
 	}
 	withLabel := func(pod *v1.Pod, label, value string) *v1.Pod {
@@ -581,16 +593,22 @@ func TestUpdatePod(t *testing.T) {
 		t.Helper()
 		// handle special non-comparable fields
 		if status != nil {
-			if e, a := expected.ctx != nil, status.ctx != nil; e != a {
-				t.Errorf("expected context %t, has context %t", e, a)
-			} else {
-				expected.ctx, status.ctx = nil, nil
+			clearLogger := func(opts *UpdatePodOptions) {
+				if opts == nil {
+					return
+				}
 			}
+			clearLogger(expected.pendingUpdate)
+			clearLogger(expected.activeUpdate)
+			clearLogger(status.pendingUpdate)
+			clearLogger(status.activeUpdate)
+
 			if e, a := expected.cancelFn != nil, status.cancelFn != nil; e != a {
 				t.Errorf("expected cancelFn %t, has cancelFn %t", e, a)
 			} else {
 				expected.cancelFn, status.cancelFn = nil, nil
 			}
+			expected.ctx, status.ctx = nil, nil
 		}
 		if e, a := expected, status; !reflect.DeepEqual(e, a) {
 			t.Fatalf("unexpected status: %s", cmp.Diff(e, a, cmp.AllowUnexported(podSyncStatus{})))
@@ -600,7 +618,7 @@ func TestUpdatePod(t *testing.T) {
 		name          string
 		update        UpdatePodOptions
 		runtimeStatus *kubecontainer.PodStatus
-		prepare       func(t *testing.T, w *timeIncrementingWorkers) (afterUpdateFn func())
+		prepare       func(t *testing.T, tCtx context.Context, w *timeIncrementingWorkers) (afterUpdateFn func())
 
 		expect                *podSyncStatus
 		expectBeforeWorker    *podSyncStatus
@@ -612,7 +630,7 @@ func TestUpdatePod(t *testing.T) {
 				UpdateType: kubetypes.SyncPodCreate,
 				Pod:        newNamedPod("1", "ns", "running-pod", false),
 			},
-			expect: hasContext(&podSyncStatus{
+			expect: hasCancelFn(&podSyncStatus{
 				fullname:  "running-pod_ns",
 				syncedAt:  time.Unix(1, 0),
 				startedAt: time.Unix(3, 0),
@@ -627,19 +645,19 @@ func TestUpdatePod(t *testing.T) {
 				UpdateType: kubetypes.SyncPodCreate,
 				Pod:        withLabel(newNamedPod("1", "ns", "running-pod", false), "updated", "value"),
 			},
-			prepare: func(t *testing.T, w *timeIncrementingWorkers) func() {
-				w.UpdatePod(UpdatePodOptions{
+			prepare: func(t *testing.T, tCtx context.Context, w *timeIncrementingWorkers) func() {
+				w.UpdatePod(tCtx, UpdatePodOptions{
 					UpdateType: kubetypes.SyncPodCreate,
 					Pod:        newNamedPod("1", "ns", "running-pod", false),
 				})
 				w.PauseWorkers("1")
-				w.UpdatePod(UpdatePodOptions{
+				w.UpdatePod(tCtx, UpdatePodOptions{
 					UpdateType: kubetypes.SyncPodKill,
 					Pod:        newNamedPod("1", "ns", "running-pod", false),
 				})
 				return func() { w.ReleaseWorkersUnderLock("1") }
 			},
-			expect: hasContext(&podSyncStatus{
+			expect: hasCancelFn(&podSyncStatus{
 				fullname:           "running-pod_ns",
 				syncedAt:           time.Unix(1, 0),
 				startedAt:          time.Unix(3, 0),
@@ -663,7 +681,7 @@ func TestUpdatePod(t *testing.T) {
 				Pod:        newNamedPod("1", "ns", "running-pod", false),
 				RunningPod: &kubecontainer.Pod{ID: "1", Name: "orphaned-pod", Namespace: "ns"},
 			},
-			expect: hasContext(&podSyncStatus{
+			expect: hasCancelFn(&podSyncStatus{
 				fullname:  "running-pod_ns",
 				syncedAt:  time.Unix(1, 0),
 				startedAt: time.Unix(3, 0),
@@ -678,14 +696,14 @@ func TestUpdatePod(t *testing.T) {
 				UpdateType: kubetypes.SyncPodUpdate,
 				Pod:        withDeletionTimestamp(newNamedPod("1", "ns", "running-pod", false), time.Unix(1, 0), intp(15)),
 			},
-			prepare: func(t *testing.T, w *timeIncrementingWorkers) func() {
-				w.UpdatePod(UpdatePodOptions{
+			prepare: func(t *testing.T, tCtx context.Context, w *timeIncrementingWorkers) func() {
+				w.UpdatePod(tCtx, UpdatePodOptions{
 					UpdateType: kubetypes.SyncPodCreate,
 					Pod:        newNamedPod("1", "ns", "running-pod", false),
 				})
 				return nil
 			},
-			expect: hasContext(&podSyncStatus{
+			expect: hasCancelFn(&podSyncStatus{
 				fullname:           "running-pod_ns",
 				syncedAt:           time.Unix(1, 0),
 				startedAt:          time.Unix(3, 0),
@@ -709,14 +727,14 @@ func TestUpdatePod(t *testing.T) {
 				Pod:            newNamedPod("1", "ns", "running-pod", false),
 				KillPodOptions: &KillPodOptions{Evict: true},
 			},
-			prepare: func(t *testing.T, w *timeIncrementingWorkers) func() {
-				w.UpdatePod(UpdatePodOptions{
+			prepare: func(t *testing.T, tCtx context.Context, w *timeIncrementingWorkers) func() {
+				w.UpdatePod(tCtx, UpdatePodOptions{
 					UpdateType: kubetypes.SyncPodCreate,
 					Pod:        newNamedPod("1", "ns", "running-pod", false),
 				})
 				return nil
 			},
-			expect: hasContext(&podSyncStatus{
+			expect: hasCancelFn(&podSyncStatus{
 				fullname:           "running-pod_ns",
 				syncedAt:           time.Unix(1, 0),
 				startedAt:          time.Unix(3, 0),
@@ -742,7 +760,7 @@ func TestUpdatePod(t *testing.T) {
 				UpdateType: kubetypes.SyncPodCreate,
 				Pod:        newPodWithPhase("1", "done-pod", v1.PodSucceeded),
 			},
-			expect: hasContext(&podSyncStatus{
+			expect: hasCancelFn(&podSyncStatus{
 				fullname:      "done-pod_ns",
 				syncedAt:      time.Unix(1, 0),
 				terminatingAt: time.Unix(1, 0),
@@ -778,7 +796,7 @@ func TestUpdatePod(t *testing.T) {
 				startedTerminating: true,
 				working:            true,
 			},
-			expect: hasContext(&podSyncStatus{
+			expect: hasCancelFn(&podSyncStatus{
 				fullname:           "done-pod_ns",
 				syncedAt:           time.Unix(1, 0),
 				terminatingAt:      time.Unix(1, 0),
@@ -843,7 +861,8 @@ func TestUpdatePod(t *testing.T) {
 
 			var fns []func()
 
-			podWorkers, _ := createTimeIncrementingPodWorkers()
+			logger, tCtx := ktesting.NewTestContext(t)
+			podWorkers, _ := createTimeIncrementingPodWorkers(logger)
 
 			if tc.expectBeforeWorker != nil {
 				fns = append(fns, func() {
@@ -852,7 +871,7 @@ func TestUpdatePod(t *testing.T) {
 			}
 
 			if tc.prepare != nil {
-				if fn := tc.prepare(t, podWorkers); fn != nil {
+				if fn := tc.prepare(t, tCtx, podWorkers); fn != nil {
 					fns = append(fns, fn)
 				}
 			}
@@ -871,7 +890,7 @@ func TestUpdatePod(t *testing.T) {
 				podWorkers.runtime.Err = nil
 			})
 
-			podWorkers.UpdatePod(tc.update, fns...)
+			podWorkers.UpdatePod(tCtx, tc.update, fns...)
 
 			if podWorkers.w.IsPodKnownTerminated(uid) != tc.expectKnownTerminated {
 				t.Errorf("podWorker.IsPodKnownTerminated expected to be %t", tc.expectKnownTerminated)
@@ -997,7 +1016,8 @@ func TestCompleteWork_Enqueue(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			podWorkers, _, _ := createPodWorkers()
+			logger, _ := ktesting.NewTestContext(t)
+			podWorkers, _, _ := createPodWorkers(logger)
 			podWorkers.clock = clock
 			fakeQueue := podWorkers.workQueue.(*fakeQueue)
 			podUID := types.UID("12345")
@@ -1005,7 +1025,7 @@ func TestCompleteWork_Enqueue(t *testing.T) {
 			podWorkers.resyncInterval = resyncInterval
 			podWorkers.backOffPeriod = defaultBackoff
 			podWorkers.podSyncStatuses[podUID] = &podSyncStatus{}
-			podWorkers.completeWork(podUID, tc.phaseTransition, tc.syncErr)
+			podWorkers.completeWork(logger, podUID, tc.phaseTransition, tc.syncErr)
 
 			if fakeQueue.Empty() {
 				t.Fatalf("work queue should not be empty")
@@ -1031,13 +1051,14 @@ func TestCompleteWork_PendingUpdate(t *testing.T) {
 	podUID := types.UID("pod-with-pending-update-check")
 
 	t.Run("with nil pendingUpdate, clears working status", func(t *testing.T) {
+		logger, _ := ktesting.NewTestContext(t)
 		p := &podWorkers{
 			podSyncStatuses: make(map[types.UID]*podSyncStatus),
 			workQueue:       &fakeQueue{},
 		}
 		p.podSyncStatuses[podUID] = &podSyncStatus{working: true, pendingUpdate: nil}
 
-		p.completeWork(podUID, false, nil)
+		p.completeWork(logger, podUID, false, nil)
 
 		p.podLock.Lock()
 		defer p.podLock.Unlock()
@@ -1047,6 +1068,7 @@ func TestCompleteWork_PendingUpdate(t *testing.T) {
 	})
 
 	t.Run("with non-nil pendingUpdate, queues an update signal", func(t *testing.T) {
+		logger, _ := ktesting.NewTestContext(t)
 		p := &podWorkers{
 			podSyncStatuses: make(map[types.UID]*podSyncStatus),
 			podUpdates:      make(map[types.UID]chan struct{}),
@@ -1059,7 +1081,7 @@ func TestCompleteWork_PendingUpdate(t *testing.T) {
 		}
 		p.podSyncStatuses[podUID] = &podSyncStatus{working: true, pendingUpdate: dummyUpdate}
 
-		p.completeWork(podUID, false, nil)
+		p.completeWork(logger, podUID, false, nil)
 
 		select {
 		case <-p.podUpdates[podUID]:
@@ -1071,10 +1093,11 @@ func TestCompleteWork_PendingUpdate(t *testing.T) {
 }
 
 func TestUpdatePodForRuntimePod(t *testing.T) {
-	podWorkers, _, processed := createPodWorkers()
+	logger, tCtx := ktesting.NewTestContext(t)
+	podWorkers, _, processed := createPodWorkers(logger)
 
 	// ignores running pod of wrong sync type
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		UpdateType: kubetypes.SyncPodCreate,
 		RunningPod: &kubecontainer.Pod{ID: "1", Name: "1", Namespace: "test"},
 	})
@@ -1084,7 +1107,7 @@ func TestUpdatePodForRuntimePod(t *testing.T) {
 	}
 
 	// creates synthetic pod
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		UpdateType: kubetypes.SyncPodKill,
 		RunningPod: &kubecontainer.Pod{ID: "1", Name: "1", Namespace: "test"},
 	})
@@ -1102,7 +1125,8 @@ func TestUpdatePodForRuntimePod(t *testing.T) {
 }
 
 func TestUpdatePodForTerminatedRuntimePod(t *testing.T) {
-	podWorkers, _, processed := createPodWorkers()
+	logger, tCtx := ktesting.NewTestContext(t)
+	podWorkers, _, processed := createPodWorkers(logger)
 
 	now := time.Now()
 	podWorkers.podSyncStatuses[types.UID("1")] = &podSyncStatus{
@@ -1113,7 +1137,7 @@ func TestUpdatePodForTerminatedRuntimePod(t *testing.T) {
 	}
 
 	// creates synthetic pod
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		UpdateType: kubetypes.SyncPodKill,
 		RunningPod: &kubecontainer.Pod{ID: "1", Name: "1", Namespace: "test"},
 	})
@@ -1128,19 +1152,20 @@ func TestUpdatePodForTerminatedRuntimePod(t *testing.T) {
 }
 
 func TestUpdatePodDoesNotForgetSyncPodKill(t *testing.T) {
-	podWorkers, _, processed := createPodWorkers()
+	logger, tCtx := ktesting.NewTestContext(t)
+	podWorkers, _, processed := createPodWorkers(logger)
 	numPods := 20
 	for i := 0; i < numPods; i++ {
 		pod := newNamedPod(strconv.Itoa(i), "ns", strconv.Itoa(i), false)
-		podWorkers.UpdatePod(UpdatePodOptions{
+		podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 			Pod:        pod,
 			UpdateType: kubetypes.SyncPodCreate,
 		})
-		podWorkers.UpdatePod(UpdatePodOptions{
+		podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 			Pod:        pod,
 			UpdateType: kubetypes.SyncPodKill,
 		})
-		podWorkers.UpdatePod(UpdatePodOptions{
+		podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 			Pod:        pod,
 			UpdateType: kubetypes.SyncPodUpdate,
 		})
@@ -1186,17 +1211,17 @@ type terminalPhaseSync struct {
 	terminal sets.Set[string]
 }
 
-func (s *terminalPhaseSync) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType, pod *v1.Pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus) (bool, error) {
-	isTerminal, err := s.fn(ctx, updateType, pod, mirrorPod, podStatus)
+func (s *terminalPhaseSync) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType, pod *v1.Pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus, _ int64) (bool, func(), error) {
+	isTerminal, _, err := s.fn(ctx, updateType, pod, mirrorPod, podStatus, 0)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if !isTerminal {
 		s.lock.Lock()
 		defer s.lock.Unlock()
 		isTerminal = s.terminal.Has(string(pod.UID))
 	}
-	return isTerminal, nil
+	return isTerminal, nil, nil
 }
 
 func (s *terminalPhaseSync) SetTerminal(uid types.UID) {
@@ -1213,14 +1238,15 @@ func newTerminalPhaseSync(fn syncPodFnType) *terminalPhaseSync {
 }
 
 func TestTerminalPhaseTransition(t *testing.T) {
-	podWorkers, _, _ := createPodWorkers()
+	logger, tCtx := ktesting.NewTestContext(t)
+	podWorkers, _, _ := createPodWorkers(logger)
 	var channels WorkChannel
 	podWorkers.workerChannelFn = channels.Intercept
 	terminalPhaseSyncer := newTerminalPhaseSync(podWorkers.podSyncer.(*podSyncerFuncs).syncPod)
 	podWorkers.podSyncer.(*podSyncerFuncs).syncPod = terminalPhaseSyncer.SyncPod
 
 	// start pod
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("1", "test1", "pod1", false),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
@@ -1233,7 +1259,7 @@ func TestTerminalPhaseTransition(t *testing.T) {
 	}
 
 	// send another update to the pod
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("1", "test1", "pod1", false),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
@@ -1247,7 +1273,7 @@ func TestTerminalPhaseTransition(t *testing.T) {
 
 	// the next sync should result in a transition to terminal
 	terminalPhaseSyncer.SetTerminal(types.UID("1"))
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("1", "test1", "pod1", false),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
@@ -1265,7 +1291,8 @@ func TestStaticPodExclusion(t *testing.T) {
 		t.Skip("skipping test in short mode.")
 	}
 
-	podWorkers, _, processed := createPodWorkers()
+	logger, tCtx := ktesting.NewTestContext(t)
+	podWorkers, _, processed := createPodWorkers(logger)
 	var channels WorkChannel
 	podWorkers.workerChannelFn = channels.Intercept
 
@@ -1275,11 +1302,11 @@ func TestStaticPodExclusion(t *testing.T) {
 	}
 
 	// start two pods with the same name, one static, one apiserver
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("1-normal", "test1", "pod1", false),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("2-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
@@ -1308,11 +1335,11 @@ func TestStaticPodExclusion(t *testing.T) {
 	}
 
 	// attempt to start a second and third static pod, which should not start
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("3-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("4-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
@@ -1367,7 +1394,7 @@ func TestStaticPodExclusion(t *testing.T) {
 
 	// send a basic update for 3-static
 	podWorkers.workQueue.GetWork()
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("3-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
@@ -1387,7 +1414,7 @@ func TestStaticPodExclusion(t *testing.T) {
 
 	// mark 3-static as deleted while 2-static is still running
 	podWorkers.workQueue.GetWork()
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("3-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodKill,
 	})
@@ -1412,7 +1439,7 @@ func TestStaticPodExclusion(t *testing.T) {
 	}
 
 	// terminate 2-static
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("2-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodKill,
 	})
@@ -1431,7 +1458,7 @@ func TestStaticPodExclusion(t *testing.T) {
 	}
 
 	// simulate a periodic event from the work queue for 4-static
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("4-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
@@ -1450,7 +1477,7 @@ func TestStaticPodExclusion(t *testing.T) {
 	}
 
 	// initiate a sync with all pods remaining
-	state := podWorkers.SyncKnownPods([]*v1.Pod{
+	state := podWorkers.SyncKnownPods(logger, []*v1.Pod{
 		newNamedPod("1-normal", "test1", "pod1", false),
 		newNamedPod("2-static", "test1", "pod1", true),
 		newNamedPod("3-static", "test1", "pod1", true),
@@ -1473,7 +1500,7 @@ func TestStaticPodExclusion(t *testing.T) {
 	}
 
 	// initiate a sync with 3-static removed
-	state = podWorkers.SyncKnownPods([]*v1.Pod{
+	state = podWorkers.SyncKnownPods(logger, []*v1.Pod{
 		newNamedPod("1-normal", "test1", "pod1", false),
 		newNamedPod("2-static", "test1", "pod1", true),
 		newNamedPod("4-static", "test1", "pod1", true),
@@ -1494,18 +1521,18 @@ func TestStaticPodExclusion(t *testing.T) {
 
 	// start a static pod, kill it, then add another one, but ensure the pod worker
 	// for pod 5 doesn't see the kill event (so it remains waiting to start)
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("5-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
 	// Wait for the previous work to be delivered to the worker
 	drainAllWorkers(podWorkers)
 	channels.Channel("5-static").Hold()
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("5-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodKill,
 	})
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("6-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
@@ -1524,12 +1551,12 @@ func TestStaticPodExclusion(t *testing.T) {
 	}
 
 	// terminate 4-static and wake 6-static
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("4-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodKill,
 	})
 	drainWorkersExcept(podWorkers, "5-static")
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("6-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
@@ -1564,30 +1591,30 @@ func TestStaticPodExclusion(t *testing.T) {
 
 	// start three more static pods, kill the previous static pod blocking start,
 	// and simulate the second pod of three (8) getting to run first
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("7-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("8-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("9-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
 	drainAllWorkers(podWorkers)
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("6-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodKill,
 	})
 	drainAllWorkers(podWorkers)
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("6-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodCreate,
 	})
 	drainAllWorkers(podWorkers)
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("8-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
@@ -1623,12 +1650,12 @@ func TestStaticPodExclusion(t *testing.T) {
 	}
 
 	// terminate 7-static and wake 8-static
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("7-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodKill,
 	})
 	drainAllWorkers(podWorkers)
-	podWorkers.UpdatePod(UpdatePodOptions{
+	podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 		Pod:        newNamedPod("8-static", "test1", "pod1", true),
 		UpdateType: kubetypes.SyncPodUpdate,
 	})
@@ -1642,7 +1669,7 @@ func TestStaticPodExclusion(t *testing.T) {
 	}
 
 	// initiate a sync with all but 8-static pods undesired
-	state = podWorkers.SyncKnownPods([]*v1.Pod{
+	state = podWorkers.SyncKnownPods(logger, []*v1.Pod{
 		newNamedPod("8-static", "test1", "pod1", true),
 	})
 	drainAllWorkers(podWorkers)
@@ -1740,12 +1767,38 @@ func (w *WorkChannel) Intercept(uid types.UID, ch chan struct{}) (outCh <-chan s
 	return channel.out
 }
 
+func TestEvictedPodContentRemovalWaitsForTermination(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	workers, _, _ := createPodWorkers(logger)
+	pod := newNamedPod("1", "ns", "evicted-pod", false)
+
+	// A container can exit and trigger cleanup while SyncTerminatingPod is
+	// still collecting the exit status from the runtime.
+	var retainedDuringTermination bool
+	workers.podSyncer.(*podSyncerFuncs).syncTerminatingPod = func(context.Context, *v1.Pod, *kubecontainer.PodStatus, *int64, func(*v1.PodStatus)) error {
+		retainedDuringTermination = !workers.ShouldPodContentBeRemoved(pod.UID)
+		return nil
+	}
+	workers.UpdatePod(ctx, UpdatePodOptions{Pod: pod, UpdateType: kubetypes.SyncPodCreate})
+	drainAllWorkers(workers)
+	workers.UpdatePod(ctx, UpdatePodOptions{
+		Pod:            pod,
+		UpdateType:     kubetypes.SyncPodKill,
+		KillPodOptions: &KillPodOptions{Evict: true},
+	})
+	drainAllWorkers(workers)
+
+	require.True(t, retainedDuringTermination, "cleanup must wait for the final container status")
+	require.True(t, workers.ShouldPodContentBeRemoved(pod.UID), "evicted pod content should be reclaimed after termination")
+}
+
 func TestSyncKnownPods(t *testing.T) {
-	podWorkers, _, _ := createPodWorkers()
+	logger, tCtx := ktesting.NewTestContext(t)
+	podWorkers, _, _ := createPodWorkers(logger)
 
 	numPods := 20
 	for i := 0; i < numPods; i++ {
-		podWorkers.UpdatePod(UpdatePodOptions{
+		podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 			Pod:        newNamedPod(strconv.Itoa(i), "ns", "name", false),
 			UpdateType: kubetypes.SyncPodUpdate,
 		})
@@ -1771,7 +1824,7 @@ func TestSyncKnownPods(t *testing.T) {
 			now := metav1.Now()
 			pod.DeletionTimestamp = &now
 		}
-		podWorkers.UpdatePod(UpdatePodOptions{
+		podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 			Pod:        pod,
 			UpdateType: kubetypes.SyncPodKill,
 		})
@@ -1824,7 +1877,7 @@ func TestSyncKnownPods(t *testing.T) {
 		t.Errorf("Expected pod to not be suitable for removal (does not exist but not yet synced)")
 	}
 
-	podWorkers.SyncKnownPods(desiredPodList)
+	podWorkers.SyncKnownPods(logger, desiredPodList)
 	if len(podWorkers.podUpdates) != 2 {
 		t.Errorf("Incorrect number of open channels %v", len(podWorkers.podUpdates))
 	}
@@ -1850,7 +1903,7 @@ func TestSyncKnownPods(t *testing.T) {
 
 	// verify workers that are not terminated stay open even if config no longer
 	// sees them
-	podWorkers.SyncKnownPods(nil)
+	podWorkers.SyncKnownPods(logger, nil)
 	drainAllWorkers(podWorkers)
 	if len(podWorkers.podUpdates) != 0 {
 		t.Errorf("Incorrect number of open channels %v", len(podWorkers.podUpdates))
@@ -1861,7 +1914,7 @@ func TestSyncKnownPods(t *testing.T) {
 
 	for uid := range desiredPods {
 		pod := newNamedPod(string(uid), "ns", "name", false)
-		podWorkers.UpdatePod(UpdatePodOptions{
+		podWorkers.UpdatePod(tCtx, UpdatePodOptions{
 			Pod:        pod,
 			UpdateType: kubetypes.SyncPodKill,
 		})
@@ -1869,7 +1922,7 @@ func TestSyncKnownPods(t *testing.T) {
 	drainWorkers(podWorkers, numPods)
 
 	// verify once those pods terminate (via some other flow) the workers are cleared
-	podWorkers.SyncKnownPods(nil)
+	podWorkers.SyncKnownPods(logger, nil)
 	if len(podWorkers.podUpdates) != 0 {
 		t.Errorf("Incorrect number of open channels %v", len(podWorkers.podUpdates))
 	}
@@ -2048,7 +2101,16 @@ func Test_removeTerminatedWorker(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.desc, func(t *testing.T) {
-			podWorkers, _, _ := createPodWorkers()
+			normalizeUpdatePodOptions := func(opts *UpdatePodOptions) *UpdatePodOptions {
+				if opts == nil {
+					return nil
+				}
+				normalized := *opts
+				return &normalized
+			}
+
+			logger, _ := ktesting.NewTestContext(t)
+			podWorkers, _, _ := createPodWorkers(logger)
 			podWorkers.podSyncStatuses[podUID] = tc.podSyncStatus
 			podWorkers.podUpdates[podUID] = make(chan struct{}, 1)
 			if tc.podSyncStatus.working {
@@ -2057,7 +2119,7 @@ func Test_removeTerminatedWorker(t *testing.T) {
 			podWorkers.startedStaticPodsByFullname = tc.startedStaticPodsByFullname
 			podWorkers.waitingToStartStaticPodsByFullname = tc.waitingToStartStaticPodsByFullname
 
-			podWorkers.removeTerminatedWorker(podUID, podWorkers.podSyncStatuses[podUID], tc.orphan)
+			podWorkers.removeTerminatedWorker(logger, podUID, podWorkers.podSyncStatuses[podUID], tc.orphan)
 			status, exists := podWorkers.podSyncStatuses[podUID]
 			if tc.removed && exists {
 				t.Fatalf("Expected pod worker to be removed")
@@ -2071,8 +2133,10 @@ func Test_removeTerminatedWorker(t *testing.T) {
 			if tc.expectGracePeriod > 0 && status.gracePeriod != tc.expectGracePeriod {
 				t.Errorf("Unexpected grace period %d", status.gracePeriod)
 			}
-			if !reflect.DeepEqual(tc.expectPending, status.pendingUpdate) {
-				t.Errorf("Unexpected pending: %s", cmp.Diff(tc.expectPending, status.pendingUpdate))
+			expectedPending := normalizeUpdatePodOptions(tc.expectPending)
+			actualPending := normalizeUpdatePodOptions(status.pendingUpdate)
+			if !reflect.DeepEqual(expectedPending, actualPending) {
+				t.Errorf("Unexpected pending: %s", cmp.Diff(expectedPending, actualPending))
 			}
 			if tc.expectPending != nil {
 				if !status.working {
@@ -2093,15 +2157,15 @@ type simpleFakeKubelet struct {
 	wg        sync.WaitGroup
 }
 
-func (kl *simpleFakeKubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus) (bool, error) {
+func (kl *simpleFakeKubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus, _ int64) (bool, func(), error) {
 	kl.pod, kl.mirrorPod, kl.podStatus = pod, mirrorPod, podStatus
-	return false, nil
+	return false, nil, nil
 }
 
-func (kl *simpleFakeKubelet) SyncPodWithWaitGroup(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus) (bool, error) {
+func (kl *simpleFakeKubelet) SyncPodWithWaitGroup(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus, _ int64) (bool, func(), error) {
 	kl.pod, kl.mirrorPod, kl.podStatus = pod, mirrorPod, podStatus
 	kl.wg.Done()
-	return false, nil
+	return false, nil, nil
 }
 
 func (kl *simpleFakeKubelet) SyncTerminatingPod(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus, gracePeriod *int64, podStatusFn func(*v1.PodStatus)) error {
@@ -2119,6 +2183,7 @@ func (kl *simpleFakeKubelet) SyncTerminatedPod(ctx context.Context, pod *v1.Pod,
 // TestFakePodWorkers verifies that the fakePodWorkers behaves the same way as the real podWorkers
 // for their invocation of the syncPodFn.
 func TestFakePodWorkers(t *testing.T) {
+	logger, tCtx := ktesting.NewTestContext(t)
 	fakeRecorder := &record.FakeRecorder{}
 	fakeRuntime := &containertest.FakeRuntime{}
 	fakeCache := containertest.NewFakeCache(fakeRuntime)
@@ -2135,7 +2200,8 @@ func TestFakePodWorkers(t *testing.T) {
 		time.Second,
 		time.Second,
 		fakeCache,
-		allocation.NewInMemoryManager(cm.NodeConfig{}, nil, nil, nil, nil, nil, nil, nil),
+		allocation.NewInMemoryManager(logger, nil, nil, nil, nil),
+		nil,
 	)
 	fakePodWorkers := &fakePodWorkers{
 		syncPodFn: kubeletForFakeWorkers.SyncPod,
@@ -2163,12 +2229,12 @@ func TestFakePodWorkers(t *testing.T) {
 
 	for i, tt := range tests {
 		kubeletForRealWorkers.wg.Add(1)
-		realPodWorkers.UpdatePod(UpdatePodOptions{
+		realPodWorkers.UpdatePod(tCtx, UpdatePodOptions{
 			Pod:        tt.pod,
 			MirrorPod:  tt.mirrorPod,
 			UpdateType: kubetypes.SyncPodUpdate,
 		})
-		fakePodWorkers.UpdatePod(UpdatePodOptions{
+		fakePodWorkers.UpdatePod(tCtx, UpdatePodOptions{
 			Pod:        tt.pod,
 			MirrorPod:  tt.mirrorPod,
 			UpdateType: kubetypes.SyncPodUpdate,
@@ -2193,8 +2259,9 @@ func TestFakePodWorkers(t *testing.T) {
 // TestKillPodNowFunc tests the blocking kill pod function works with pod workers as expected.
 func TestKillPodNowFunc(t *testing.T) {
 	fakeRecorder := &record.FakeRecorder{}
-	podWorkers, _, processed := createPodWorkers()
-	killPodFunc := killPodNow(podWorkers, fakeRecorder)
+	logger, tCtx := ktesting.NewTestContext(t)
+	podWorkers, _, processed := createPodWorkers(logger)
+	killPodFunc := killPodNow(tCtx, podWorkers, fakeRecorder)
 	pod := newNamedPod("test", "ns", "test", false)
 	gracePeriodOverride := int64(0)
 	err := killPodFunc(pod, false, &gracePeriodOverride, func(status *v1.PodStatus) {
@@ -2525,7 +2592,8 @@ func Test_allowPodStart(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.desc, func(t *testing.T) {
-			podWorkers, _, _ := createPodWorkers()
+			logger, _ := ktesting.NewTestContext(t)
+			podWorkers, _, _ := createPodWorkers(logger)
 			if tc.podSyncStatuses != nil {
 				podWorkers.podSyncStatuses = tc.podSyncStatuses
 			}
@@ -2535,7 +2603,7 @@ func Test_allowPodStart(t *testing.T) {
 			if tc.waitingToStartStaticPodsByFullname != nil {
 				podWorkers.waitingToStartStaticPodsByFullname = tc.waitingToStartStaticPodsByFullname
 			}
-			allowed, allowedEver := podWorkers.allowPodStart(tc.pod)
+			allowed, allowedEver := podWorkers.allowPodStart(logger, tc.pod)
 			if allowed != tc.allowed {
 				if tc.allowed {
 					t.Errorf("Pod should be allowed")
@@ -2635,6 +2703,152 @@ func Test_calculateEffectiveGracePeriod(t *testing.T) {
 			if gracePeriod != tc.expectedGracePeriod {
 				t.Errorf("Expected a grace period of %v, but was %v", tc.expectedGracePeriod, gracePeriod)
 			}
+		})
+	}
+}
+
+func TestPodWorkerErrorsMetric(t *testing.T) {
+	metrics.Register()
+
+	const metricHeader = `
+		# HELP kubelet_pod_worker_errors_total [ALPHA] Cumulative number of errors in pod worker sync operations. Broken down by operation type: create, update, sync, terminating, terminated
+		# TYPE kubelet_pod_worker_errors_total counter
+	`
+	syncErr := errors.New("sync error")
+	wrappedCanceled := utilerrors.NewAggregate([]error{context.Canceled})
+
+	testCases := []struct {
+		name                         string
+		updateType                   kubetypes.SyncPodType
+		runningPod                   bool
+		syncPodErr                   error
+		syncTerminatingPodErr        error
+		syncTerminatingRuntimePodErr error
+		syncTerminatedPodErr         error
+		wantMetrics                  string
+	}{
+		{
+			name:       "sync pod success does not increment metric",
+			updateType: kubetypes.SyncPodCreate,
+		},
+		{
+			name:       "sync pod context.Canceled does not increment metric",
+			updateType: kubetypes.SyncPodCreate,
+			syncPodErr: context.Canceled,
+		},
+		{
+			name:       "sync pod wrapped context.Canceled does not increment metric",
+			updateType: kubetypes.SyncPodUpdate,
+			syncPodErr: wrappedCanceled,
+		},
+		{
+			name:       "sync pod backoff error does not increment metric",
+			updateType: kubetypes.SyncPodSync,
+			syncPodErr: utilerrors.NewAggregate([]error{
+				kubecontainer.NewBackoffError(kubecontainer.ErrCrashLoopBackOff, time.Now()),
+				kubecontainer.ErrImagePullBackOff,
+			}),
+		},
+		{
+			name:        "sync pod create error increments create label",
+			updateType:  kubetypes.SyncPodCreate,
+			syncPodErr:  syncErr,
+			wantMetrics: `kubelet_pod_worker_errors_total{operation_type="create"} 1`,
+		},
+		{
+			name:        "sync pod update error increments update label",
+			updateType:  kubetypes.SyncPodUpdate,
+			syncPodErr:  syncErr,
+			wantMetrics: `kubelet_pod_worker_errors_total{operation_type="update"} 1`,
+		},
+		{
+			name:        "sync pod sync error increments sync label",
+			updateType:  kubetypes.SyncPodSync,
+			syncPodErr:  syncErr,
+			wantMetrics: `kubelet_pod_worker_errors_total{operation_type="sync"} 1`,
+		},
+		{
+			name:                  "sync terminating pod error increments terminating label",
+			updateType:            kubetypes.SyncPodKill,
+			syncTerminatingPodErr: syncErr,
+			wantMetrics:           `kubelet_pod_worker_errors_total{operation_type="terminating"} 1`,
+		},
+		{
+			name:                  "sync terminating pod context.Canceled does not increment metric",
+			updateType:            kubetypes.SyncPodKill,
+			syncTerminatingPodErr: context.Canceled,
+		},
+		{
+			name:                         "sync terminating runtime pod error increments terminating label",
+			updateType:                   kubetypes.SyncPodKill,
+			runningPod:                   true,
+			syncTerminatingRuntimePodErr: syncErr,
+			wantMetrics:                  `kubelet_pod_worker_errors_total{operation_type="terminating"} 1`,
+		},
+		{
+			name:                 "sync terminated pod error increments terminated label",
+			updateType:           kubetypes.SyncPodKill,
+			syncTerminatedPodErr: syncErr,
+			wantMetrics:          `kubelet_pod_worker_errors_total{operation_type="terminated"} 1`,
+		},
+		{
+			name:                 "sync terminated pod context.Canceled does not increment metric",
+			updateType:           kubetypes.SyncPodKill,
+			syncTerminatedPodErr: context.Canceled,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger, tCtx := ktesting.NewTestContext(t)
+			metrics.PodWorkerErrorsTotal.Reset()
+
+			podWorkers, _, _ := createPodWorkers(logger)
+			podWorkers.podSyncer = &podSyncerFuncs{
+				syncPod: func(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus, _ int64) (bool, func(), error) {
+					return false, nil, tc.syncPodErr
+				},
+				syncTerminatingPod: func(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus, gracePeriod *int64, podStatusFn func(*v1.PodStatus)) error {
+					return tc.syncTerminatingPodErr
+				},
+				syncTerminatingRuntimePod: func(ctx context.Context, runningPod *kubecontainer.Pod) error {
+					return tc.syncTerminatingRuntimePodErr
+				},
+				syncTerminatedPod: func(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus) error {
+					return tc.syncTerminatedPodErr
+				},
+			}
+
+			pod := newNamedPod("1", "ns", "test-pod", false)
+			if tc.runningPod {
+				podWorkers.UpdatePod(tCtx, UpdatePodOptions{
+					RunningPod: &kubecontainer.Pod{ID: pod.UID, Name: pod.Name, Namespace: pod.Namespace},
+					UpdateType: tc.updateType,
+				})
+			} else {
+				if tc.updateType == kubetypes.SyncPodKill {
+					podWorkers.UpdatePod(tCtx, UpdatePodOptions{
+						Pod:        pod,
+						UpdateType: kubetypes.SyncPodCreate,
+					})
+					drainAllWorkers(podWorkers)
+				}
+				podWorkers.UpdatePod(tCtx, UpdatePodOptions{
+					Pod:        pod,
+					UpdateType: tc.updateType,
+				})
+			}
+			drainAllWorkers(podWorkers)
+
+			expected := ""
+			if tc.wantMetrics != "" {
+				expected = metricHeader + tc.wantMetrics + "\n"
+			}
+			require.NoError(t, testutil.GatherAndCompare(
+				legacyregistry.DefaultGatherer,
+				strings.NewReader(expected),
+				"kubelet_"+metrics.PodWorkerErrorsTotalKey,
+			))
 		})
 	}
 }

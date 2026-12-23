@@ -85,7 +85,19 @@
               "int": 2,
               "bool": true,
               "string": "stringValue",
-              "version": "versionValue"
+              "version": "versionValue",
+              "ints": [
+                6
+              ],
+              "bools": [
+                true
+              ],
+              "strings": [
+                "stringsValue"
+              ],
+              "versions": [
+                "versionsValue"
+              ]
             }
           },
           "capacity": {
@@ -109,9 +121,15 @@
               "counterSet": "counterSetValue",
               "counters": {
                 "countersKey": {
-                  "value": "0"
+                  "value": "0",
+                  "valueFrom": {
+                    "capacityName": "capacityNameValue"
+                  }
                 }
-              }
+              },
+              "compatibilityGroups": [
+                "compatibilityGroupsValue"
+              ]
             }
           ],
           "nodeName": "nodeNameValue",
@@ -155,7 +173,20 @@
           "bindingFailureConditions": [
             "bindingFailureConditionsValue"
           ],
-          "allowMultipleAllocations": true
+          "allowMultipleAllocations": true,
+          "nodeAllocatableResources": {
+            "nodeAllocatableResourcesKey": {
+              "mapping": {
+                "capacityKey": "capacityKeyValue",
+                "capacityMultiplier": "0",
+                "deviceMultiplier": "0"
+              },
+              "overhead": {
+                "perPod": "0",
+                "perContainer": "0"
+              }
+            }
+          }
         }
       }
     ],
@@ -165,10 +196,25 @@
         "name": "nameValue",
         "counters": {
           "countersKey": {
-            "value": "0"
+            "value": "0",
+            "consumptionPolicy": {
+              "default": "0",
+              "validValues": [
+                "0"
+              ],
+              "validRange": {
+                "min": "0",
+                "max": "0",
+                "step": "0"
+              }
+            }
           }
         }
       }
+    ],
+    "partitionTypeAttribute": "partitionTypeAttributeValue",
+    "skipNodeOperations": [
+      "skipNodeOperationsValue"
     ]
   }
 }

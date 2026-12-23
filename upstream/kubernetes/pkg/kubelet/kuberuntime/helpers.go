@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -36,26 +37,28 @@ import (
 	"k8s.io/kubernetes/pkg/security/apparmor"
 )
 
-type podsByID []*kubecontainer.Pod
+type containerByCreatedThenID []*runtimeapi.Container
 
-func (b podsByID) Len() int           { return len(b) }
-func (b podsByID) Swap(i, j int)      { b[i], b[j] = b[j], b[i] }
-func (b podsByID) Less(i, j int) bool { return b[i].ID < b[j].ID }
-
-type containersByID []*kubecontainer.Container
-
-func (b containersByID) Len() int           { return len(b) }
-func (b containersByID) Swap(i, j int)      { b[i], b[j] = b[j], b[i] }
-func (b containersByID) Less(i, j int) bool { return b[i].ID.ID < b[j].ID.ID }
+func (b containerByCreatedThenID) Len() int      { return len(b) }
+func (b containerByCreatedThenID) Swap(i, j int) { b[i], b[j] = b[j], b[i] }
+func (b containerByCreatedThenID) Less(i, j int) bool {
+	if b[i].CreatedAt != b[j].CreatedAt {
+		return b[i].CreatedAt > (b[j].CreatedAt)
+	}
+	return b[i].Id < b[j].Id
+}
 
 // Newest first.
-type podSandboxByCreated []*runtimeapi.PodSandbox
+type podSandboxByCreatedThenID []*runtimeapi.PodSandbox
 
-func (p podSandboxByCreated) Len() int      { return len(p) }
-func (p podSandboxByCreated) Swap(i, j int) { p[i], p[j] = p[j], p[i] }
-func (p podSandboxByCreated) Less(i, j int) bool {
-	if p[i].Metadata == nil || p[j].Metadata == nil {
-		return p[i].CreatedAt > p[j].CreatedAt
+func (p podSandboxByCreatedThenID) Len() int      { return len(p) }
+func (p podSandboxByCreatedThenID) Swap(i, j int) { p[i], p[j] = p[j], p[i] }
+func (p podSandboxByCreatedThenID) Less(i, j int) bool {
+	if p[i].Metadata == nil || p[j].Metadata == nil || (p[i].Metadata.Attempt == p[j].Metadata.Attempt) {
+		if p[i].CreatedAt != p[j].CreatedAt {
+			return p[i].CreatedAt > p[j].CreatedAt
+		}
+		return p[i].Id < p[j].Id
 	}
 	return p[i].Metadata.Attempt > p[j].Metadata.Attempt
 }
@@ -119,6 +122,8 @@ func (m *kubeGenericRuntimeManager) toKubeContainer(ctx context.Context, c *runt
 		Image:               c.Image.Image,
 		Hash:                annotatedInfo.Hash,
 		State:               toKubeContainerState(c.State),
+		PodSandboxID:        c.PodSandboxId,
+		CreatedAt:           c.CreatedAt,
 	}, nil
 }
 
@@ -132,8 +137,10 @@ func (m *kubeGenericRuntimeManager) sandboxToKubeContainer(s *runtimeapi.PodSand
 	}
 
 	return &kubecontainer.Container{
-		ID:    kubecontainer.ContainerID{Type: m.runtimeName, ID: s.Id},
-		State: kubecontainer.SandboxToContainerState(s.State),
+		ID:           kubecontainer.ContainerID{Type: m.runtimeName, ID: s.Id},
+		State:        kubecontainer.SandboxToContainerState(s.State),
+		PodSandboxID: s.Id,
+		CreatedAt:    s.CreatedAt,
 	}, nil
 }
 
@@ -242,20 +249,28 @@ func toKubeRuntimeStatus(status *runtimeapi.RuntimeStatus, handlers []*runtimeap
 	for i, h := range handlers {
 		supportsRRO := false
 		supportsUserns := false
+		supportsCgroupns := false
 		if h.Features != nil {
 			supportsRRO = h.Features.RecursiveReadOnlyMounts
 			supportsUserns = h.Features.UserNamespaces
+			supportsCgroupns = h.Features.CgroupNamespaces
 		}
 		retHandlers[i] = kubecontainer.RuntimeHandler{
 			Name:                            h.Name,
 			SupportsRecursiveReadOnlyMounts: supportsRRO,
 			SupportsUserNamespaces:          supportsUserns,
+			SupportsCgroupNamespaces:        supportsCgroupns,
 		}
 	}
 	var retFeatures *kubecontainer.RuntimeFeatures
 	if features != nil {
 		retFeatures = &kubecontainer.RuntimeFeatures{
-			SupplementalGroupsPolicy: features.SupplementalGroupsPolicy,
+			SupplementalGroupsPolicy:  features.SupplementalGroupsPolicy,
+			UserNamespacesHostNetwork: features.UserNamespacesHostNetwork,
+			MountOptions:              features.MountOptions,
+			SeccompProfileOCI:         features.SeccompProfileOci,
+			CgroupMountMode:           features.CgroupMountMode,
+			PodNetworkIsolated:        features.PodNetworkIsolated,
 		}
 	}
 	return &kubecontainer.RuntimeStatus{Conditions: conditions, Handlers: retHandlers, Features: retFeatures}
@@ -272,25 +287,72 @@ func fieldSeccompProfile(scmp *v1.SeccompProfile, profileRootPath string, fallba
 			ProfileType: runtimeapi.SecurityProfile_Unconfined,
 		}, nil
 	}
-	if scmp.Type == v1.SeccompProfileTypeRuntimeDefault {
+	switch scmp.Type {
+	case v1.SeccompProfileTypeUnconfined:
+		return &runtimeapi.SecurityProfile{
+			ProfileType: runtimeapi.SecurityProfile_Unconfined,
+		}, nil
+	case v1.SeccompProfileTypeRuntimeDefault:
 		return &runtimeapi.SecurityProfile{
 			ProfileType: runtimeapi.SecurityProfile_RuntimeDefault,
 		}, nil
-	}
-	if scmp.Type == v1.SeccompProfileTypeLocalhost {
+	case v1.SeccompProfileTypeLocalhost:
 		if scmp.LocalhostProfile != nil && len(*scmp.LocalhostProfile) > 0 {
 			fname := filepath.Join(profileRootPath, *scmp.LocalhostProfile)
 			return &runtimeapi.SecurityProfile{
 				ProfileType:  runtimeapi.SecurityProfile_Localhost,
 				LocalhostRef: fname,
 			}, nil
-		} else {
-			return nil, fmt.Errorf("localhostProfile must be set if seccompProfile type is Localhost.")
+		}
+		return nil, fmt.Errorf("localhostProfile must be set if seccompProfile type is Localhost")
+	case v1.SeccompProfileTypeOCI:
+		if !utilfeature.DefaultFeatureGate.Enabled(features.SecurityProfileOCI) {
+			return nil, fmt.Errorf("seccompProfile type %q requires the %s feature gate", scmp.Type, features.SecurityProfileOCI)
+		}
+		return fieldSeccompProfileOCI(scmp.OCI, profileRootPath)
+	default:
+		return nil, fmt.Errorf(
+			"unsupported seccompProfile type %q (supported: %s, %s, %s, %s)",
+			scmp.Type,
+			v1.SeccompProfileTypeUnconfined,
+			v1.SeccompProfileTypeRuntimeDefault,
+			v1.SeccompProfileTypeLocalhost,
+			v1.SeccompProfileTypeOCI,
+		)
+	}
+}
+
+// fieldSeccompProfileOCI converts an OCI seccomp profile into its CRI
+// representation. The profile is pulled before the sandbox is created, so the
+// CRI runtime finds it by its reference.
+func fieldSeccompProfileOCI(oci *v1.SecurityProfileOCI, profileRootPath string) (*runtimeapi.SecurityProfile, error) {
+	if oci == nil || len(oci.Ref) == 0 {
+		return nil, fmt.Errorf("oci.ref must be set if seccompProfile type is OCI")
+	}
+	profile := &runtimeapi.SecurityProfile{
+		ProfileType: runtimeapi.SecurityProfile_OCI,
+		OciRef:      oci.Ref,
+	}
+	if base := oci.BaseProfile; base != nil {
+		switch base.Type {
+		case v1.SecurityProfileOCIBaseTypeRuntimeDefault:
+			profile.BaseProfile = &runtimeapi.SecurityProfileBase{
+				Type: runtimeapi.SecurityProfileBase_RuntimeDefault,
+			}
+		case v1.SecurityProfileOCIBaseTypeLocalhost:
+			if base.LocalhostProfile == nil || len(*base.LocalhostProfile) == 0 {
+				return nil, fmt.Errorf("oci.baseProfile.localhostProfile must be set if the base profile type is Localhost")
+			}
+			profile.BaseProfile = &runtimeapi.SecurityProfileBase{
+				Type:         runtimeapi.SecurityProfileBase_Localhost,
+				LocalhostRef: filepath.Join(profileRootPath, *base.LocalhostProfile),
+			}
+		default:
+			return nil, fmt.Errorf("unsupported oci.baseProfile type %q (supported: %s, %s)",
+				base.Type, v1.SecurityProfileOCIBaseTypeRuntimeDefault, v1.SecurityProfileOCIBaseTypeLocalhost)
 		}
 	}
-	return &runtimeapi.SecurityProfile{
-		ProfileType: runtimeapi.SecurityProfile_Unconfined,
-	}, nil
+	return profile, nil
 }
 
 func (m *kubeGenericRuntimeManager) getSeccompProfile(annotations map[string]string, containerName string,
@@ -397,12 +459,12 @@ func mergeResourceConfig(source, update *cm.ResourceConfig) *cm.ResourceConfig {
 	}
 
 	if update.Unified != nil {
-		if merged.Unified == nil {
-			merged.Unified = make(map[string]string)
-		}
-		for k, v := range update.Unified {
-			merged.Unified[k] = v
-		}
+		// Copy rather than write through: merged shares source's map, and the
+		// resize path keeps source around as the rollback target.
+		unified := make(map[string]string, len(merged.Unified)+len(update.Unified))
+		maps.Copy(unified, merged.Unified)
+		maps.Copy(unified, update.Unified)
+		merged.Unified = unified
 	}
 
 	return &merged
@@ -442,71 +504,71 @@ func convertResourceConfigToLinuxContainerResources(rc *cm.ResourceConfig) *runt
 }
 
 var signalNameToRuntimeEnum = map[string]runtimeapi.Signal{
-	"SIGABRT":     runtimeapi.Signal_SIGABRT,
-	"SIGALRM":     runtimeapi.Signal_SIGALRM,
-	"SIGBUS":      runtimeapi.Signal_SIGBUS,
-	"SIGCHLD":     runtimeapi.Signal_SIGCHLD,
-	"SIGCLD":      runtimeapi.Signal_SIGCLD,
-	"SIGCONT":     runtimeapi.Signal_SIGCONT,
-	"SIGFPE":      runtimeapi.Signal_SIGFPE,
-	"SIGHUP":      runtimeapi.Signal_SIGHUP,
-	"SIGILL":      runtimeapi.Signal_SIGILL,
-	"SIGINT":      runtimeapi.Signal_SIGINT,
-	"SIGIO":       runtimeapi.Signal_SIGIO,
-	"SIGIOT":      runtimeapi.Signal_SIGIOT,
-	"SIGKILL":     runtimeapi.Signal_SIGKILL,
-	"SIGPIPE":     runtimeapi.Signal_SIGPIPE,
-	"SIGPOLL":     runtimeapi.Signal_SIGPOLL,
-	"SIGPROF":     runtimeapi.Signal_SIGPROF,
-	"SIGPWR":      runtimeapi.Signal_SIGPWR,
-	"SIGQUIT":     runtimeapi.Signal_SIGQUIT,
-	"SIGSEGV":     runtimeapi.Signal_SIGSEGV,
-	"SIGSTKFLT":   runtimeapi.Signal_SIGSTKFLT,
-	"SIGSTOP":     runtimeapi.Signal_SIGSTOP,
-	"SIGSYS":      runtimeapi.Signal_SIGSYS,
-	"SIGTERM":     runtimeapi.Signal_SIGTERM,
-	"SIGTRAP":     runtimeapi.Signal_SIGTRAP,
-	"SIGTSTP":     runtimeapi.Signal_SIGTSTP,
-	"SIGTTIN":     runtimeapi.Signal_SIGTTIN,
-	"SIGTTOU":     runtimeapi.Signal_SIGTTOU,
-	"SIGURG":      runtimeapi.Signal_SIGURG,
-	"SIGUSR1":     runtimeapi.Signal_SIGUSR1,
-	"SIGUSR2":     runtimeapi.Signal_SIGUSR2,
-	"SIGVTALRM":   runtimeapi.Signal_SIGVTALRM,
-	"SIGWINCH":    runtimeapi.Signal_SIGWINCH,
-	"SIGXCPU":     runtimeapi.Signal_SIGXCPU,
-	"SIGXFSZ":     runtimeapi.Signal_SIGXFSZ,
-	"SIGRTMIN":    runtimeapi.Signal_SIGRTMIN,
-	"SIGRTMIN+1":  runtimeapi.Signal_SIGRTMINPLUS1,
-	"SIGRTMIN+2":  runtimeapi.Signal_SIGRTMINPLUS2,
-	"SIGRTMIN+3":  runtimeapi.Signal_SIGRTMINPLUS3,
-	"SIGRTMIN+4":  runtimeapi.Signal_SIGRTMINPLUS4,
-	"SIGRTMIN+5":  runtimeapi.Signal_SIGRTMINPLUS5,
-	"SIGRTMIN+6":  runtimeapi.Signal_SIGRTMINPLUS6,
-	"SIGRTMIN+7":  runtimeapi.Signal_SIGRTMINPLUS7,
-	"SIGRTMIN+8":  runtimeapi.Signal_SIGRTMINPLUS8,
-	"SIGRTMIN+9":  runtimeapi.Signal_SIGRTMINPLUS9,
-	"SIGRTMIN+10": runtimeapi.Signal_SIGRTMINPLUS10,
-	"SIGRTMIN+11": runtimeapi.Signal_SIGRTMINPLUS11,
-	"SIGRTMIN+12": runtimeapi.Signal_SIGRTMINPLUS12,
-	"SIGRTMIN+13": runtimeapi.Signal_SIGRTMINPLUS13,
-	"SIGRTMIN+14": runtimeapi.Signal_SIGRTMINPLUS14,
-	"SIGRTMIN+15": runtimeapi.Signal_SIGRTMINPLUS15,
-	"SIGRTMAX-14": runtimeapi.Signal_SIGRTMAXMINUS14,
-	"SIGRTMAX-13": runtimeapi.Signal_SIGRTMAXMINUS13,
-	"SIGRTMAX-12": runtimeapi.Signal_SIGRTMAXMINUS12,
-	"SIGRTMAX-11": runtimeapi.Signal_SIGRTMAXMINUS11,
-	"SIGRTMAX-10": runtimeapi.Signal_SIGRTMAXMINUS10,
-	"SIGRTMAX-9":  runtimeapi.Signal_SIGRTMAXMINUS9,
-	"SIGRTMAX-8":  runtimeapi.Signal_SIGRTMAXMINUS8,
-	"SIGRTMAX-7":  runtimeapi.Signal_SIGRTMAXMINUS7,
-	"SIGRTMAX-6":  runtimeapi.Signal_SIGRTMAXMINUS6,
-	"SIGRTMAX-5":  runtimeapi.Signal_SIGRTMAXMINUS5,
-	"SIGRTMAX-4":  runtimeapi.Signal_SIGRTMAXMINUS4,
-	"SIGRTMAX-3":  runtimeapi.Signal_SIGRTMAXMINUS3,
-	"SIGRTMAX-2":  runtimeapi.Signal_SIGRTMAXMINUS2,
-	"SIGRTMAX-1":  runtimeapi.Signal_SIGRTMAXMINUS1,
-	"SIGRTMAX":    runtimeapi.Signal_SIGRTMAX,
+	"SIGABRT":     runtimeapi.Signal_SIGNAL_SIGABRT,
+	"SIGALRM":     runtimeapi.Signal_SIGNAL_SIGALRM,
+	"SIGBUS":      runtimeapi.Signal_SIGNAL_SIGBUS,
+	"SIGCHLD":     runtimeapi.Signal_SIGNAL_SIGCHLD,
+	"SIGCLD":      runtimeapi.Signal_SIGNAL_SIGCLD,
+	"SIGCONT":     runtimeapi.Signal_SIGNAL_SIGCONT,
+	"SIGFPE":      runtimeapi.Signal_SIGNAL_SIGFPE,
+	"SIGHUP":      runtimeapi.Signal_SIGNAL_SIGHUP,
+	"SIGILL":      runtimeapi.Signal_SIGNAL_SIGILL,
+	"SIGINT":      runtimeapi.Signal_SIGNAL_SIGINT,
+	"SIGIO":       runtimeapi.Signal_SIGNAL_SIGIO,
+	"SIGIOT":      runtimeapi.Signal_SIGNAL_SIGIOT,
+	"SIGKILL":     runtimeapi.Signal_SIGNAL_SIGKILL,
+	"SIGPIPE":     runtimeapi.Signal_SIGNAL_SIGPIPE,
+	"SIGPOLL":     runtimeapi.Signal_SIGNAL_SIGPOLL,
+	"SIGPROF":     runtimeapi.Signal_SIGNAL_SIGPROF,
+	"SIGPWR":      runtimeapi.Signal_SIGNAL_SIGPWR,
+	"SIGQUIT":     runtimeapi.Signal_SIGNAL_SIGQUIT,
+	"SIGSEGV":     runtimeapi.Signal_SIGNAL_SIGSEGV,
+	"SIGSTKFLT":   runtimeapi.Signal_SIGNAL_SIGSTKFLT,
+	"SIGSTOP":     runtimeapi.Signal_SIGNAL_SIGSTOP,
+	"SIGSYS":      runtimeapi.Signal_SIGNAL_SIGSYS,
+	"SIGTERM":     runtimeapi.Signal_SIGNAL_SIGTERM,
+	"SIGTRAP":     runtimeapi.Signal_SIGNAL_SIGTRAP,
+	"SIGTSTP":     runtimeapi.Signal_SIGNAL_SIGTSTP,
+	"SIGTTIN":     runtimeapi.Signal_SIGNAL_SIGTTIN,
+	"SIGTTOU":     runtimeapi.Signal_SIGNAL_SIGTTOU,
+	"SIGURG":      runtimeapi.Signal_SIGNAL_SIGURG,
+	"SIGUSR1":     runtimeapi.Signal_SIGNAL_SIGUSR1,
+	"SIGUSR2":     runtimeapi.Signal_SIGNAL_SIGUSR2,
+	"SIGVTALRM":   runtimeapi.Signal_SIGNAL_SIGVTALRM,
+	"SIGWINCH":    runtimeapi.Signal_SIGNAL_SIGWINCH,
+	"SIGXCPU":     runtimeapi.Signal_SIGNAL_SIGXCPU,
+	"SIGXFSZ":     runtimeapi.Signal_SIGNAL_SIGXFSZ,
+	"SIGRTMIN":    runtimeapi.Signal_SIGNAL_SIGRTMIN,
+	"SIGRTMIN+1":  runtimeapi.Signal_SIGNAL_SIGRTMINPLUS1,
+	"SIGRTMIN+2":  runtimeapi.Signal_SIGNAL_SIGRTMINPLUS2,
+	"SIGRTMIN+3":  runtimeapi.Signal_SIGNAL_SIGRTMINPLUS3,
+	"SIGRTMIN+4":  runtimeapi.Signal_SIGNAL_SIGRTMINPLUS4,
+	"SIGRTMIN+5":  runtimeapi.Signal_SIGNAL_SIGRTMINPLUS5,
+	"SIGRTMIN+6":  runtimeapi.Signal_SIGNAL_SIGRTMINPLUS6,
+	"SIGRTMIN+7":  runtimeapi.Signal_SIGNAL_SIGRTMINPLUS7,
+	"SIGRTMIN+8":  runtimeapi.Signal_SIGNAL_SIGRTMINPLUS8,
+	"SIGRTMIN+9":  runtimeapi.Signal_SIGNAL_SIGRTMINPLUS9,
+	"SIGRTMIN+10": runtimeapi.Signal_SIGNAL_SIGRTMINPLUS10,
+	"SIGRTMIN+11": runtimeapi.Signal_SIGNAL_SIGRTMINPLUS11,
+	"SIGRTMIN+12": runtimeapi.Signal_SIGNAL_SIGRTMINPLUS12,
+	"SIGRTMIN+13": runtimeapi.Signal_SIGNAL_SIGRTMINPLUS13,
+	"SIGRTMIN+14": runtimeapi.Signal_SIGNAL_SIGRTMINPLUS14,
+	"SIGRTMIN+15": runtimeapi.Signal_SIGNAL_SIGRTMINPLUS15,
+	"SIGRTMAX-14": runtimeapi.Signal_SIGNAL_SIGRTMAXMINUS14,
+	"SIGRTMAX-13": runtimeapi.Signal_SIGNAL_SIGRTMAXMINUS13,
+	"SIGRTMAX-12": runtimeapi.Signal_SIGNAL_SIGRTMAXMINUS12,
+	"SIGRTMAX-11": runtimeapi.Signal_SIGNAL_SIGRTMAXMINUS11,
+	"SIGRTMAX-10": runtimeapi.Signal_SIGNAL_SIGRTMAXMINUS10,
+	"SIGRTMAX-9":  runtimeapi.Signal_SIGNAL_SIGRTMAXMINUS9,
+	"SIGRTMAX-8":  runtimeapi.Signal_SIGNAL_SIGRTMAXMINUS8,
+	"SIGRTMAX-7":  runtimeapi.Signal_SIGNAL_SIGRTMAXMINUS7,
+	"SIGRTMAX-6":  runtimeapi.Signal_SIGNAL_SIGRTMAXMINUS6,
+	"SIGRTMAX-5":  runtimeapi.Signal_SIGNAL_SIGRTMAXMINUS5,
+	"SIGRTMAX-4":  runtimeapi.Signal_SIGNAL_SIGRTMAXMINUS4,
+	"SIGRTMAX-3":  runtimeapi.Signal_SIGNAL_SIGRTMAXMINUS3,
+	"SIGRTMAX-2":  runtimeapi.Signal_SIGNAL_SIGRTMAXMINUS2,
+	"SIGRTMAX-1":  runtimeapi.Signal_SIGNAL_SIGRTMAXMINUS1,
+	"SIGRTMAX":    runtimeapi.Signal_SIGNAL_SIGRTMAX,
 }
 
 func getContainerConfigStopSignal(container *v1.Container) (stopsignal *runtimeapi.Signal) {

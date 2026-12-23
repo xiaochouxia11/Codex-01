@@ -33,6 +33,7 @@ import (
 	"k8s.io/kubectl/pkg/util/podutils"
 	kubeqos "k8s.io/kubernetes/pkg/kubelet/qos"
 	"k8s.io/kubernetes/test/e2e/common/node/framework/cgroups"
+	"k8s.io/kubernetes/test/e2e/common/node/framework/podexec"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 
@@ -78,6 +79,27 @@ func makeResizableContainer(tcInfo ResizableContainerInfo) v1.Container {
 	return tc
 }
 
+func makeResizableInitContainer(tcInfo ResizableContainerInfo) v1.Container {
+	resizePol := getTestResizePolicy(tcInfo)
+	if tcInfo.RestartPolicy == v1.ContainerRestartPolicyAlways {
+		cmdSidecar := "grep Cpus_allowed_list /proc/self/status | cut -f2 && sleep 1d"
+		tc := cgroups.MakeContainerWithResources(tcInfo.Name, tcInfo.Resources, cmdSidecar)
+		tc.ResizePolicy = resizePol
+		if tcInfo.RestartPolicy != "" {
+			tc.RestartPolicy = &tcInfo.RestartPolicy
+		}
+		return tc
+	} else {
+		cmd := "grep Cpus_allowed_list /proc/self/status"
+		tc := cgroups.MakeContainerWithResources(tcInfo.Name, tcInfo.Resources, cmd)
+		tc.ResizePolicy = resizePol
+		if tcInfo.RestartPolicy != "" {
+			tc.RestartPolicy = &tcInfo.RestartPolicy
+		}
+		return tc
+	}
+}
+
 func MakePodWithResizableContainers(ns, name, timeStamp string, tcInfo []ResizableContainerInfo, podResources *v1.ResourceRequirements) *v1.Pod {
 	testInitContainers, testContainers := separateContainers(tcInfo)
 
@@ -111,10 +133,11 @@ func separateContainers(tcInfo []ResizableContainerInfo) ([]v1.Container, []v1.C
 	var initContainers, containers []v1.Container
 
 	for _, ci := range tcInfo {
-		tc := makeResizableContainer(ci)
 		if ci.InitCtr {
+			tc := makeResizableInitContainer(ci)
 			initContainers = append(initContainers, tc)
 		} else {
+			tc := makeResizableContainer(ci)
 			containers = append(containers, tc)
 		}
 	}
@@ -174,7 +197,8 @@ func VerifyPodResources(gotPod *v1.Pod, wantInfo []ResizableContainerInfo, wantP
 			if wantCtr.Name != gotCtr.Name {
 				continue
 			}
-			gomega.Expect(gotCtr.Resources).To(gomega.BeComparableTo(wantCtr.Resources))
+			gomega.Expect(gotCtr.Resources.Requests).To(gomega.BeComparableTo(wantCtr.Resources.Requests))
+			gomega.Expect(gotCtr.Resources.Limits).To(gomega.BeComparableTo(wantCtr.Resources.Limits))
 		}
 	}
 	gomega.Expect(gotPod.Spec.Resources).To(gomega.BeComparableTo(wantPodResources))
@@ -186,10 +210,10 @@ func VerifyPodStatusResources(gotPod *v1.Pod, wantInfo []ResizableContainerInfo)
 
 	wantInitCtrs, wantCtrs := separateContainers(wantInfo)
 	var errs []error
-	if err := verifyPodContainersStatusResources(gotPod.Status.InitContainerStatuses, wantInitCtrs); err != nil {
+	if err := VerifyPodContainersStatusResources(gotPod.Status.InitContainerStatuses, wantInitCtrs); err != nil {
 		errs = append(errs, err)
 	}
-	if err := verifyPodContainersStatusResources(gotPod.Status.ContainerStatuses, wantCtrs); err != nil {
+	if err := VerifyPodContainersStatusResources(gotPod.Status.ContainerStatuses, wantCtrs); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -208,7 +232,7 @@ func VerifyPodLevelStatusResources(gotPod *v1.Pod, wantPodResources *v1.Resource
 	return utilerrors.NewAggregate(errs)
 }
 
-func verifyPodContainersStatusResources(gotCtrStatuses []v1.ContainerStatus, wantCtrs []v1.Container) error {
+func VerifyPodContainersStatusResources(gotCtrStatuses []v1.ContainerStatus, wantCtrs []v1.Container) error {
 	ginkgo.GinkgoHelper()
 
 	var errs []error
@@ -295,32 +319,35 @@ func addResourceList(des, src v1.ResourceList) {
 func VerifyPodContainersCgroupValues(ctx context.Context, f *framework.Framework, pod *v1.Pod, tcInfo []ResizableContainerInfo) error {
 	ginkgo.GinkgoHelper()
 
-	onCgroupv2 := cgroups.IsPodOnCgroupv2Node(f, pod)
+	onCgroupv2, err := cgroups.IsPodOnCgroupv2Node(ctx, f, pod, pod.Spec.Containers[0].Name)
+	if err != nil {
+		return err
+	}
 
 	var errs []error
 	for _, ci := range tcInfo {
 		tc := makeResizableContainer(ci)
-		errs = append(errs, cgroups.VerifyContainerCgroupValues(f, pod, &tc, onCgroupv2))
+		errs = append(errs, cgroups.VerifyContainerCgroupValues(ctx, f, pod, &tc, onCgroupv2))
 	}
 	return utilerrors.NewAggregate(errs)
 }
 
-func verifyPodRestarts(f *framework.Framework, pod *v1.Pod, wantInfo []ResizableContainerInfo) error {
+func VerifyPodRestarts(ctx context.Context, f *framework.Framework, pod *v1.Pod, wantInfo []ResizableContainerInfo) error {
 	ginkgo.GinkgoHelper()
 
 	initCtrStatuses, ctrStatuses := separateContainerStatuses(wantInfo)
 	errs := []error{}
-	if err := verifyContainerRestarts(f, pod, pod.Status.InitContainerStatuses, initCtrStatuses); err != nil {
+	if err := verifyContainerRestarts(ctx, f, pod, pod.Status.InitContainerStatuses, initCtrStatuses); err != nil {
 		errs = append(errs, err)
 	}
-	if err := verifyContainerRestarts(f, pod, pod.Status.ContainerStatuses, ctrStatuses); err != nil {
+	if err := verifyContainerRestarts(ctx, f, pod, pod.Status.ContainerStatuses, ctrStatuses); err != nil {
 		errs = append(errs, err)
 	}
 
 	return utilerrors.NewAggregate(errs)
 }
 
-func verifyContainerRestarts(f *framework.Framework, pod *v1.Pod, gotStatuses []v1.ContainerStatus, wantStatuses []v1.ContainerStatus) error {
+func verifyContainerRestarts(ctx context.Context, f *framework.Framework, pod *v1.Pod, gotStatuses []v1.ContainerStatus, wantStatuses []v1.ContainerStatus) error {
 	ginkgo.GinkgoHelper()
 
 	if len(gotStatuses) != len(wantStatuses) {
@@ -333,7 +360,7 @@ func verifyContainerRestarts(f *framework.Framework, pod *v1.Pod, gotStatuses []
 		if gotStatus.RestartCount != wantStatuses[i].RestartCount {
 			errs = append(errs, fmt.Errorf("unexpected number of restarts for container %s: got %d, want %d", gotStatus.Name, gotStatus.RestartCount, wantStatuses[i].RestartCount))
 		} else if gotStatus.RestartCount > 0 {
-			if err := verifyOomScoreAdj(f, pod, gotStatus.Name); err != nil {
+			if err := verifyOomScoreAdj(ctx, f, pod, gotStatus.Name); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -341,7 +368,7 @@ func verifyContainerRestarts(f *framework.Framework, pod *v1.Pod, gotStatuses []
 	return utilerrors.NewAggregate(errs)
 }
 
-func verifyOomScoreAdj(f *framework.Framework, pod *v1.Pod, containerName string) error {
+func verifyOomScoreAdj(ctx context.Context, f *framework.Framework, pod *v1.Pod, containerName string) error {
 	container := e2epod.FindContainerInPod(pod, containerName)
 	if container == nil {
 		return fmt.Errorf("failed to find container %s in pod %s", containerName, pod.Name)
@@ -356,9 +383,15 @@ func verifyOomScoreAdj(f *framework.Framework, pod *v1.Pod, containerName string
 	oomScoreAdj := kubeqos.GetContainerOOMScoreAdjust(pod, container, int64(nodeMemoryCapacity.Value()))
 	expectedOomScoreAdj := strconv.FormatInt(int64(oomScoreAdj), 10)
 
-	return cgroups.VerifyOomScoreAdjValue(f, pod, container.Name, expectedOomScoreAdj)
+	return framework.Gomega().Eventually(ctx, framework.HandleRetry(func(ctx context.Context) (error, error) {
+		return cgroups.VerifyOomScoreAdjValue(ctx, f, pod, container.Name, expectedOomScoreAdj), nil
+	})).WithTimeout(framework.PollShortTimeout).Should(gomega.Succeed())
 }
 
+// WaitForPodResizeActuation waits for the pod resize to complete and the pod to become ready.
+// If expectedContainers is non-empty, it also runs CheckPodResized to verify container cgroups,
+// status resources, and restart counts against expectedContainers. Pass nil to skip CheckPodResized
+// when verifying custom cgroup/status expectations (such as DRA-inflated limits) separately.
 func WaitForPodResizeActuation(ctx context.Context, f *framework.Framework, podClient *e2epod.PodClient, pod *v1.Pod, expectedContainers []ResizableContainerInfo) *v1.Pod {
 	ginkgo.GinkgoHelper()
 	// Wait for resize to complete.
@@ -373,13 +406,14 @@ func WaitForPodResizeActuation(ctx context.Context, f *framework.Framework, podC
 					return "resize is infeasible"
 				}, nil
 			}
-			// TODO: Replace this check with a combination of checking the status.observedGeneration
-			// and the resize status when available.
-			if resourceErrs := VerifyPodStatusResources(pod, expectedContainers); resourceErrs != nil {
+
+			if pod.Status.ObservedGeneration < pod.Generation {
 				return func() string {
-					return fmt.Sprintf("container status resources don't match expected: %v", formatErrors(resourceErrs))
+					return fmt.Sprintf("waiting for observedGeneration (%d) to catch up to generation (%d)",
+						pod.Status.ObservedGeneration, pod.Generation)
 				}, nil
 			}
+
 			// Wait for kubelet to clear the resize status conditions.
 			for _, c := range pod.Status.Conditions {
 				if c.Type == v1.PodResizePending || c.Type == v1.PodResizeInProgress {
@@ -388,20 +422,31 @@ func WaitForPodResizeActuation(ctx context.Context, f *framework.Framework, podC
 					}, nil
 				}
 			}
+
 			// Wait for the pod to be ready.
 			if !podutils.IsPodReady(pod) {
 				return func() string { return "pod is not ready" }, nil
 			}
+			if len(expectedContainers) > 0 {
+				if errs := CheckPodResized(ctx, f, pod, expectedContainers); len(errs) != 0 {
+					return func() string {
+						// Suppress managed fields to keep the failure log legible.
+						podCopy := pod.DeepCopy()
+						podCopy.ManagedFields = nil
+						return fmt.Sprintf("%s\nPod:\n%s", formatErrors(utilerrors.NewAggregate(errs)).Error(), framework.PrettyPrintJSON(podCopy))
+					}, nil
+				}
+			}
 			return nil, nil
-		})),
+		})), "wait for Pod %q in namespace %q to finish resizing", pod.Name, pod.Namespace,
 	)
 
 	resizedPod, err := framework.GetObject(podClient.Get, pod.Name, metav1.GetOptions{})(ctx)
-	framework.ExpectNoError(err, "failed to get resized pod")
+	framework.ExpectNoError(err, "get resized pod")
 	return resizedPod
 }
 
-func ExpectPodResized(ctx context.Context, f *framework.Framework, resizedPod *v1.Pod, expectedContainers []ResizableContainerInfo) {
+func CheckPodResized(ctx context.Context, f *framework.Framework, resizedPod *v1.Pod, expectedContainers []ResizableContainerInfo) []error {
 	ginkgo.GinkgoHelper()
 
 	// Verify Pod Containers Cgroup Values
@@ -438,7 +483,7 @@ func ExpectPodResized(ctx context.Context, f *framework.Framework, resizedPod *v
 		errs = append(errs, fmt.Errorf("container status resources don't match expected: %w", formatErrors(resourceErrs)))
 	}
 
-	if restartErrs := verifyPodRestarts(f, resizedPod, expectedContainers); restartErrs != nil {
+	if restartErrs := VerifyPodRestarts(ctx, f, resizedPod, expectedContainers); restartErrs != nil {
 		errs = append(errs, fmt.Errorf("container restart counts don't match expected: %w", formatErrors(restartErrs)))
 	}
 
@@ -449,22 +494,18 @@ func ExpectPodResized(ctx context.Context, f *framework.Framework, resizedPod *v
 		}
 	}
 
-	if len(errs) > 0 {
-		resizedPod.ManagedFields = nil // Suppress managed fields in error output.
-		framework.ExpectNoError(formatErrors(utilerrors.NewAggregate(errs)),
-			"Verifying pod resources resize state. Pod: %s", framework.PrettyPrintJSON(resizedPod))
-	}
+	return errs
 }
 
 func MakeResizePatch(originalContainers, desiredContainers []ResizableContainerInfo, originPodResources, desiredPodResources *v1.ResourceRequirements) []byte {
 	original, err := json.Marshal(MakePodWithResizableContainers("", "", "", originalContainers, originPodResources))
-	framework.ExpectNoError(err)
+	framework.ExpectNoError(err, "encode original Pod resize specification as JSON")
 
 	desired, err := json.Marshal(MakePodWithResizableContainers("", "", "", desiredContainers, desiredPodResources))
-	framework.ExpectNoError(err)
+	framework.ExpectNoError(err, "encode desired Pod resize specification as JSON")
 
 	patch, err := strategicpatch.CreateTwoWayMergePatch(original, desired, v1.Pod{})
-	framework.ExpectNoError(err)
+	framework.ExpectNoError(err, "create Pod resize patch")
 
 	return patch
 }
@@ -502,4 +543,11 @@ func formatErrors(err error) error {
 		errStrings[i] = err.Error()
 	}
 	return fmt.Errorf("[\n%s\n]", strings.Join(errStrings, ",\n"))
+}
+
+// RunDfInContainer executes `df -m <mountPath>` inside the specified container,
+// retrying exec errors (other than non-zero command exit codes) up to PollShortTimeout.
+func RunDfInContainer(ctx context.Context, f *framework.Framework, podName, containerName, mountPath string) (string, error) {
+	stdout, _, err := podexec.ExecCommandInContainerWithRetry(ctx, f, podName, containerName, "df", "-m", mountPath)
+	return stdout, err
 }

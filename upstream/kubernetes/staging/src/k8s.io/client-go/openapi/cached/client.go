@@ -32,11 +32,14 @@ type Client struct {
 }
 
 var (
+	//nolint:staticcheck // Intentionally using the old interface here.
 	_ openapi.Client            = &Client{}
 	_ openapi.ClientWithContext = &Client{}
 )
 
-// Deprecated: use NewClientWithContext instead.
+// NewClientWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use NewClientWithContext instead.
 func NewClient(other openapi.Client) openapi.Client {
 	return newClient(openapi.ToClientWithContext(other))
 }
@@ -51,7 +54,9 @@ func newClient(other openapi.ClientWithContext) *Client {
 	}
 }
 
-// Deprecated: use PathsWithContext instead.
+// PathsWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use PathsWithContext instead.
 func (c *Client) Paths() (map[string]openapi.GroupVersion, error) {
 	// For efficiency reasons in the *WithContext case this is a map to
 	// openapi.GroupVersionWithContext. But we know that all entries
@@ -65,6 +70,10 @@ func (c *Client) Paths() (map[string]openapi.GroupVersion, error) {
 }
 
 func (c *Client) PathsWithContext(ctx context.Context) (map[string]openapi.GroupVersionWithContext, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	c.once.Do(func() {
 		uncached, err := c.delegate.PathsWithContext(ctx)
 		if err != nil {

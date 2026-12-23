@@ -29,11 +29,11 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/flowcontrol"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
+	"k8s.io/ktesting"
 	"k8s.io/kubernetes/pkg/credentialprovider"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	"k8s.io/kubernetes/pkg/kubelet/images"
 	imagepullmanager "k8s.io/kubernetes/pkg/kubelet/images/pullmanager"
-	"k8s.io/kubernetes/test/utils/ktesting"
 	"k8s.io/utils/ptr"
 )
 
@@ -134,6 +134,37 @@ func TestGetImageRef(t *testing.T) {
 	imageRef, err := fakeManager.GetImageRef(tCtx, kubecontainer.ImageSpec{Image: image})
 	assert.NoError(t, err)
 	assert.Equal(t, image, imageRef)
+}
+
+// TestGetImageRefReturnsImageIdNotRepoDigest verifies that GetImageRef returns
+// Image.Id instead of RepoDigests to ensure content-based deduplication.
+// This prevents the same image pulled from different registries from being
+// treated as different images in pull record lookups.
+func TestGetImageRefReturnsImageIdNotRepoDigest(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	_, fakeImageService, fakeManager, err := createTestRuntimeManager(tCtx)
+	require.NoError(t, err)
+
+	// Simulate an image with both Id and RepoDigests set
+	// In a real scenario, the same image content pulled from different registries
+	// would have the same Id but different RepoDigests
+	imageID := "sha256:abcd1234"
+	repoDigest1 := "registry1.io/myimage@sha256:abcd1234"
+	repoDigest2 := "registry2.io/myimage@sha256:abcd1234"
+
+	fakeImageService.Lock()
+	fakeImageService.Images["myimage"] = &runtimeapi.Image{
+		Id:          imageID,
+		RepoDigests: []string{repoDigest1, repoDigest2},
+		RepoTags:    []string{"myimage:latest"},
+		Size:        1000,
+	}
+	fakeImageService.Unlock()
+
+	// GetImageRef should return the content-based Image.Id, not the location-based RepoDigest
+	imageRef, err := fakeManager.GetImageRef(tCtx, kubecontainer.ImageSpec{Image: "myimage"})
+	require.NoError(t, err)
+	assert.Equal(t, imageID, imageRef, "GetImageRef should return Image.Id for content-based deduplication")
 }
 
 func TestImageSize(t *testing.T) {
@@ -246,7 +277,8 @@ func TestImageStatsWithError(t *testing.T) {
 }
 
 func TestPullWithSecrets(t *testing.T) {
-	logger, tCtx := ktesting.NewTestContext(t)
+	tCtx := ktesting.Init(t)
+	logger := tCtx.Logger()
 	// auth value is equivalent to: "username":"passed-user","password":"passed-password"
 	dockerCfg := map[string]map[string]string{"index.docker.io/v1/": {"email": "passed-email", "auth": "cGFzc2VkLXVzZXI6cGFzc2VkLXBhc3N3b3Jk"}}
 	dockercfgContent, err := json.Marshal(dockerCfg)
@@ -359,7 +391,8 @@ func TestPullWithSecrets(t *testing.T) {
 }
 
 func TestPullWithSecretsWithError(t *testing.T) {
-	logger, tCtx := ktesting.NewTestContext(t)
+	tCtx := ktesting.Init(t)
+	logger := tCtx.Logger()
 
 	dockerCfg := map[string]map[string]map[string]string{
 		"auths": {

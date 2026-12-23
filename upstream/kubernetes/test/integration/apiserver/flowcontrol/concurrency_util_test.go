@@ -18,24 +18,19 @@ package flowcontrol
 
 import (
 	"context"
-	"fmt"
-	"io"
 	"math"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/prometheus/common/expfmt"
-	"github.com/prometheus/common/model"
-
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/component-base/metrics/testutil"
+	"k8s.io/ktesting"
 	"k8s.io/kubernetes/cmd/kube-apiserver/app/options"
 	"k8s.io/kubernetes/pkg/controlplane"
 	"k8s.io/kubernetes/test/integration/framework"
-	"k8s.io/kubernetes/test/utils/ktesting"
 )
 
 const (
@@ -122,7 +117,7 @@ func intervalMetricAvg(snapshot0, snapshot1 metricSnapshot, plLabel string) plMe
 }
 
 type noxuDelayingAuthorizer struct {
-	Authorizer authorizer.Authorizer
+	Authorizer authorizer.UnconditionalAuthorizer
 }
 
 func (d *noxuDelayingAuthorizer) Authorize(ctx context.Context, a authorizer.Attributes) (authorizer.Decision, string, error) {
@@ -130,6 +125,16 @@ func (d *noxuDelayingAuthorizer) Authorize(ctx context.Context, a authorizer.Att
 		time.Sleep(fakeworkDuration) // simulate fake work with sleep
 	}
 	return d.Authorizer.Authorize(ctx, a)
+}
+
+// ConditionsAwareAuthorize is not conditions-aware, converts the Authorize decision.
+func (d *noxuDelayingAuthorizer) ConditionsAwareAuthorize(ctx context.Context, a authorizer.Attributes) authorizer.ConditionsAwareDecision {
+	return authorizer.ConditionsAwareDecisionFromParts(d.Authorize(ctx, a))
+}
+
+// EvaluateConditions is not supported by this authorizer.
+func (*noxuDelayingAuthorizer) EvaluateConditions(_ context.Context, _ authorizer.ConditionsAwareDecision, _ authorizer.ConditionsData) (authorizer.Decision, string, error) {
+	return authorizer.DecisionDeny, "", authorizer.ErrorConditionEvaluationNotSupported
 }
 
 // TestConcurrencyIsolation tests the concurrency isolation between priority levels.
@@ -279,10 +284,9 @@ func TestConcurrencyIsolation(t *testing.T) {
 	// There are uncontrolled overheads that introduce noise into the system. The coefficient of variation (CV), that is,
 	// standard deviation divided by mean, for a class of traffic is a characterization of all the noise that applied to
 	// that class. We found that noxu1 generally had a much bigger CV than noxu2. This makes sense, because noxu1 probes
-	// more behavior --- the waiting in queues. So we take the minimum of the two as an indicator of the relative amount
-	// of noise that comes from all the other behavior. Currently, we use 3 times the experienced coefficient of variation
-	// as the margin of error.
-	margin := 3 * math.Min(noxu1LatStats.cv, noxu2LatStats.cv)
+	// more behavior --- the waiting in queues. Both are relevant, so we mix them to get the
+	// threshold to apply in this test.
+	margin := noxu1LatStats.cv + 2*noxu2LatStats.cv
 	t.Logf("Error margin is %v", margin)
 
 	isConcurrencyExpected := func(name string, observed float64, expected float64) bool {
@@ -308,48 +312,35 @@ func TestConcurrencyIsolation(t *testing.T) {
 }
 
 func getRequestMetricsSnapshot(c clientset.Interface) (metricSnapshot, error) {
-
 	resp, err := getMetrics(c)
 	if err != nil {
 		return nil, err
 	}
 
-	dec := expfmt.NewDecoder(strings.NewReader(string(resp)), expfmt.NewFormat(expfmt.TypeTextPlain))
-	decoder := expfmt.SampleDecoder{
-		Dec:  dec,
-		Opts: &expfmt.DecodeOptions{},
+	m := testutil.NewMetrics()
+	if err := testutil.ParseMetrics(resp, &m); err != nil {
+		return nil, err
 	}
 
 	snapshot := metricSnapshot{}
-
-	for {
-		var v model.Vector
-		if err := decoder.Decode(&v); err != nil {
-			if err == io.EOF {
-				// Expected loop termination condition.
-				return snapshot, nil
-			}
-			return nil, fmt.Errorf("failed decoding metrics: %v", err)
-		}
-		for _, metric := range v {
-			plLabel := string(metric.Metric[labelPriorityLevel])
-			entry := plMetrics{}
-			if v, ok := snapshot[plLabel]; ok {
-				entry = v
-			}
-			switch name := string(metric.Metric[model.MetricNameLabel]); name {
+	for metricName, samples := range m {
+		for _, sample := range samples {
+			plLabel := string(sample.Metric[testutil.LabelName(labelPriorityLevel)])
+			entry := snapshot[plLabel]
+			switch metricName {
 			case requestExecutionSecondsSumName:
-				entry.execSeconds.Sum = float64(metric.Value)
+				entry.execSeconds.Sum = float64(sample.Value)
 			case requestExecutionSecondsCountName:
-				entry.execSeconds.Count = int(metric.Value)
+				entry.execSeconds.Count = int(sample.Value)
 			case priorityLevelSeatUtilSumName:
-				entry.seatUtil.Sum = float64(metric.Value)
+				entry.seatUtil.Sum = float64(sample.Value)
 			case priorityLevelSeatUtilCountName:
-				entry.seatUtil.Count = int(metric.Value)
+				entry.seatUtil.Count = int(sample.Value)
 			case nominalConcurrencyLimitMetricsName:
-				entry.availableSeats = int(metric.Value)
+				entry.availableSeats = int(sample.Value)
 			}
 			snapshot[plLabel] = entry
 		}
 	}
+	return snapshot, nil
 }

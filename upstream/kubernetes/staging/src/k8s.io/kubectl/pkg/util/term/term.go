@@ -17,6 +17,7 @@ limitations under the License.
 package term
 
 import (
+	"errors"
 	"io"
 	"os"
 
@@ -66,15 +67,6 @@ func (t TTY) IsTerminalOut() bool {
 	return printers.IsTerminal(t.Out)
 }
 
-// IsTerminal returns whether the passed object is a terminal or not.
-// Deprecated: use printers.IsTerminal instead.
-var IsTerminal = printers.IsTerminal
-
-// AllowsColorOutput returns true if the specified writer is a terminal and
-// the process environment indicates color output is supported and desired.
-// Deprecated: use printers.AllowsColorOutput instead.
-var AllowsColorOutput = printers.AllowsColorOutput
-
 // Safe invokes the provided function and will attempt to ensure that when the
 // function returns (or a termination signal is sent) that the terminal state
 // is reset to the condition it was in prior to the function being invoked. If
@@ -112,4 +104,28 @@ func (t TTY) Safe(fn SafeFunc) error {
 
 		term.RestoreTerminal(inFd, state)
 	}).Run(fn)
+}
+
+type detachableReader struct {
+	escapeProxy io.Reader
+}
+
+func NewDetachableReader(r io.Reader, detachKeys string) (io.Reader, error) {
+	detachKeyBytes, err := term.ToBytes(detachKeys)
+	if err != nil {
+		return nil, err
+	}
+	return &detachableReader{
+		escapeProxy: term.NewEscapeProxy(r, detachKeyBytes),
+	}, nil
+}
+
+func (r *detachableReader) Read(p []byte) (n int, err error) {
+	n, err = r.escapeProxy.Read(p)
+	if errors.Is(err, term.EscapeError{}) {
+		// EscapeError is expected when the user types the detach key sequence, so we should not treat it as an error.
+		// Instead, we return io.EOF so that the attach session will end gracefully.
+		err = io.EOF
+	}
+	return n, err
 }

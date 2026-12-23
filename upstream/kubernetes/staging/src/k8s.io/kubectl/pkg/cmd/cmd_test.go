@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -165,6 +167,10 @@ func TestKubectlSubcommandShadowPlugin(t *testing.T) {
 			if !cmp.Equal(pluginsHandler.withArgs, test.expectPluginArgs, cmpopts.EquateEmpty()) {
 				t.Fatalf("unexpected plugin execution args: expected %q, got %q", test.expectPluginArgs, pluginsHandler.withArgs)
 			}
+
+			if pluginsHandler.executed {
+				expectKubectlPathEnvironmentVariable(t, pluginsHandler.withEnv)
+			}
 		})
 	}
 }
@@ -297,7 +303,38 @@ func TestKubectlCommandHandlesPlugins(t *testing.T) {
 			if !cmp.Equal(pluginsHandler.withArgs, test.expectPluginArgs, cmpopts.EquateEmpty()) {
 				t.Fatalf("unexpected plugin execution args: expected %q, got %q", test.expectPluginArgs, pluginsHandler.withArgs)
 			}
+
+			if pluginsHandler.executed {
+				expectKubectlPathEnvironmentVariable(t, pluginsHandler.withEnv)
+			}
 		})
+	}
+}
+
+func TestPluginEnvironmentReplacesKubectlPath(t *testing.T) {
+	t.Setenv("KUBECTL_PATH", "some-other-value")
+	env, err := pluginEnvironment()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	expectKubectlPathEnvironmentVariable(t, env)
+}
+
+func expectKubectlPathEnvironmentVariable(t *testing.T, env []string) {
+	t.Helper()
+	kubectlPaths := slices.DeleteFunc(env, func(e string) bool {
+		return !strings.HasPrefix(e, "KUBECTL_PATH=")
+	})
+	if len(kubectlPaths) > 1 {
+		t.Fatalf("unexpected multiple KUBECTL_PATH environment variables: got %q", kubectlPaths)
+	}
+	if len(kubectlPaths) == 0 {
+		t.Fatalf("unexpected missing KUBECTL_PATH environment variable")
+	}
+	if executable, err := os.Executable(); err != nil {
+		t.Fatalf("unexpected error when getting executable path: %v", err)
+	} else if kubectlPaths[0] != fmt.Sprintf("KUBECTL_PATH=%s", executable) {
+		t.Fatalf("unexpected KUBECTL_PATH environment variable value: expected %q, got %q", fmt.Sprintf("KUBECTL_PATH=%s", executable), kubectlPaths[0])
 	}
 }
 
@@ -357,4 +394,31 @@ func (h *testPluginHandler) Execute(executablePath string, cmdArgs, env []string
 	h.withArgs = cmdArgs
 	h.withEnv = env
 	return nil
+}
+
+func TestGetLogVerbosity(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "no verbosity flag", args: []string{"kubectl", "get", "pods"}, want: "0"},
+		{name: "long flag with equals", args: []string{"kubectl", "get", "pods", "--v=8"}, want: "8"},
+		{name: "short flag with equals", args: []string{"kubectl", "get", "pods", "-v=8"}, want: "8"},
+		{name: "long flag with separate value", args: []string{"kubectl", "get", "pods", "--v", "8"}, want: "8"},
+		{name: "short flag with separate value", args: []string{"kubectl", "get", "pods", "-v", "8"}, want: "8"},
+		{name: "flag after double dash is ignored", args: []string{"kubectl", "exec", "foo", "--", "cmd", "-v=8"}, want: "0"},
+		{name: "label value containing -v=", args: []string{"kubectl", "label", "pod", "foo", "tier-v=8"}, want: "0"},
+		{name: "real flag after label value containing -v=", args: []string{"kubectl", "label", "pod", "foo", "tier-v=8", "-v=3"}, want: "3"},
+		{name: "real flag before label value containing -v=", args: []string{"kubectl", "label", "pod", "foo", "-v=3", "tier-v=8"}, want: "3"},
+		{name: "selector value containing -v=", args: []string{"kubectl", "get", "pods", "-l", "app-v=9"}, want: "0"},
+		{name: "flag value containing -v=", args: []string{"kubectl", "get", "pods", "--selector=app-v=9"}, want: "0"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := GetLogVerbosity(tc.args); got != tc.want {
+				t.Errorf("GetLogVerbosity(%q) = %q, want %q", tc.args, got, tc.want)
+			}
+		})
+	}
 }

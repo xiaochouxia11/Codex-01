@@ -25,8 +25,19 @@ source "${CODEGEN_PKG}/kube_codegen.sh"
 
 THIS_PKG="k8s.io/apiextensions-apiserver"
 
+# The external API types and their clients live in the k8s.io/apiextensions-api
+# staging module; their OpenAPI definitions and conversions live here.
+TYPES_ROOT="${SCRIPT_ROOT}/../apiextensions-api"
+TYPES_PKG="k8s.io/apiextensions-api"
+
 kube::codegen::gen_helpers \
     --boilerplate "${SCRIPT_ROOT}/hack/boilerplate.go.txt" \
+    --lint-rules known-tags-only,require-explicit-disablement \
+    "${TYPES_ROOT}/pkg"
+
+kube::codegen::gen_helpers \
+    --boilerplate "${SCRIPT_ROOT}/hack/boilerplate.go.txt" \
+    --lint-rules known-tags-only,require-explicit-disablement \
     "${SCRIPT_ROOT}/pkg"
 
 if [[ -n "${API_KNOWN_VIOLATIONS_DIR:-}" ]]; then
@@ -38,6 +49,8 @@ fi
 
 kube::codegen::gen_openapi \
     --extra-pkgs k8s.io/api/autoscaling/v1 `# needed for Scale type` \
+    --extra-pkgs "${TYPES_PKG}/pkg/apis/apiextensions/v1" \
+    --extra-pkgs "${TYPES_PKG}/pkg/apis/apiextensions/v1beta1" \
     --output-dir "${SCRIPT_ROOT}/pkg/generated/openapi" \
     --output-pkg "${THIS_PKG}/pkg/generated/openapi" \
     --report-filename "${report_filename:-"/dev/null"}" \
@@ -49,9 +62,11 @@ kube::codegen::gen_openapi \
 kube::codegen::gen_client \
     --with-watch \
     --with-applyconfig \
-    --output-dir "${SCRIPT_ROOT}/pkg/client" \
-    --output-pkg "${THIS_PKG}/pkg/client" \
+    --applyconfig-openapi-schema <(go run k8s.io/apiextensions-apiserver/pkg/generated/openapi/cmd/models-schema) \
+    --output-dir "${TYPES_ROOT}/pkg/client" \
+    --output-pkg "${TYPES_PKG}/pkg/client" \
     --versioned-name "clientset" \
     --boilerplate "${SCRIPT_ROOT}/hack/boilerplate.go.txt" \
     --prefers-protobuf \
-    "${SCRIPT_ROOT}/pkg/apis"
+    --lint-rules known-tags-only,require-explicit-disablement \
+    "${TYPES_ROOT}/pkg/apis"

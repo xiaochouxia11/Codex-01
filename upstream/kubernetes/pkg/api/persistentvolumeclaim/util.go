@@ -19,10 +19,10 @@ package persistentvolumeclaim
 import (
 	"fmt"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/kubernetes/pkg/apis/core"
-	"k8s.io/kubernetes/pkg/apis/core/helper"
 	"k8s.io/kubernetes/pkg/features"
 )
 
@@ -32,6 +32,11 @@ const (
 	deprecatedStorageClassAnnotationsMsg        = `deprecated since v1.8; use "storageClassName" attribute instead`
 )
 
+func hasFractionalBytes(value resource.Quantity) bool {
+	_, exact := value.AsScale(0)
+	return !exact
+}
+
 // DropDisabledFields removes disabled fields from the pvc spec.
 // This should be called from PrepareForCreate/PrepareForUpdate for all resources containing a pvc spec.
 func DropDisabledFields(pvcSpec, oldPVCSpec *core.PersistentVolumeClaimSpec) {
@@ -40,14 +45,6 @@ func DropDisabledFields(pvcSpec, oldPVCSpec *core.PersistentVolumeClaimSpec) {
 	if !utilfeature.DefaultFeatureGate.Enabled(features.VolumeAttributesClass) {
 		if oldPVCSpec == nil || oldPVCSpec.VolumeAttributesClassName == nil {
 			pvcSpec.VolumeAttributesClassName = nil
-		}
-	}
-
-	// Drop the contents of the dataSourceRef field if the AnyVolumeDataSource
-	// feature gate is disabled.
-	if !utilfeature.DefaultFeatureGate.Enabled(features.AnyVolumeDataSource) {
-		if !dataSourceRefInUse(oldPVCSpec) {
-			pvcSpec.DataSourceRef = nil
 		}
 	}
 
@@ -68,8 +65,6 @@ func DropDisabledFields(pvcSpec, oldPVCSpec *core.PersistentVolumeClaimSpec) {
 // and the dataSourceRef field is not filled in, then we will drop "invalid" data sources
 // (anything other than a PVC or a VolumeSnapshot) from this request as if an empty PVC had
 // been requested.
-// This should be called after DropDisabledFields so that if the AnyVolumeDataSource feature
-// gate is disabled, dataSourceRef will be forced to empty, ensuring pre-1.22 behavior.
 // This should be called before NormalizeDataSources, so that data sources other than PVCs
 // and VolumeSnapshots can only be set through the dataSourceRef field and not the dataSource
 // field.
@@ -108,12 +103,9 @@ func DropDisabledFieldsFromStatus(pvc, oldPVC *core.PersistentVolumeClaim) {
 		}
 	}
 
-	if !utilfeature.DefaultFeatureGate.Enabled(features.RecoverVolumeExpansionFailure) {
-		if !helper.ClaimContainsAllocatedResources(oldPVC) {
-			pvc.Status.AllocatedResources = nil
-		}
-		if !helper.ClaimContainsAllocatedResourceStatus(oldPVC) {
-			pvc.Status.AllocatedResourceStatuses = nil
+	if !utilfeature.DefaultFeatureGate.Enabled(features.CSIVolumeHealth) {
+		if oldPVC == nil || oldPVC.Status.HealthStatus == nil {
+			pvc.Status.HealthStatus = nil
 		}
 	}
 }
@@ -160,10 +152,6 @@ func dataSourceRefInUse(oldPVCSpec *core.PersistentVolumeClaimSpec) bool {
 // as long as both are not explicitly set.
 // This should be used by creates/gets of PVCs, but not updates
 func NormalizeDataSources(pvcSpec *core.PersistentVolumeClaimSpec) {
-	// Don't enable this behavior if the feature gate is not on
-	if !utilfeature.DefaultFeatureGate.Enabled(features.AnyVolumeDataSource) {
-		return
-	}
 	if pvcSpec.DataSource != nil && pvcSpec.DataSourceRef == nil {
 		// Using the old way of setting a data source
 		pvcSpec.DataSourceRef = &core.TypedObjectReference{
@@ -215,13 +203,13 @@ func GetWarningsForPersistentVolumeClaimSpec(fieldPath *field.Path, pvSpec core.
 
 	var warnings []string
 	requestValue := pvSpec.Resources.Requests[core.ResourceStorage]
-	if requestValue.MilliValue()%int64(1000) != int64(0) {
+	if hasFractionalBytes(requestValue) {
 		warnings = append(warnings, fmt.Sprintf(
 			"%s: fractional byte value %q is invalid, must be an integer",
 			fieldPath.Child("resources").Child("requests").Key(core.ResourceStorage.String()), requestValue.String()))
 	}
 	limitValue := pvSpec.Resources.Limits[core.ResourceStorage]
-	if limitValue.MilliValue()%int64(1000) != int64(0) {
+	if hasFractionalBytes(limitValue) {
 		warnings = append(warnings, fmt.Sprintf(
 			"%s: fractional byte value %q is invalid, must be an integer",
 			fieldPath.Child("resources").Child("limits").Key(core.ResourceStorage.String()), limitValue.String()))

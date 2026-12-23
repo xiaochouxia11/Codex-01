@@ -24,25 +24,22 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strings"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
 	genericfeatures "k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/quota/v1/generic"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/discovery"
-	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/metadata"
 	restclient "k8s.io/client-go/rest"
-	cpnames "k8s.io/cloud-provider/names"
 	"k8s.io/component-base/featuregate"
 	"k8s.io/controller-manager/controller"
 	csitrans "k8s.io/csi-translation-lib"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/cmd/kube-controller-manager/names"
 	pkgcontroller "k8s.io/kubernetes/pkg/controller"
-	"k8s.io/kubernetes/pkg/controller/devicetainteviction"
 	endpointcontroller "k8s.io/kubernetes/pkg/controller/endpoint"
 	"k8s.io/kubernetes/pkg/controller/garbagecollector"
 	namespacecontroller "k8s.io/kubernetes/pkg/controller/namespace"
@@ -52,7 +49,6 @@ import (
 	lifecyclecontroller "k8s.io/kubernetes/pkg/controller/nodelifecycle"
 	"k8s.io/kubernetes/pkg/controller/podgc"
 	replicationcontroller "k8s.io/kubernetes/pkg/controller/replication"
-	"k8s.io/kubernetes/pkg/controller/resourceclaim"
 	resourcequotacontroller "k8s.io/kubernetes/pkg/controller/resourcequota"
 	serviceaccountcontroller "k8s.io/kubernetes/pkg/controller/serviceaccount"
 	"k8s.io/kubernetes/pkg/controller/storageversiongc"
@@ -80,19 +76,6 @@ const (
 	// defaultNodeMaskCIDRIPv6 is default mask size for IPv6 node cidr
 	defaultNodeMaskCIDRIPv6 = 64
 )
-
-func newServiceLBControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:    cpnames.ServiceLBController,
-		aliases: []string{"service"},
-		constructor: func(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-			logger := klog.FromContext(ctx)
-			logger.Info("Warning: service-controller is set, but no cloud provider functionality is available in kube-controller-manger (KEP-2395). Will not configure service controller.")
-			return nil, nil
-		},
-		isCloudProviderController: true,
-	}
-}
 
 func newNodeIpamControllerDescriptor() *ControllerDescriptor {
 	return &ControllerDescriptor{
@@ -192,22 +175,21 @@ func newNodeLifecycleController(ctx context.Context, controllerContext Controlle
 		return nil, err
 	}
 
-	nlc, err := lifecyclecontroller.NewNodeLifecycleController(
-		ctx,
-		controllerContext.InformerFactory.Coordination().V1().Leases(),
-		controllerContext.InformerFactory.Core().V1().Pods(),
-		controllerContext.InformerFactory.Core().V1().Nodes(),
-		controllerContext.InformerFactory.Apps().V1().DaemonSets(),
+	nlc, err := lifecyclecontroller.NewNodeLifecycleController(ctx, lifecyclecontroller.ControllerOptions{
+		LeaseInformer:     controllerContext.InformerFactory.Coordination().V1().Leases(),
+		PodInformer:       controllerContext.InformerFactory.Core().V1().Pods(),
+		NodeInformer:      controllerContext.InformerFactory.Core().V1().Nodes(),
+		DaemonSetInformer: controllerContext.InformerFactory.Apps().V1().DaemonSets(),
 		// node lifecycle controller uses existing cluster role from node-controller
-		client,
-		controllerContext.ComponentConfig.KubeCloudShared.NodeMonitorPeriod.Duration,
-		controllerContext.ComponentConfig.NodeLifecycleController.NodeStartupGracePeriod.Duration,
-		controllerContext.ComponentConfig.NodeLifecycleController.NodeMonitorGracePeriod.Duration,
-		controllerContext.ComponentConfig.NodeLifecycleController.NodeEvictionRate,
-		controllerContext.ComponentConfig.NodeLifecycleController.SecondaryNodeEvictionRate,
-		controllerContext.ComponentConfig.NodeLifecycleController.LargeClusterSizeThreshold,
-		controllerContext.ComponentConfig.NodeLifecycleController.UnhealthyZoneThreshold,
-	)
+		KubeClient:                  client,
+		NodeMonitorPeriod:           controllerContext.ComponentConfig.NodeLifecycleController.NodeMonitorPeriod.Duration,
+		NodeStartupGracePeriod:      controllerContext.ComponentConfig.NodeLifecycleController.NodeStartupGracePeriod.Duration,
+		NodeMonitorGracePeriod:      controllerContext.ComponentConfig.NodeLifecycleController.NodeMonitorGracePeriod.Duration,
+		EvictionLimiterQPS:          controllerContext.ComponentConfig.NodeLifecycleController.NodeEvictionRate,
+		SecondaryEvictionLimiterQPS: controllerContext.ComponentConfig.NodeLifecycleController.SecondaryNodeEvictionRate,
+		LargeClusterThreshold:       controllerContext.ComponentConfig.NodeLifecycleController.LargeClusterSizeThreshold,
+		UnhealthyZoneThreshold:      controllerContext.ComponentConfig.NodeLifecycleController.UnhealthyZoneThreshold,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -221,9 +203,6 @@ func newTaintEvictionControllerDescriptor() *ControllerDescriptor {
 	return &ControllerDescriptor{
 		name:        names.TaintEvictionController,
 		constructor: newTaintEvictionController,
-		requiredFeatureGates: []featuregate.Feature{
-			features.SeparateTaintEvictionController,
-		},
 	}
 }
 
@@ -248,67 +227,6 @@ func newTaintEvictionController(ctx context.Context, controllerContext Controlle
 	return newControllerLoop(tec.Run, controllerName), nil
 }
 
-func newDeviceTaintEvictionControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.DeviceTaintEvictionController,
-		constructor: newDeviceTaintEvictionController,
-		requiredFeatureGates: []featuregate.Feature{
-			// TODO update app.TestFeatureGatedControllersShouldNotDefineAliases when removing these feature gates.
-			features.DynamicResourceAllocation,
-			features.DRADeviceTaints,
-		},
-	}
-}
-
-func newDeviceTaintEvictionController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient(names.DeviceTaintEvictionController)
-	if err != nil {
-		return nil, err
-	}
-
-	deviceTaintEvictionController := devicetainteviction.New(
-		client,
-		controllerContext.InformerFactory.Core().V1().Pods(),
-		controllerContext.InformerFactory.Resource().V1().ResourceClaims(),
-		controllerContext.InformerFactory.Resource().V1().ResourceSlices(),
-		controllerContext.InformerFactory.Resource().V1alpha3().DeviceTaintRules(),
-		controllerContext.InformerFactory.Resource().V1().DeviceClasses(),
-		controllerName,
-	)
-	return newControllerLoop(func(ctx context.Context) {
-		if err := deviceTaintEvictionController.Run(ctx, int(controllerContext.ComponentConfig.DeviceTaintEvictionController.ConcurrentSyncs)); err != nil {
-			klog.FromContext(ctx).Error(err, "Device taint processing leading to Pod eviction failed and is now paused")
-		}
-		<-ctx.Done()
-	}, controllerName), nil
-}
-
-func newCloudNodeLifecycleControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:    cpnames.CloudNodeLifecycleController,
-		aliases: []string{"cloud-node-lifecycle"},
-		constructor: func(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-			logger := klog.FromContext(ctx)
-			logger.Info("Warning: node-controller is set, but no cloud provider functionality is available in kube-controller-manger (KEP-2395). Will not configure node lifecyle controller.")
-			return nil, nil
-		},
-		isCloudProviderController: true,
-	}
-}
-
-func newNodeRouteControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:    cpnames.NodeRouteController,
-		aliases: []string{"route"},
-		constructor: func(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-			logger := klog.FromContext(ctx)
-			logger.Info("Warning: configure-cloud-routes is set, but no cloud provider functionality is available in kube-controller-manger (KEP-2395). Will not configure cloud provider routes.")
-			return nil, nil
-		},
-		isCloudProviderController: true,
-	}
-}
-
 func newPersistentVolumeBinderControllerDescriptor() *ControllerDescriptor {
 	return &ControllerDescriptor{
 		name:        names.PersistentVolumeBinderController,
@@ -324,6 +242,11 @@ func newPersistentVolumeBinderController(ctx context.Context, controllerContext 
 		return nil, fmt.Errorf("failed to probe volume plugins when starting persistentvolume controller: %w", err)
 	}
 
+	metricsPlugins, err := ProbePersistentVolumePlugins(logger, controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeConfiguration)
+	if err != nil {
+		return nil, fmt.Errorf("failed to probe metrics volume plugins when starting persistentvolume controller: %w", err)
+	}
+
 	client, err := controllerContext.NewClient("persistent-volume-binder")
 	if err != nil {
 		return nil, err
@@ -333,6 +256,7 @@ func newPersistentVolumeBinderController(ctx context.Context, controllerContext 
 		KubeClient:                client,
 		SyncPeriod:                controllerContext.ComponentConfig.PersistentVolumeBinderController.PVClaimBinderSyncPeriod.Duration,
 		VolumePlugins:             plugins,
+		MetricsVolumePlugins:      metricsPlugins,
 		VolumeInformer:            controllerContext.InformerFactory.Core().V1().PersistentVolumes(),
 		ClaimInformer:             controllerContext.InformerFactory.Core().V1().PersistentVolumeClaims(),
 		ClassInformer:             controllerContext.InformerFactory.Storage().V1().StorageClasses(),
@@ -383,7 +307,7 @@ func newPersistentVolumeAttachDetachController(ctx context.Context, controllerCo
 		csiDriverInformer,
 		controllerContext.InformerFactory.Storage().V1().VolumeAttachments(),
 		plugins,
-		GetDynamicPluginProber(controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeConfiguration),
+		GetDynamicPluginProber(ctx, controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeConfiguration),
 		controllerContext.ComponentConfig.AttachDetachController.DisableAttachDetachReconcilerSync,
 		controllerContext.ComponentConfig.AttachDetachController.ReconcilerSyncLoopPeriod.Duration,
 		controllerContext.ComponentConfig.AttachDetachController.DisableForceDetachOnTimeout,
@@ -457,42 +381,6 @@ func newEphemeralVolumeController(ctx context.Context, controllerContext Control
 
 	return newControllerLoop(func(ctx context.Context) {
 		ephemeralController.Run(ctx, int(controllerContext.ComponentConfig.EphemeralVolumeController.ConcurrentEphemeralVolumeSyncs))
-	}, controllerName), nil
-}
-
-func newResourceClaimControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.ResourceClaimController,
-		aliases:     []string{"resource-claim-controller"},
-		constructor: newResourceClaimController,
-		requiredFeatureGates: []featuregate.Feature{
-			features.DynamicResourceAllocation, // TODO update app.TestFeatureGatedControllersShouldNotDefineAliases when removing this feature
-		},
-	}
-}
-
-func newResourceClaimController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("resource-claim-controller")
-	if err != nil {
-		return nil, err
-	}
-
-	ephemeralController, err := resourceclaim.NewController(
-		klog.FromContext(ctx),
-		resourceclaim.Features{
-			AdminAccess:     utilfeature.DefaultFeatureGate.Enabled(features.DRAAdminAccess),
-			PrioritizedList: utilfeature.DefaultFeatureGate.Enabled(features.DRAPrioritizedList),
-		},
-		client,
-		controllerContext.InformerFactory.Core().V1().Pods(),
-		controllerContext.InformerFactory.Resource().V1().ResourceClaims(),
-		controllerContext.InformerFactory.Resource().V1().ResourceClaimTemplates())
-	if err != nil {
-		return nil, fmt.Errorf("failed to init resource claim controller: %w", err)
-	}
-
-	return newControllerLoop(func(ctx context.Context) {
-		ephemeralController.Run(ctx, int(controllerContext.ComponentConfig.ResourceClaimController.ConcurrentSyncs))
 	}, controllerName), nil
 }
 
@@ -639,27 +527,15 @@ func newNamespaceController(ctx context.Context, controllerContext ControllerCon
 	// the namespace cleanup controller is very chatty.  It makes lots of discovery calls and then it makes lots of delete calls
 	// the ratelimiter negatively affects its speed.  Deleting 100 total items in a namespace (that's only a few of each resource
 	// including events), takes ~10 seconds by default.
-	nsKubeconfig, err := controllerContext.NewClientConfig("namespace-controller")
+	clientConnection := controllerContext.ComponentConfig.Generic.ClientConnection
+	nsClientBuilder := controllerContext.ClientBuilder.WithRateLimits(clientConnection.QPS*20, int(clientConnection.Burst)*100)
+
+	namespaceKubeClient, err := nsClientBuilder.Client("namespace-controller")
 	if err != nil {
 		return nil, err
 	}
 
-	nsKubeconfig.QPS *= 20
-	nsKubeconfig.Burst *= 100
-
-	namespaceKubeClient, err := clientset.NewForConfig(nsKubeconfig)
-	if err != nil {
-		return nil, err
-	}
-
-	return newModifiedNamespaceController(ctx, controllerContext, controllerName, namespaceKubeClient, nsKubeconfig)
-}
-
-func newModifiedNamespaceController(
-	ctx context.Context, controllerContext ControllerContext, controllerName string,
-	namespaceKubeClient clientset.Interface, nsKubeconfig *restclient.Config,
-) (Controller, error) {
-	metadataClient, err := metadata.NewForConfig(nsKubeconfig)
+	metadataClient, err := nsClientBuilder.MetadataClient("namespace-controller")
 	if err != nil {
 		return nil, err
 	}
@@ -675,9 +551,9 @@ func newModifiedNamespaceController(
 		controllerContext.ComponentConfig.NamespaceController.NamespaceSyncPeriod.Duration,
 		v1.FinalizerKubernetes,
 	)
-	return newControllerLoop(func(ctx context.Context) {
+	return newPausableControllerLoop(func(ctx context.Context) {
 		namespaceController.Run(ctx, int(controllerContext.ComponentConfig.NamespaceController.ConcurrentNamespaceSyncs))
-	}, controllerName), nil
+	}, controllerName, namespaceController), nil
 }
 
 func newServiceAccountControllerDescriptor() *ControllerDescriptor {
@@ -693,10 +569,9 @@ func newServiceAccountController(ctx context.Context, controllerContext Controll
 	if err != nil {
 		return nil, err
 	}
-	logger := klog.FromContext(ctx)
 
 	sac, err := serviceaccountcontroller.NewServiceAccountsController(
-		logger,
+		ctx,
 		controllerContext.InformerFactory.Core().V1().ServiceAccounts(),
 		controllerContext.InformerFactory.Core().V1().Namespaces(),
 		client,
@@ -768,15 +643,21 @@ func newGarbageCollectorController(ctx context.Context, controllerContext Contro
 		return nil, fmt.Errorf("failed to create the discovery client: %w", err)
 	}
 
-	config, err := controllerContext.NewClientConfig("generic-garbage-collector")
+	// Increase garbage collector controller's throughput: each object deletion takes two API calls,
+	// so to get |config.QPS| deletion rate we need to allow 2x more requests for this controller.
+	clientConnection := controllerContext.ComponentConfig.Generic.ClientConnection
+	gcConfig, err := clientConfig(controllerContext.ClientBuilder.WithRateLimits(clientConnection.QPS*2, int(clientConnection.Burst)), "generic-garbage-collector")
 	if err != nil {
 		return nil, err
 	}
-
-	// Increase garbage collector controller's throughput: each object deletion takes two API calls,
-	// so to get |config.QPS| deletion rate we need to allow 2x more requests for this controller.
-	config.QPS *= 2
-	metadataClient, err := metadata.NewForConfig(config)
+	gcHTTPClient, err := restclient.HTTPClientFor(gcConfig)
+	if err != nil {
+		return nil, err
+	}
+	gcHTTPClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return fmt.Errorf("unexpected redirect to %q", req.URL.String())
+	}
+	metadataClient, err := metadata.NewForConfigAndClient(gcConfig, gcHTTPClient)
 	if err != nil {
 		return nil, err
 	}
@@ -835,7 +716,7 @@ func newPersistentVolumeClaimProtectionController(ctx context.Context, controlle
 	}
 
 	pvcProtectionController, err := pvcprotection.NewPVCProtectionController(
-		klog.FromContext(ctx),
+		ctx,
 		controllerContext.InformerFactory.Core().V1().PersistentVolumeClaims(),
 		controllerContext.InformerFactory.Core().V1().Pods(),
 		client,
@@ -863,11 +744,14 @@ func newPersistentVolumeProtectionController(ctx context.Context, controllerCont
 		return nil, err
 	}
 
-	pvpc := pvprotection.NewPVProtectionController(
-		klog.FromContext(ctx),
+	pvpc, err := pvprotection.NewPVProtectionController(
+		ctx,
 		controllerContext.InformerFactory.Core().V1().PersistentVolumes(),
 		client,
 	)
+	if err != nil {
+		return nil, err
+	}
 	return newControllerLoop(func(ctx context.Context) {
 		pvpc.Run(ctx, 1)
 	}, controllerName), nil
@@ -890,7 +774,7 @@ func newVolumeAttributesClassProtectionController(ctx context.Context, controlle
 	}
 
 	vacProtectionController, err := vacprotection.NewVACProtectionController(
-		klog.FromContext(ctx),
+		ctx,
 		client,
 		controllerContext.InformerFactory.Core().V1().PersistentVolumeClaims(),
 		controllerContext.InformerFactory.Core().V1().PersistentVolumes(),
@@ -1137,7 +1021,7 @@ func newSELinuxWarningController(ctx context.Context, controllerContext Controll
 		controllerContext.InformerFactory.Core().V1().PersistentVolumes(),
 		csiDriverInformer,
 		plugins,
-		GetDynamicPluginProber(controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeConfiguration),
+		GetDynamicPluginProber(ctx, controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeConfiguration),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to start SELinux warning controller: %w", err)

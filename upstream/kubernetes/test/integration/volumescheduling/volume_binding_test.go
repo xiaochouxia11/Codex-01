@@ -30,17 +30,20 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/informers"
+	"k8s.io/client-go/ktesting"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/kubernetes/pkg/controller/volume/persistentvolume"
 	"k8s.io/kubernetes/pkg/volume"
 	volumetest "k8s.io/kubernetes/pkg/volume/testing"
+	schedulerutils "k8s.io/kubernetes/test/integration/scheduler"
 	testutil "k8s.io/kubernetes/test/integration/util"
 	imageutils "k8s.io/kubernetes/test/utils/image"
 )
@@ -50,6 +53,7 @@ type testConfig struct {
 	ns       string
 	stop     <-chan struct{}
 	teardown func()
+	testCtx  *schedulerutils.TestContext
 }
 
 var (
@@ -522,7 +526,7 @@ func testVolumeBindingWithAffinity(t *testing.T, anti bool, numNodes, numPods, n
 	pvcs := []*v1.PersistentVolumeClaim{}
 
 	// Create PVs for the first node
-	for i := 0; i < numPVsFirstNode; i++ {
+	for i := range numPVsFirstNode {
 		pv := makePV(fmt.Sprintf("pv-node1-%v", i), classWait, "", "", node1)
 		if pv, err := config.client.CoreV1().PersistentVolumes().Create(context.TODO(), pv, metav1.CreateOptions{}); err != nil {
 			t.Fatalf("Failed to create PersistentVolume %q: %v", pv.Name, err)
@@ -538,7 +542,7 @@ func testVolumeBindingWithAffinity(t *testing.T, anti bool, numNodes, numPods, n
 	}
 
 	// Create pods
-	for i := 0; i < numPods; i++ {
+	for i := range numPods {
 		// Create one pvc per pod
 		pvc := makePVC(fmt.Sprintf("pvc-%v", i), config.ns, &classWait, "")
 		if pvc, err := config.client.CoreV1().PersistentVolumeClaims(config.ns).Create(context.TODO(), pvc, metav1.CreateOptions{}); err != nil {
@@ -662,7 +666,7 @@ func TestPVAffinityConflict(t *testing.T) {
 		markNodeAffinity,
 		markNodeSelector,
 	}
-	for i := 0; i < len(nodeMarkers); i++ {
+	for i := range nodeMarkers {
 		podName := "local-pod-" + strconv.Itoa(i+1)
 		pod := makePod(podName, config.ns, []string{"local-pvc"})
 		nodeMarkers[i].(func(*v1.Pod, string))(pod, "node-2")
@@ -988,8 +992,8 @@ func TestCapacity(t *testing.T) {
 func TestRescheduleProvisioning(t *testing.T) {
 	testCtx := testutil.InitTestAPIServer(t, "reschedule-volume-provision", nil)
 
-	clientset := testCtx.ClientSet
-	ns := testCtx.NS.Name
+	clientset := testCtx.Client()
+	ns := testCtx.Namespace()
 
 	defer func() {
 		deleteTestObjects(clientset, ns, metav1.DeleteOptions{})
@@ -1028,9 +1032,9 @@ func TestRescheduleProvisioning(t *testing.T) {
 	}
 
 	// Start controller.
-	go ctrl.Run(testCtx.Ctx)
-	informerFactory.Start(testCtx.Ctx.Done())
-	informerFactory.WaitForCacheSync(testCtx.Ctx.Done())
+	go ctrl.Run(testCtx)
+	informerFactory.StartWithContext(testCtx)
+	informerFactory.WaitForCacheSync(testCtx.Done())
 
 	// Validate that the annotation is removed by controller for provision reschedule.
 	if err := waitForProvisionAnn(clientset, pvc, false); err != nil {
@@ -1038,26 +1042,86 @@ func TestRescheduleProvisioning(t *testing.T) {
 	}
 }
 
+func TestPreemptionDuringVolumeBinding(t *testing.T) {
+	testCtx := schedulerutils.InitTestSchedulerWithOptions(t, testutil.InitTestAPIServer(t, "volume-preemption-", nil), 0)
+	schedulerutils.SyncSchedulerInformerFactory(testCtx)
+	go testCtx.Scheduler.Run(testCtx.SchedulerCtx)
+	ctx, client, ns := testCtx, testCtx.Client(), testCtx.Namespace()
+
+	node := makeNode(1)
+	node.Status.Capacity[v1.ResourcePods] = resource.MustParse("1")
+	if _, err := client.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Leave provisioning pending so preemption happens after the selected-node
+	// API update, while VolumeBinding is still waiting for the volume to bind.
+	sc := makeDynamicProvisionerStorageClass("preemption", &modeWait, nil)
+	if _, err := client.StorageV1().StorageClasses().Create(ctx, sc, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	pvc := makePVC("victim-vol", ns, &sc.Name, "")
+	victim := makePod("victim", ns, nil)
+	victim.Spec.Priority = new(int32(0))
+	victim.Spec.Volumes = []v1.Volume{{
+		Name: "vol",
+		VolumeSource: v1.VolumeSource{Ephemeral: &v1.EphemeralVolumeSource{
+			VolumeClaimTemplate: &v1.PersistentVolumeClaimTemplate{Spec: pvc.Spec},
+		}},
+	}}
+	victim, err := client.CoreV1().Pods(ns).Create(ctx, victim, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create the claim normally supplied by the ephemeral volume controller.
+	pvc.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(victim, v1.SchemeGroupVersion.WithKind("Pod"))}
+	if _, err := client.CoreV1().PersistentVolumeClaims(ns).Create(ctx, pvc, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, wait.ForeverTestTimeout, true, func(ctx context.Context) (bool, error) {
+		claim, err := client.CoreV1().PersistentVolumeClaims(ns).Get(ctx, pvc.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		return claim.Annotations["volume.kubernetes.io/selected-node"] == node.Name, nil
+	}); err != nil {
+		t.Fatalf("Waiting for volume provisioning to start: %v", err)
+	}
+
+	preemptor := makePod("preemptor", ns, nil)
+	preemptor.Spec.Priority = new(int32(1000))
+	preemptor, err = client.CoreV1().Pods(ns).Create(ctx, preemptor, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := waitForPodToSchedule(client, preemptor); err != nil {
+		t.Fatalf("Waiting for preemptor to schedule: %v", err)
+	}
+	if _, err := client.CoreV1().Pods(ns).Get(ctx, victim.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("Expected victim to be deleted so its ephemeral PVC can be garbage collected, got: %v", err)
+	}
+}
+
 func setupCluster(t *testing.T, nsName string, numberOfNodes int, resyncPeriod time.Duration, provisionDelaySeconds int) *testConfig {
-	testCtx := testutil.InitTestSchedulerWithOptions(t, testutil.InitTestAPIServer(t, nsName, nil), resyncPeriod)
-	testutil.SyncSchedulerInformerFactory(testCtx)
-	go testCtx.Scheduler.Run(testCtx.Ctx)
+	testCtx := schedulerutils.InitTestSchedulerWithOptions(t, testutil.InitTestAPIServer(t, nsName, nil), resyncPeriod)
+	schedulerutils.SyncSchedulerInformerFactory(testCtx)
+	go testCtx.Scheduler.Run(testCtx.SchedulerCtx)
 
-	clientset := testCtx.ClientSet
-	ns := testCtx.NS.Name
+	clientset := testCtx.Client()
+	ns := testCtx.Namespace()
 
-	ctrl, informerFactory, err := initPVController(t, testCtx, provisionDelaySeconds)
+	ctrl, informerFactory, err := initPVController(t, testCtx.TContext, provisionDelaySeconds)
 	if err != nil {
 		t.Fatalf("Failed to create PV controller: %v", err)
 	}
-	go ctrl.Run(testCtx.Ctx)
+	go ctrl.Run(testCtx)
 	// Start informer factory after all controllers are configured and running.
-	informerFactory.Start(testCtx.Ctx.Done())
-	informerFactory.WaitForCacheSync(testCtx.Ctx.Done())
+	informerFactory.StartWithContext(testCtx)
+	informerFactory.WaitForCacheSync(testCtx.Done())
 
 	// Create shared objects
 	// Create nodes
-	for i := 0; i < numberOfNodes; i++ {
+	for i := range numberOfNodes {
 		testNode := makeNode(i + 1)
 		if _, err := clientset.CoreV1().Nodes().Create(context.TODO(), testNode, metav1.CreateOptions{}); err != nil {
 			t.Fatalf("Failed to create Node %q: %v", testNode.Name, err)
@@ -1074,7 +1138,7 @@ func setupCluster(t *testing.T, nsName string, numberOfNodes int, resyncPeriod t
 	return &testConfig{
 		client: clientset,
 		ns:     ns,
-		stop:   testCtx.Ctx.Done(),
+		stop:   testCtx.Done(),
 		teardown: func() {
 			klog.Infof("test cluster %q start to tear down", ns)
 			deleteTestObjects(clientset, ns, metav1.DeleteOptions{})
@@ -1082,27 +1146,36 @@ func setupCluster(t *testing.T, nsName string, numberOfNodes int, resyncPeriod t
 	}
 }
 
-func initPVController(t *testing.T, testCtx *testutil.TestContext, provisionDelaySeconds int) (*persistentvolume.PersistentVolumeController, informers.SharedInformerFactory, error) {
-	clientset := testCtx.ClientSet
+func initPVController(t *testing.T, testCtx ktesting.TContext, provisionDelaySeconds int) (*persistentvolume.PersistentVolumeController, informers.SharedInformerFactory, error) {
+	clientset := testCtx.Client()
 	// Informers factory for controllers
 	informerFactory := informers.NewSharedInformerFactory(clientset, 0)
 
 	// Start PV controller for volume binding.
 	host := volumetest.NewFakeVolumeHost(t, "/tmp/fake", nil, nil)
-	plugin := &volumetest.FakeVolumePlugin{
-		PluginName:             provisionerPluginName,
-		Host:                   host,
-		Config:                 volume.VolumeConfig{},
-		LastProvisionerOptions: volume.VolumeOptions{},
-		ProvisionDelaySeconds:  provisionDelaySeconds,
-		NewAttacherCallCount:   0,
-		NewDetacherCallCount:   0,
-		Mounters:               nil,
-		Unmounters:             nil,
-		Attachers:              nil,
-		Detachers:              nil,
+	provisionerNames := sets.New(
+		provisionerPluginName,
+		multiDriverAProvisionerName,
+		multiDriverBProvisionerName,
+		mixedEnabledProvisionerName,
+		mixedDisabledProvisionerName,
+	)
+	plugins := make([]volume.VolumePlugin, 0, provisionerNames.Len())
+	for provisionerName := range provisionerNames {
+		plugins = append(plugins, &volumetest.FakeVolumePlugin{
+			PluginName:             provisionerName,
+			Host:                   host,
+			Config:                 volume.VolumeConfig{},
+			LastProvisionerOptions: volume.VolumeOptions{},
+			ProvisionDelaySeconds:  provisionDelaySeconds,
+			NewAttacherCallCount:   0,
+			NewDetacherCallCount:   0,
+			Mounters:               nil,
+			Unmounters:             nil,
+			Attachers:              nil,
+			Detachers:              nil,
+		})
 	}
-	plugins := []volume.VolumePlugin{plugin}
 
 	params := persistentvolume.ControllerParameters{
 		KubeClient: clientset,
@@ -1117,7 +1190,7 @@ func initPVController(t *testing.T, testCtx *testutil.TestContext, provisionDela
 		NodeInformer:              informerFactory.Core().V1().Nodes(),
 		EnableDynamicProvisioning: true,
 	}
-	ctrl, err := persistentvolume.NewController(testCtx.Ctx, params)
+	ctrl, err := persistentvolume.NewController(testCtx, params)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1276,7 +1349,7 @@ func makeNode(index int) *v1.Node {
 				{
 					Type:              v1.NodeReady,
 					Status:            v1.ConditionTrue,
-					Reason:            fmt.Sprintf("schedulable condition"),
+					Reason:            "schedulable condition",
 					LastHeartbeatTime: metav1.Time{Time: time.Now()},
 				},
 			},

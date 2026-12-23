@@ -42,7 +42,9 @@ type APIGroupResources struct {
 // NewDiscoveryRESTMapper returns a PriorityRESTMapper based on the discovered
 // groups and resources passed in.
 //
-// Deprecated: use NewDiscoveryRESTMapperWithContext instead.
+// NewDiscoveryRESTMapperWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use NewDiscoveryRESTMapperWithContext instead.
 func NewDiscoveryRESTMapper(groupResources []*APIGroupResources) meta.RESTMapper {
 	mappers, resourcePriority, kindPriority := newDiscoveryRESTMapper(groupResources)
 	multiMapper := make(meta.MultiRESTMapper, len(mappers))
@@ -172,7 +174,9 @@ func newDiscoveryRESTMapper(groupResources []*APIGroupResources) ([]*meta.Defaul
 // GetAPIGroupResources uses the provided discovery client to gather
 // discovery information and populate a slice of APIGroupResources.
 //
-// Deprecated: use GetAPIGroupResourcesWithContext instead.
+// GetAPIGroupResourcesWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use GetAPIGroupResourcesWithContext instead.
 func GetAPIGroupResources(cl discovery.DiscoveryInterface) ([]*APIGroupResources, error) {
 	return GetAPIGroupResourcesWithContext(context.Background(), discovery.ToDiscoveryInterfaceWithContext(cl))
 }
@@ -218,6 +222,7 @@ type DeferredDiscoveryRESTMapper struct {
 }
 
 var (
+	//nolint:staticcheck // Intentionally using the old interface here.
 	_ meta.ResettableRESTMapper            = &DeferredDiscoveryRESTMapper{}
 	_ meta.ResettableRESTMapperWithContext = &DeferredDiscoveryRESTMapper{}
 	_ fmt.Stringer                         = &DeferredDiscoveryRESTMapper{}
@@ -227,7 +232,9 @@ var (
 // DeferredDiscoveryRESTMapper that will lazily query the provided
 // client for discovery information to do REST mappings.
 //
-// Deprecated: use NewDeferredDiscoveryRESTMapperWithContext instead. NewDeferredDiscoveryRESTMapper will try to convert cl to discovery.CachedDiscoveryInterfaceWithContext and use a wrapper if that is not possible, but NewDeferredDiscoveryRESTMapperWithContext ensures that no such conversion is necessary.
+// NewDeferredDiscoveryRESTMapperWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use NewDeferredDiscoveryRESTMapperWithContext instead. NewDeferredDiscoveryRESTMapper will try to convert cl to discovery.CachedDiscoveryInterfaceWithContext and use a wrapper if that is not possible, but NewDeferredDiscoveryRESTMapperWithContext ensures that no such conversion is necessary.
 func NewDeferredDiscoveryRESTMapper(cl discovery.CachedDiscoveryInterface) *DeferredDiscoveryRESTMapper {
 	return &DeferredDiscoveryRESTMapper{
 		cl: discovery.ToCachedDiscoveryInterfaceWithContext(cl),
@@ -281,7 +288,9 @@ func (d *DeferredDiscoveryRESTMapper) ResetWithContext(ctx context.Context) {
 // KindFor takes a partial resource and returns back the single match.
 // It returns an error if there are multiple matches.
 //
-// Deprecated: use KindForWithContext instead.
+// KindForWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use KindForWithContext instead.
 func (d *DeferredDiscoveryRESTMapper) KindFor(resource schema.GroupVersionResource) (gvk schema.GroupVersionKind, err error) {
 	return d.KindForWithContext(context.Background(), resource)
 }
@@ -304,7 +313,9 @@ func (d *DeferredDiscoveryRESTMapper) KindForWithContext(ctx context.Context, re
 // KindsFor takes a partial resource and returns back the list of
 // potential kinds in priority order.
 //
-// Deprecated: use KindsForWithContext instead.
+// KindsForWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use KindsForWithContext instead.
 func (d *DeferredDiscoveryRESTMapper) KindsFor(resource schema.GroupVersionResource) (gvks []schema.GroupVersionKind, err error) {
 	return d.KindsForWithContext(context.Background(), resource)
 }
@@ -327,7 +338,9 @@ func (d *DeferredDiscoveryRESTMapper) KindsForWithContext(ctx context.Context, r
 // ResourceFor takes a partial resource and returns back the single
 // match. It returns an error if there are multiple matches.
 //
-// Deprecated: use ResourceForWithContext instead.
+// ResourceForWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ResourceForWithContext instead.
 func (d *DeferredDiscoveryRESTMapper) ResourceFor(input schema.GroupVersionResource) (gvr schema.GroupVersionResource, err error) {
 	return d.ResourceForWithContext(context.Background(), input)
 }
@@ -350,7 +363,9 @@ func (d *DeferredDiscoveryRESTMapper) ResourceForWithContext(ctx context.Context
 // ResourcesFor takes a partial resource and returns back the list of
 // potential resource in priority order.
 //
-// Deprecated: use ResourcesForWithContext instead.
+// ResourcesForWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ResourcesForWithContext instead.
 func (d *DeferredDiscoveryRESTMapper) ResourcesFor(input schema.GroupVersionResource) (gvrs []schema.GroupVersionResource, err error) {
 	return d.ResourcesForWithContext(context.Background(), input)
 }
@@ -373,7 +388,9 @@ func (d *DeferredDiscoveryRESTMapper) ResourcesForWithContext(ctx context.Contex
 // RESTMapping identifies a preferred resource mapping for the
 // provided group kind.
 //
-// Deprecated: use RESTMappingWithContext instead.
+// RESTMappingWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use RESTMappingWithContext instead.
 func (d *DeferredDiscoveryRESTMapper) RESTMapping(gk schema.GroupKind, versions ...string) (m *meta.RESTMapping, err error) {
 	return d.RESTMappingWithContext(context.Background(), gk, versions...)
 }
@@ -397,7 +414,9 @@ func (d *DeferredDiscoveryRESTMapper) RESTMappingWithContext(ctx context.Context
 // in a rough internal preferred order. If no kind is found, it will
 // return a NoResourceMatchError.
 //
-// Deprecated: use RESTMappingsWithContext instead.
+// RESTMappingsWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use RESTMappingsWithContext instead.
 func (d *DeferredDiscoveryRESTMapper) RESTMappings(gk schema.GroupKind, versions ...string) (ms []*meta.RESTMapping, err error) {
 	return d.RESTMappingsWithContext(context.Background(), gk, versions...)
 }
@@ -421,7 +440,9 @@ func (d *DeferredDiscoveryRESTMapper) RESTMappingsWithContext(ctx context.Contex
 // ResourceSingularizer converts a resource name from plural to
 // singular (e.g., from pods to pod).
 //
-// Deprecated: use ResourceSingularizerWithContext instead.
+// ResourceSingularizerWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use ResourceSingularizerWithContext instead.
 func (d *DeferredDiscoveryRESTMapper) ResourceSingularizer(resource string) (singular string, err error) {
 	return d.ResourceSingularizerWithContext(context.Background(), resource)
 }

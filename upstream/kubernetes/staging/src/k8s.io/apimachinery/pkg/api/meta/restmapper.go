@@ -554,7 +554,9 @@ func (m *DefaultRESTMapper) RESTMappingsWithContext(_ context.Context, gk schema
 // MaybeResetRESTMapper calls Reset() on the mapper if it is a ResettableRESTMapper or
 // ResetWithContext() if it is a ResettableRESTMapperWithContext.
 //
-// Deprecated: use MaybeResetRESTMapperWithContext instead.
+// MaybeResetRESTMapperWithContext is a better alternative because it supports contextual logging and cancellation.
+//
+// Contextual logging: Use MaybeResetRESTMapperWithContext instead.
 func MaybeResetRESTMapper(mapper RESTMapper) {
 	maybeReset(context.Background(), mapper)
 }

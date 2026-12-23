@@ -143,11 +143,11 @@ func NewManager(
 }
 
 // Admit rejects a pod if its not safe to admit for node stability.
-func (m *managerImpl) Admit(attrs *lifecycle.PodAdmitAttributes) lifecycle.PodAdmitResult {
+// TODO: Admit updates that don't increase the pod's resource requests.
+func (m *managerImpl) Admit(ctx context.Context, attrs *lifecycle.PodAdmitAttributes) lifecycle.PodAdmitResult {
 	m.RLock()
 	defer m.RUnlock()
 
-	ctx := context.Background()
 	logger := klog.FromContext(ctx)
 
 	if len(m.nodeConditions) == 0 {
@@ -181,6 +181,8 @@ func (m *managerImpl) Admit(attrs *lifecycle.PodAdmitAttributes) lifecycle.PodAd
 		Admit:   false,
 		Reason:  Reason,
 		Message: fmt.Sprintf(nodeConditionMessageFmt, m.nodeConditions),
+		// The pressure may be relieved, for example by evicting pods.
+		RejectionType: lifecycle.RejectionBlocked,
 	}
 }
 
@@ -208,6 +210,10 @@ func (m *managerImpl) Start(ctx context.Context, diskInfoProvider DiskInfoProvid
 	// start the eviction manager monitoring
 	go func() {
 		for {
+			if err := ctx.Err(); err != nil {
+				logger.Info("Eviction manager: monitoring loop exiting", "err", err)
+				return
+			}
 			evictedPods, err := m.synchronize(ctx, diskInfoProvider, podFunc)
 			if evictedPods != nil && err == nil {
 				logger.Info("Eviction manager: pods evicted, waiting for pod to be cleaned up", "pods", klog.KObjSlice(evictedPods))
@@ -216,7 +222,12 @@ func (m *managerImpl) Start(ctx context.Context, diskInfoProvider DiskInfoProvid
 				if err != nil {
 					logger.Error(err, "Eviction manager: failed to synchronize")
 				}
-				time.Sleep(monitoringInterval)
+				select {
+				case <-ctx.Done():
+					logger.Info("Eviction manager: monitoring loop exiting", "err", ctx.Err())
+					return
+				case <-time.After(monitoringInterval):
+				}
 			}
 		}
 	}()
@@ -539,6 +550,11 @@ func (m *managerImpl) emptyDirLimitEviction(logger klog.Logger, podStats statsap
 	for i := range pod.Spec.Volumes {
 		source := &pod.Spec.Volumes[i].VolumeSource
 		if source.EmptyDir != nil {
+			if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingMemoryBackedVolumes) && source.EmptyDir.Medium == v1.StorageMediumMemory {
+				// Memory-backed emptyDir volumes are backed by tmpfs, which has its size limit
+				// enforced by the kernel. Eviction manager enforcement is not needed.
+				continue
+			}
 			size := source.EmptyDir.SizeLimit
 			used := podVolumeUsed[pod.Spec.Volumes[i].Name]
 			if used != nil && size != nil && size.Sign() == 1 && used.Cmp(*size) > 0 {
@@ -556,7 +572,9 @@ func (m *managerImpl) emptyDirLimitEviction(logger klog.Logger, podStats statsap
 }
 
 func (m *managerImpl) podEphemeralStorageLimitEviction(logger klog.Logger, podStats statsapi.PodStats, pod *v1.Pod) bool {
-	podLimits := resourcehelper.PodLimits(pod, resourcehelper.PodResourcesOptions{})
+	podLimits := resourcehelper.PodLimits(pod, resourcehelper.PodResourcesOptions{
+		UseExtraNodeAllocatableResources: utilfeature.DefaultFeatureGate.Enabled(features.DRANodeAllocatableResources),
+	})
 	_, found := podLimits[v1.ResourceEphemeralStorage]
 	if !found {
 		return false
@@ -582,11 +600,37 @@ func (m *managerImpl) podEphemeralStorageLimitEviction(logger klog.Logger, podSt
 
 func (m *managerImpl) containerEphemeralStorageLimitEviction(logger klog.Logger, podStats statsapi.PodStats, pod *v1.Pod) bool {
 	thresholdsMap := make(map[string]*resource.Quantity)
-	for _, container := range pod.Spec.Containers {
+	setContainerThreshold := func(container v1.Container) {
 		ephemeralLimit := container.Resources.Limits.StorageEphemeral()
-		if ephemeralLimit != nil && ephemeralLimit.Value() != 0 {
+		// Use IsZero rather than Value to test whether a limit is set. Value can
+		// overflow an int64 and returns 0 when it does, so a large but valid limit
+		// such as "100E" would otherwise be mistaken for an unset limit and never
+		// enforced. The comparison below uses Cmp, which is overflow-safe.
+		if ephemeralLimit != nil && !ephemeralLimit.IsZero() {
+			var containerExtraNodeAllocatableRes v1.ResourceList
+			if utilfeature.DefaultFeatureGate.Enabled(features.DRANodeAllocatableResources) {
+				containerExtraNodeAllocatableRes = resourcehelper.GetExtraNodeAllocatableResourcesLimits(pod, container.Name)
+			}
+			if extraNodeAllocatableEphemeral, exists := containerExtraNodeAllocatableRes[v1.ResourceEphemeralStorage]; exists && !extraNodeAllocatableEphemeral.IsZero() {
+				// Extra node allocatable ephemeral storage (like DRA allocations) is added only when a limit is explicitly set in the
+				// container spec (similar to CPU and memory limit enforcement). A container without a
+				// spec limit is unbounded at the container level and is only bound by
+				// podEphemeralStorageLimitEviction if a pod level ephemeral storage limit applies.
+				q := *ephemeralLimit
+				q.Add(extraNodeAllocatableEphemeral)
+				ephemeralLimit = &q
+			}
 			thresholdsMap[container.Name] = ephemeralLimit
 		}
+	}
+	for _, container := range pod.Spec.Containers {
+		setContainerThreshold(container)
+	}
+	for _, container := range pod.Spec.InitContainers {
+		if !podutil.IsRestartableInitContainer(&container) {
+			continue
+		}
+		setContainerThreshold(container)
 	}
 
 	for _, containerStat := range podStats.Containers {
@@ -617,7 +661,8 @@ func (m *managerImpl) evictPod(logger klog.Logger, pod *v1.Pod, gracePeriodOverr
 		return false
 	}
 	// record that we are evicting the pod
-	m.recorder.AnnotatedEventf(pod, annotations, v1.EventTypeWarning, Reason, evictMsg)
+	//nolint:forbidigo // Legacy usage
+	m.recorder.AnnotatedEventf(pod, annotations, v1.EventTypeWarning, Reason, "%s", evictMsg)
 	// this is a blocking call and should only return when the pod and its containers are killed.
 	logger.V(3).Info("Evicting pod", "pod", klog.KObj(pod), "podUID", pod.UID, "message", evictMsg)
 	err := m.killPodFunc(pod, true, &gracePeriodOverride, func(status *v1.PodStatus) {
@@ -625,7 +670,7 @@ func (m *managerImpl) evictPod(logger klog.Logger, pod *v1.Pod, gracePeriodOverr
 		status.Reason = Reason
 		status.Message = evictMsg
 		if condition != nil {
-			condition.ObservedGeneration = podutil.CalculatePodConditionObservedGeneration(status, pod.Generation, v1.DisruptionTarget)
+			condition.ObservedGeneration = pod.Generation
 			podutil.UpdatePodCondition(status, condition)
 		}
 	})

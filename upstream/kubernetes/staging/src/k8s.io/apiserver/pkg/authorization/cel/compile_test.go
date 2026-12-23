@@ -24,7 +24,6 @@ import (
 
 	v1 "k8s.io/api/authorization/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/version"
 	apiservercel "k8s.io/apiserver/pkg/cel"
 	genericfeatures "k8s.io/apiserver/pkg/features"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
@@ -33,11 +32,10 @@ import (
 
 func TestCompileCELExpression(t *testing.T) {
 	cases := []struct {
-		name          string
-		expression    string
-		expectedError string
-
-		authorizeWithSelectorsEnabled bool
+		name                       string
+		expression                 string
+		conditionalAuthorizationOn bool
+		expectedError              string
 	}{
 		{
 			name:       "SubjectAccessReviewSpec user comparison",
@@ -64,46 +62,36 @@ func TestCompileCELExpression(t *testing.T) {
 			expectedError: "undeclared reference",
 		},
 		{
-			name:                          "fieldSelector not enabled",
-			expression:                    "request.resourceAttributes.fieldSelector.rawSelector == 'foo'",
-			authorizeWithSelectorsEnabled: false,
-			expectedError:                 `undefined field 'fieldSelector'`,
+			name:       "fieldSelector rawSelector",
+			expression: "request.resourceAttributes.fieldSelector.rawSelector == 'foo'",
 		},
 		{
-			name:                          "fieldSelector rawSelector",
-			expression:                    "request.resourceAttributes.fieldSelector.rawSelector == 'foo'",
-			authorizeWithSelectorsEnabled: true,
+			name:       "fieldSelector requirement",
+			expression: "request.resourceAttributes.fieldSelector.requirements.exists(r, r.key == 'foo' && r.operator == 'In' && ('bar' in r.values))",
 		},
 		{
-			name:                          "fieldSelector requirement",
-			expression:                    "request.resourceAttributes.fieldSelector.requirements.exists(r, r.key == 'foo' && r.operator == 'In' && ('bar' in r.values))",
-			authorizeWithSelectorsEnabled: true,
+			name:       "labelSelector rawSelector",
+			expression: "request.resourceAttributes.labelSelector.rawSelector == 'foo'",
 		},
 		{
-			name:                          "labelSelector not enabled",
-			expression:                    "request.resourceAttributes.labelSelector.rawSelector == 'foo'",
-			authorizeWithSelectorsEnabled: false,
-			expectedError:                 `undefined field 'labelSelector'`,
+			name:       "labelSelector requirement",
+			expression: "request.resourceAttributes.labelSelector.requirements.exists(r, r.key == 'foo' && r.operator == 'In' && ('bar' in r.values))",
 		},
 		{
-			name:                          "labelSelector rawSelector",
-			expression:                    "request.resourceAttributes.labelSelector.rawSelector == 'foo'",
-			authorizeWithSelectorsEnabled: true,
+			name:                       "authorizationOptions handledDecisionTypes",
+			expression:                 "'ConditionsMap' in request.authorizationOptions.handledDecisionTypes",
+			conditionalAuthorizationOn: true,
 		},
 		{
-			name:                          "labelSelector requirement",
-			expression:                    "request.resourceAttributes.labelSelector.requirements.exists(r, r.key == 'foo' && r.operator == 'In' && ('bar' in r.values))",
-			authorizeWithSelectorsEnabled: true,
+			name:          "authorizationOptions undefined with ConditionalAuthorization disabled",
+			expression:    "'ConditionsMap' in request.authorizationOptions.handledDecisionTypes",
+			expectedError: "undefined field 'authorizationOptions'",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if !tc.authorizeWithSelectorsEnabled {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.33"))
-				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, genericfeatures.AuthorizeWithSelectors, false)
-			}
-
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, genericfeatures.ConditionalAuthorization, tc.conditionalAuthorizationOn)
 			// create new compiler because it depends on the feature gate
 			compiler := NewDefaultCompiler()
 
@@ -121,6 +109,7 @@ func TestCompileCELExpression(t *testing.T) {
 }
 
 func TestBuildRequestType(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, genericfeatures.ConditionalAuthorization, true)
 	f := func(name string, declType *apiservercel.DeclType, required bool) *apiservercel.DeclField {
 		return apiservercel.NewDeclField(name, declType, required, nil, nil)
 	}
@@ -180,6 +169,8 @@ func nativeTypeToCELType(t *testing.T, nativeType reflect.Type, field func(name 
 	switch nativeType {
 	case reflect.TypeOf(""), reflect.TypeOf(metav1.LabelSelectorOperator("")), reflect.TypeOf(metav1.FieldSelectorOperator("")):
 		return apiservercel.StringType
+	case reflect.TypeFor[bool]():
+		return apiservercel.BoolType
 	case reflect.TypeOf([]string{}):
 		return apiservercel.NewListType(apiservercel.StringType, -1)
 	case reflect.TypeOf(map[string]v1.ExtraValue{}):
@@ -226,6 +217,15 @@ func nativeTypeToCELType(t *testing.T, nativeType reflect.Type, field func(name 
 			return nil
 		}
 		return apiservercel.NewListType(requirementType, -1)
+	case reflect.TypeFor[*v1.AuthorizationOptions]():
+		authorizationOptionsDeclType := buildAuthorizationOptionsType(field, fields)
+		if err := compareFieldsForType(t, reflect.TypeFor[v1.AuthorizationOptions](), authorizationOptionsDeclType, field, fields); err != nil {
+			t.Error(err)
+			return nil
+		}
+		return authorizationOptionsDeclType
+	case reflect.TypeFor[[]v1.ConditionsAwareDecisionType]():
+		return apiservercel.NewListType(apiservercel.StringType, -1)
 	default:
 		t.Fatalf("unsupported type %v", nativeType)
 	}
