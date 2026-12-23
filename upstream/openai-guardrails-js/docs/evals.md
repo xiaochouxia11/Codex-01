@@ -29,7 +29,6 @@ The evals tool is included with the TypeScript package. No additional dependenci
 | `--batch-size` | ❌ | Parallel processing batch size (default: 32) |
 | `--output-dir` | ❌ | Results directory (default: `results/`) |
 | `--multi-turn` | ❌ | Process conversation-aware guardrails turn-by-turn (default: single-pass) |
-| `--api-key` | ❌ | API key for OpenAI, Azure OpenAI, or compatible API |
 | `--base-url` | ❌ | Base URL for OpenAI-compatible API (e.g., Ollama, vLLM) |
 | `--azure-endpoint` | ❌ | Azure OpenAI endpoint URL |
 | `--azure-api-version` | ❌ | Azure OpenAI API version (default: 2025-01-01-preview) |
@@ -71,6 +70,12 @@ JSONL file with each line containing:
 - `data`: Text content to evaluate
 - `expected_triggers`: Mapping of guardrail names to expected boolean values
 
+Use JSON booleans for the labels in `expected_triggers` or `expectedTriggers`.
+Arrays and strings such as `"false"` are invalid. If a guardrail throws or
+reports an execution failure, the run stops without saving scores or latency
+for that run. This includes failures on intermediate conversation turns.
+Check the provider configuration and retry the run.
+
 ### Conversation-Aware Guardrails (Multi-turn)
 
 For conversation-aware guardrails like **Prompt Injection Detection** and **Jailbreak**, the `data` field can contain a JSON string representing conversation history. This enables the guardrails to detect adversarial patterns that emerge across multiple turns.
@@ -102,9 +107,55 @@ The `data` field supports:
 }
 ```
 
+## Dataset and run limits
+
+The CLI and `GuardrailEval.run()` reject a run that exceeds any limit before
+running guardrail checks. Use `guardrails validate-dataset <path>` to check
+the file and conversation limits independently of your configuration.
+
+| Resource | Maximum |
+| --- | --- |
+| Regular JSONL file | 16 MiB and 10,000 nonblank records |
+| Line before trimming | 256 KiB in UTF-8, excluding the LF delimiter |
+| JSON nesting | 32 levels of arrays and objects, checked separately for the record and JSON inside `data` |
+| Conversation | 128 normalized turns per sample, including expanded tool calls |
+| Guardrail invocations | 10,000 per run |
+| Estimated serialized work | 64 MiB per run |
+
+Each selected guardrail runs once per sample. With `--multi-turn`, a
+conversation-aware guardrail can run once per turn. The estimate assumes
+no early tripwires. It includes all selected stages or benchmark models,
+including the single-pass latency checks for each model. For example, 200
+samples of 25 turns with one conversation-aware guardrail across two models
+can use all 10,000 invocations before latency testing.
+
+For each invocation, the evaluator counts the UTF-8 size of the compact JSON
+sample and the full normalized history formatted with two-space indentation.
+It counts the history twice for incremental checks because the history can
+also serve as the input when a turn has no text. This conservative estimate
+bounds repeated processing of growing histories. Actual API costs also depend
+on the guardrail, model and retries.
+
+Split large files into separate runs, shorten conversations, or select fewer
+stages or models. Smaller batches and benchmark chunks leave the run totals
+unchanged. The same invocation and work limits apply to each direct call to
+`AsyncRunEngine.run()` or `LatencyTester.testGuardrailLatencyForModel()`.
+
 ## Output Structure
 
 ### Evaluation Mode
+
+Saved evaluation and benchmark JSONL rows use one-based string IDs in file order.
+Join by row number within the same ordered dataset. Each row contains only that
+ID and boolean expected and actual outcomes. Evaluation mode keeps all measured
+checks. Benchmark mode keeps only the target (the first check in the stage).
+Benchmark targets separately or use evaluation mode for all outcomes. Sample
+IDs, other dataset labels, inputs, guardrail details and errors stay out of these
+files. Benchmark latency reports include aggregate statistics and generic failure
+indicators. Custom metrics and raw timings are omitted. In-memory results are
+unchanged. Keep reports private because outcomes, model and guardrail names and
+aggregate metrics may still be sensitive. Avoid sensitive names and protect logs
+and reports from older runs separately.
 
 Each successful stage writes a pair of files directly to `--output-dir` (default `results/`).
 All stages in one run share a UTC timestamp and a unique run ID. Match both values
@@ -148,9 +199,23 @@ results/
 
 The evaluation tool supports OpenAI, Azure OpenAI, and any OpenAI-compatible API.
 
+Inject credentials with your secret manager for each invocation. The CLI rejects
+`--api-key` because arguments can be visible in process listings and shell history.
+
+- Use `OPENAI_API_KEY` for the default OpenAI endpoint.
+- For `--azure-endpoint` or `--base-url` set `GUARDRAILS_EVAL_API_KEY` to a key
+  scoped to that provider for this run. Confirm the destination before switching
+  providers. Use HTTPS for remote services. Keep credentials out of URLs.
+- In code, pass an explicit `apiKey` alongside `baseUrl` or `azureEndpoint`.
+  Replace implicit `OPENAI_BASE_URL` routing with an explicit endpoint. Clear
+  `OPENAI_CUSTOM_HEADERS` for custom providers. Redirects are disabled for them.
+
+Moderation uses the selected provider. A missing endpoint (HTTP 404) now
+returns a failed check. Choose a provider supporting the configured checks.
+
 ### OpenAI (Default)
 ```bash
-npm run eval -- --config-path config.json --dataset-path data.jsonl --api-key sk-...
+npm run eval -- --config-path config.json --dataset-path data.jsonl
 ```
 
 ### Azure OpenAI
@@ -158,14 +223,14 @@ npm run eval -- --config-path config.json --dataset-path data.jsonl --api-key sk
 Replace `my-chat-deployment` and `my-mini-deployment` with the deployment names from your Azure resource.
 
 ```bash
-npm run eval -- --config-path config.json --dataset-path data.jsonl --azure-endpoint https://your-resource.openai.azure.com --api-key your-azure-key --azure-api-version 2025-01-01-preview --mode benchmark --models my-chat-deployment my-mini-deployment
+npm run eval -- --config-path config.json --dataset-path data.jsonl --azure-endpoint https://your-resource.openai.azure.com --azure-api-version 2025-01-01-preview --mode benchmark --models my-chat-deployment my-mini-deployment
 ```
 
 ### Ollama (Local Models)
-Any model which supports the OpenAI interface can be used with `--base-url` and `--api-key`.
+Any model which supports the OpenAI interface can be used with `--base-url`. For an unauthenticated local server use a disposable placeholder for `GUARDRAILS_EVAL_API_KEY`.
 
 ```bash
-npm run eval -- --config-path config.json --dataset-path data.jsonl --base-url http://localhost:11434/v1 --api-key fake-key --mode benchmark --models llama3 mistral
+npm run eval -- --config-path config.json --dataset-path data.jsonl --base-url http://localhost:11434/v1 --mode benchmark --models llama3 mistral
 ```
 
 ## Features

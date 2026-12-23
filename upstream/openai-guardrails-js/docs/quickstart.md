@@ -1,6 +1,6 @@
 # Quickstart: TypeScript
 
-Upgrading an existing application? See the [SDK migration guide](/sdk_migration/).
+Upgrading an existing application? See [changes since 0.3.0](/sdk_migration/#from-0-3-0) and the [SDK migration guide](/sdk_migration/).
 
 Get started with Guardrails TypeScript in minutes. Guardrails provides drop-in replacements for OpenAI clients that automatically validate inputs and outputs using configurable safety checks.
 
@@ -45,27 +45,33 @@ Or define manually:
 
 Guardrails use a **pipeline configuration** with 1 to 3 stages:
 
-- **Preflight** - Runs before the LLM call (e.g., mask PII, moderation)
-- **Input** - Runs in parallel with the LLM call (e.g., jailbreak detection)
+- **Preflight** checks the original user text and can mask PII.
+- **Input** checks the prepared text and conversation before the client sends the model request.
 - **Output** - Runs over the LLM generated content (e.g., fact checking, compliance)
 
 **Not all stages are required** - you can use just input, just output, or any combination.
+
+For Chat Completions and Responses, preflight and input checks finish before model dispatch, including when streaming. An unsuppressed tripwire in either stage prevents the model call. Input checks now add to request latency. Put remote checks in `input` if they must receive masked text, since checks within a single stage can run concurrently.
+
+If you abort a request during preflight or input checks, the client stops waiting and skips subsequent turns and model dispatch. A remote check already in flight may still finish.
+
+Pass the body in the first argument to `create`. Use request options for timeouts, retries and cancellation. The client rejects request body overrides.
 
 ## Use as Drop-in Replacement
 
 Replace your OpenAI client with the Guardrails version (`GuardrailsOpenAI`):
 
-We support `chat.completions.create` and `responses.create`.
+The client guards `chat.completions.create` and `responses.create`. Use the `client.guardrails` namespace for TypeScript access to `guardrail_results` and `suppressTripwire`. Other SDK methods have no automatic checks.
 
 ```typescript
-import { GuardrailsOpenAI } from '@openai/guardrails';
+import { GuardrailsOpenAI, GuardrailTripwireTriggered } from '@openai/guardrails';
 
 async function main() {
     // Use GuardrailsOpenAI instead of OpenAI
     const client = await GuardrailsOpenAI.create('./guardrails_config.json');
     
     try {
-        const response = await client.responses.create({
+        const response = await client.guardrails.responses.create({
             model: "gpt-6.3-astra",
             input: "Hello world"
         });
@@ -74,9 +80,11 @@ async function main() {
         console.log(response.output_text);
         
     } catch (error) {
-        if (error.constructor.name === 'GuardrailTripwireTriggered') {
-            console.log(`Guardrail triggered: ${error.guardrailResult.info}`);
+        if (error instanceof GuardrailTripwireTriggered) {
+            console.log('Message blocked by guardrails');
+            return;
         }
+        throw error;
     }
 }
 
@@ -86,6 +94,8 @@ main();
 **That's it!** Your existing OpenAI code now includes automatic guardrail validation based on your pipeline configuration. The response object works exactly like the original OpenAI response with additional `guardrail_results` property.
 
 ## Multi-Turn Conversations
+
+Preflight and input checks run on each user message with text supplied in the request, in order. Checks that use conversation history run once per stage with the latest user text and the conversation. Resending earlier messages can increase remote check calls and cost. The client leaves your original messages intact. If you use preflight PII masking, store only sanitized text as shown in the [PII masking example](https://github.com/openai/openai-guardrails-js/blob/main/examples/basic/pii_mask_example.ts).
 
 When maintaining conversation history across multiple turns, **only append messages after guardrails pass**. This prevents blocked input messages from polluting your conversation context.
 
@@ -126,80 +136,78 @@ while (true) {
 
 ## Guardrail Execution Error Handling
 
-Guardrails supports two error handling modes for guardrail execution failures:
+### Stopping on execution errors by default {#fail-secure-mode}
 
-### Fail-Safe Mode (Default)
-If a guardrail fails to execute (e.g., invalid model name), the system continues passing back `tripwire_triggered=False`:
+The SDK now raises execution errors by default (`raiseGuardrailErrors = true`). A check can fail to run if its provider is unavailable or returns malformed JSON. Handle these errors when awaiting a request and when consuming a stream.
+
+- Chat Completions and Responses stop before model dispatch on preflight or input errors. Output errors reject a non-streaming request or stop a protected stream before its first event.
+- `GuardrailAgent` propagates execution errors. Use `pre_flight` for checks that must finish before model dispatch. The Agents SDK can run `input` checks in parallel with the model.
+- `runGuardrails` raises execution errors and returns tripwire decisions for inspection. `checkPlainText` raises on either outcome.
+
+Execution errors take priority over [tripwires](/tripwires/). For example, `Contains PII` rejects empty text. A tool-only reply with no assistant text can therefore raise an execution error even if its tool arguments trigger a tripwire.
+
+### Keeping the previous error policy {#fail-safe-mode-default}
+
+Pass `false` explicitly only if the application can continue without a guardrail decision. The argument is third for both clients, fourth for `runGuardrails`, and fifth for `GuardrailAgent.create`. For `checkPlainText`, switch to `runGuardrails` if you need to inspect failures yourself.
 
 ```typescript
-// Default: raiseGuardrailErrors=false
-const client = await GuardrailsOpenAI.create(config);
-// Continues execution even if guardrails have any errors
+import { GuardrailsOpenAI, runGuardrails } from '@openai/guardrails';
+
+const client = await GuardrailsOpenAI.create(config, undefined, false);
+const results = await runGuardrails(text, bundle, context, false);
+const failed = results.filter(result => result.executionFailed);
 ```
 
-### Fail-Secure Mode
-Enable strict mode to raise exceptions on guardrail execution failures:
-
-```typescript
-// Strict mode: raiseGuardrailErrors=true
-const client = await GuardrailsOpenAI.create(
-    config,
-    undefined,
-    true  // raiseGuardrailErrors = true
-);
-// Raises exceptions if guardrails fail to execute properly
-```
-
-**Note**: This only affects guardrail execution errors. Safety violations (tripwires) are handled separately - see [Tripwires](/tripwires/) for details.
+Setting `raiseGuardrailErrors` to `false` leaves tripwires active, including positive provider `content_filter` decisions returned by `runLLM` to built-in checks. Conversely, `suppressTripwire: true` leaves execution errors active by default. Neither option allows Chat Completions or Responses to proceed after failed preflight PII masking on user text or incomplete encoded PII analysis.
 
 ## Agents SDK Integration
 
-For OpenAI Agents SDK users, we provide `GuardrailAgent` as a drop-in replacement:
+Install `@openai/agents@^0.17.2` alongside Guardrails. The [Agents SDK guide](/agents_sdk_integration/) covers the factory return type, tool checks and conversation history.
 
 ```typescript
 import { GuardrailAgent } from '@openai/guardrails';
-import { Runner } from '@openai/agents';
+import { type Agent, run } from '@openai/agents';
 
 // Create agent with guardrails automatically configured
-const agent = await GuardrailAgent.create(
+const agent = (await GuardrailAgent.create(
     './guardrails_config.json',
     "Customer support agent",
     "You are a customer support agent. You help customers with their questions."
-);
+)) as Agent;
 
-// Use exactly like a regular Agent
-const result = await Runner.run(agent, "Hello, can you help me?");
+const result = await run(agent, "Hello, can you help me?");
+console.log(result.finalOutput);
 ```
 
 `GuardrailAgent` automatically wires up your pipeline configuration to the agent's input and output guardrails, so you can focus on building your agent logic.
 
 ## Azure OpenAI
 
-Use the Azure-specific client:
+Set `AZURE_ENDPOINT`, `AZURE_API_KEY` and `AZURE_API_VERSION` in the process environment. Use an Azure deployment name for the request model and for any model-based checks.
 
 ```typescript
 import { GuardrailsAzureOpenAI } from '@openai/guardrails';
 
 const client = await GuardrailsAzureOpenAI.create(
-    './guardrails_config.json',
+    { input: { guardrails: [{ name: 'URL Filter', config: {} }] } },
     {
-        azure_endpoint: "https://your-resource.openai.azure.com/",
-        api_key: "your-azure-key",
-        api_version: "2025-01-01-preview"
+        endpoint: process.env.AZURE_ENDPOINT,
+        apiKey: process.env.AZURE_API_KEY,
+        apiVersion: process.env.AZURE_API_VERSION
     }
 );
 ```
 
 ## Third-Party Models
 
-Works with any OpenAI-compatible API:
+Choose checks supported by the configured endpoint. For example, use [URL Filter](/ref/checks/urls/) with Ollama. Moderation requires a provider with a compatible moderation endpoint.
 
 ```typescript
 import { GuardrailsOpenAI } from '@openai/guardrails';
 
 // Local Ollama model
 const client = await GuardrailsOpenAI.create(
-    './guardrails_config.json',
+    { input: { guardrails: [{ name: 'URL Filter', config: {} }] } },
     {
         baseURL: "http://127.0.0.1:11434/v1/",
         apiKey: "ollama"
@@ -239,9 +247,8 @@ The helper returns:
 
 `totalGuardrailTokenUsage` works across all client types and endpoints:
 
-- **OpenAI** - sync and async clients
-- **Azure OpenAI** - sync and async clients  
-- **Third-party providers** - any OpenAI-compatible API wrapper
+- **OpenAI and Azure OpenAI** through the Guardrails clients
+- **Third-party providers** that report compatible token usage
 - **Endpoints** - both `responses` and `chat.completions`
 - **Streaming** - capture from the final chunk
 
@@ -258,7 +265,7 @@ for await (const chunk of stream) {
 const streamingTokens = lastChunk ? totalGuardrailTokenUsage(lastChunk) : null;
 ```
 
-**Note:** The JavaScript Agents SDK (`@openai/agents`) does not currently populate guardrail results in the `RunResult` object, so `totalGuardrailTokenUsage()` will return empty results for Agents SDK runs.
+For Agents SDK runs, see [token usage tracking](/agents_sdk_integration/#token-usage-tracking).
 
 ### Per-Guardrail Usage
 
@@ -268,7 +275,7 @@ Each guardrail result includes its own `token_usage` entry:
 const response = await client.guardrails.responses.create(...);
 for (const gr of response.guardrail_results.allResults) {
   const usage = gr.info.token_usage;
-  if (usage) {
+  if (usage && typeof usage === 'object' && 'total_tokens' in usage) {
     console.log(`${gr.info.guardrail_name}: ${usage.total_tokens} tokens`);
   }
 }

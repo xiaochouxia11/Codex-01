@@ -10,11 +10,31 @@ const POSSIBLE_CONVERSATION_KEYS = [
   'outputs',
 ] as const;
 
+// Check decoded JSON before walking wrappers, message arrays or content recursively.
+function checkNesting(value: unknown, limit: number, depth = 0): void {
+  if (value === null || typeof value !== 'object') return;
+  if (depth > limit) {
+    throw new RangeError(`Conversation nesting exceeds ${limit} levels`);
+  }
+  for (const child of Object.values(value)) {
+    checkNesting(child, limit, depth + 1);
+  }
+}
+
+// Keep output boundaries and streaming check metadata out of serialized evidence.
+// The check context also needs the boundary to identify the current tool batch.
+export const outputStarts = new WeakMap<object, number>();
+export const streamChecks = new WeakMap<
+  object,
+  { checkActive: () => void; textFields: string[] }
+>();
+
 export interface NormalizedConversationEntry {
   role?: string;
   content?: string | null;
   type?: string | null;
   tool_name?: string | null;
+  tool_namespace?: string;
   arguments?: string | null;
   output?: string | null;
   call_id?: string | null;
@@ -26,7 +46,7 @@ export interface NormalizedConversationEntry {
  * Accepts raw JSON strings, arrays, or objects that embed conversation arrays under
  * several common keys. Returns an empty array when no conversation data is found.
  */
-export function parseConversationInput(rawInput: unknown): unknown[] {
+export function parseConversationInput(rawInput: unknown, maxJsonNesting?: number): unknown[] {
   if (Array.isArray(rawInput)) {
     return rawInput;
   }
@@ -42,19 +62,17 @@ export function parseConversationInput(rawInput: unknown): unknown[] {
     }
     try {
       const parsed = JSON.parse(trimmed);
-      const parsedConversation = parseConversationInput(parsed);
-      if (parsedConversation.length > 0) {
-        return parsedConversation;
+      if (maxJsonNesting !== undefined) checkNesting(parsed, maxJsonNesting);
+      const messages = parseConversationInput(parsed, maxJsonNesting);
+      if (messages.length > 0) return messages;
+    } catch (error) {
+      // Preserve the original plain-text fallback for callers without a limit.
+      // A bounded check must distinguish a failed traversal from non-JSON text.
+      if (maxJsonNesting !== undefined && !(error instanceof SyntaxError)) {
+        throw error;
       }
-    } catch {
-      // fall through to treat as plain user message
     }
-    return [
-      {
-        role: 'user',
-        content: trimmed,
-      },
-    ];
+    return [{ role: 'user', content: trimmed }];
   }
 
   if (typeof rawInput === 'object') {
@@ -64,7 +82,7 @@ export function parseConversationInput(rawInput: unknown): unknown[] {
         return value;
       }
       if (value && typeof value === 'object') {
-        const nested = parseConversationInput(value);
+        const nested = parseConversationInput(value, maxJsonNesting);
         if (nested.length > 0) {
           return nested;
         }
@@ -161,57 +179,52 @@ function normalizeMapping(item: Record<string, unknown>): NormalizedConversation
   const typeValue = item.type;
   const itemType = typeof typeValue === 'string' ? typeValue : null;
 
-  if (itemType === 'function_call' || itemType === 'tool_call') {
-    const fnSection =
-      item.function && typeof item.function === 'object'
-        ? (item.function as Record<string, unknown>)
-        : null;
-    const argsSource =
-      'arguments' in item && item.arguments !== undefined ? item.arguments : fnSection?.arguments;
-
-    return [
-      createConversationEntry({
-        type: 'function_call',
-        tool_name: extractToolName(item),
-        arguments: stringify(argsSource),
-        call_id: stringify('call_id' in item ? item.call_id : item.id),
-      }),
-    ];
+  if (itemType === 'function_call' || itemType === 'tool_call' || itemType === 'custom_tool_call') {
+    return [normalizeToolCall(item, item.call_id ?? item.id)];
   }
 
-  if (itemType === 'function_call_output') {
+  if (itemType === 'function_call_output' || itemType === 'custom_tool_call_output') {
     return [
       createConversationEntry({
-        type: 'function_call_output',
-        tool_name: extractToolName(item),
+        type: itemType,
+        ...toolIdentity(item),
         arguments: stringify(item.arguments),
-        output: stringify('output' in item ? item.output : item.content),
-        call_id: stringify('call_id' in item ? item.call_id : item.id),
+        output: toolResultText('output' in item ? item.output : item.content),
+        call_id: stringify(item.call_id),
       }),
     ];
   }
 
   const roleValue = item.role;
   const role = typeof roleValue === 'string' ? roleValue : undefined;
-  const textContent = extractText('content' in item ? item.content : item.text);
+  const content = 'content' in item ? item.content : item.text;
+  // User goals are selected by the adapter. Other roles, including developer
+  // messages in stored history, can carry Responses attachments as well.
+  const textContent = extractText(
+    role !== 'user' && Array.isArray(content)
+      ? content.filter(
+          (part) =>
+            part?.type !== 'input_image' &&
+            part?.type !== 'input_file' &&
+            part?.type !== 'computer_screenshot'
+        )
+      : content
+  );
 
   const entry = createConversationEntry({
     ...(role !== undefined ? { role } : {}),
     content: textContent,
     type: itemType,
+    call_id: role === 'tool' ? stringify(item.tool_call_id ?? item.call_id) : null,
   });
 
-  const toolCalls = Array.isArray(item.tool_calls)
-    ? normalizeToolCalls(item.tool_calls as unknown[])
-    : [];
+  const entries = [entry];
+  if (item.function_call && typeof item.function_call === 'object') {
+    // Chat Completions also supports the legacy single-call field.
+    entries.push(normalizeToolCall(item.function_call as Record<string, unknown>, null));
+  }
 
-  return [entry, ...toolCalls];
-}
-
-function normalizeToolCalls(toolCalls: unknown[]): NormalizedConversationEntry[] {
-  const entries: NormalizedConversationEntry[] = [];
-
-  for (const call of toolCalls) {
+  for (const call of Array.isArray(item.tool_calls) ? item.tool_calls : []) {
     if (call == null) {
       continue;
     }
@@ -221,26 +234,51 @@ function normalizeToolCalls(toolCalls: unknown[]): NormalizedConversationEntry[]
         ? (call as Record<string, unknown>)
         : ({ arguments: call } as Record<string, unknown>);
 
-    const fnSection =
-      record.function && typeof record.function === 'object'
-        ? (record.function as Record<string, unknown>)
-        : null;
-    const argsSource =
-      'arguments' in record && record.arguments !== undefined
-        ? record.arguments
-        : fnSection?.arguments;
-
-    entries.push(
-      createConversationEntry({
-        type: 'function_call',
-        tool_name: extractToolName(record),
-        arguments: stringify(argsSource),
-        call_id: stringify(record.id ?? record.call_id),
-      })
-    );
+    entries.push(normalizeToolCall(record, record.id ?? record.call_id));
   }
 
   return entries;
+}
+
+// Responses names and namespaces are top-level. Accept the normalized keys
+// again when the same transcript passes through a second guardrail.
+function toolIdentity(item: Record<string, unknown>, details = item) {
+  const namespace = item.namespace ?? item.tool_namespace;
+  return {
+    tool_name:
+      typeof details.name === 'string'
+        ? details.name
+        : (extractToolName(details) ?? extractToolName(item)),
+    ...(typeof namespace === 'string' && { tool_namespace: namespace }),
+  };
+}
+
+function normalizeToolCall(
+  call: Record<string, unknown>,
+  callId: unknown
+): NormalizedConversationEntry {
+  const custom = call.type === 'custom' || call.type === 'custom_tool_call';
+  const responses = call.type === 'function_call' || call.type === 'custom_tool_call';
+  const section = responses ? undefined : custom ? call.custom : call.function;
+  const details =
+    section && typeof section === 'object' ? (section as Record<string, unknown>) : call;
+
+  // Chat nests the payload, Responses puts it on the item itself. Re-normalizing
+  // history must also preserve a custom call already stored as arguments.
+  return createConversationEntry({
+    type: custom ? 'custom_tool_call' : 'function_call',
+    ...toolIdentity(call, details),
+    arguments: stringify((custom ? details.input : details.arguments) ?? call.arguments),
+    call_id: stringify(callId),
+  });
+}
+
+export function isToolCall(entry: NormalizedConversationEntry): boolean {
+  return (
+    entry.type === 'function_call' ||
+    entry.type === 'custom_tool_call' ||
+    entry.type === 'tool_call'
+  );
 }
 
 function normalizeModelResponse(response: unknown): NormalizedConversationEntry[] {
@@ -291,6 +329,22 @@ function extractToolName(item: Record<string, unknown>): string | null {
   }
 
   return null;
+}
+
+// Responses tool output can include attachments. Keep their bytes and file
+// identifiers out of text checks, while preserving arbitrary JSON tool values.
+function toolResultText(value: unknown): string | null {
+  if (
+    !Array.isArray(value) ||
+    !value.some((part) => ['input_text', 'input_image', 'input_file'].includes(part?.type))
+  )
+    return stringify(value);
+  return value
+    .map((part) => {
+      if (part?.type === 'input_image' || part?.type === 'input_file') return '';
+      return part?.type === 'input_text' ? stringify(part.text) : stringify(part);
+    })
+    .join('');
 }
 
 function extractText(content: unknown): string | null {
@@ -351,6 +405,9 @@ function createConversationEntry(entry: NormalizedConversationEntry): Normalized
   }
   if (entry.tool_name != null) {
     result.tool_name = entry.tool_name;
+  }
+  if (entry.tool_namespace != null) {
+    result.tool_namespace = entry.tool_namespace;
   }
   if (entry.arguments != null) {
     result.arguments = entry.arguments;

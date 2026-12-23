@@ -2,10 +2,19 @@
  * Responses API with guardrails.
  */
 import type { OpenAI } from 'openai';
-import type { GuardrailsBaseClient, GuardrailsResponse } from '../../base-client';
+import {
+  type GuardrailsBaseClient,
+  type GuardrailsResponse,
+  guardedRequestOptions,
+  prepareRequest,
+  type StageGuardrails,
+  snapshotInput,
+} from '../../base-client';
+import { GuardrailExecutionError } from '../../exceptions';
 import type { Message } from '../../types';
 import { mergeConversationWithItems } from '../../utils/conversation';
 import { SAFETY_IDENTIFIER, supportsSafetyIdentifier } from '../../utils/safety-identifier';
+import { historyRequestOptions, loadResponseHistory, textHistory } from './history';
 
 /**
  * Responses API with guardrails.
@@ -16,7 +25,7 @@ export class Responses {
   /**
    * Create response with guardrails.
    *
-   * Runs preflight first, then executes input guardrails concurrently with the LLM call.
+   * Waits for preflight and input guardrails before sending the request.
    */
   // Overload: streaming
   create(
@@ -56,44 +65,100 @@ export class Responses {
   > {
     const { input, model, stream = false, tools, suppressTripwire = false, ...kwargs } = params;
 
-    const extraOptions = kwargs as Record<string, unknown>;
-    const previousResponseIdValue =
-      extraOptions.previous_response_id ?? extraOptions.previousResponseId;
-    const previousResponseId =
-      typeof previousResponseIdValue === 'string' ? previousResponseIdValue : undefined;
+    const { guardrails, _resourceClient: sdk } = this.client as unknown as {
+      guardrails: StageGuardrails;
+      _resourceClient: OpenAI;
+    };
+    const needsHistory = Object.values(guardrails).some((stage: StageGuardrails['input']) =>
+      stage.some(
+        (check) =>
+          check.definition.mediaType === 'text/plain' &&
+          check.definition.metadata?.usesConversationHistory
+      )
+    );
+    options = guardedRequestOptions(options);
+    const { conversation } = kwargs;
+    const previous =
+      kwargs.previous_response_id ?? (kwargs as { previousResponseId?: string }).previousResponseId;
+    if (needsHistory && previous != null && conversation != null) {
+      throw new GuardrailExecutionError('Use either conversation or previous_response_id');
+    }
+    const conversationId = typeof conversation === 'string' ? conversation : conversation?.id;
+    const source =
+      previous != null
+        ? { previous }
+        : conversation != null
+          ? { conversation: conversationId ?? '' }
+          : undefined;
+    if (needsHistory && conversation && typeof conversation === 'object') {
+      kwargs.conversation = { id: conversationId ?? '' };
+    }
+    if (needsHistory && source && options) options = historyRequestOptions(options);
+    const currentInput = snapshotInput(input);
     const priorHistory =
-      await this.client.loadConversationHistoryFromPreviousResponse(previousResponseId);
-    const currentTurn = this.client.normalizeConversationHistory(input);
-    const normalizedConversation =
-      priorHistory.length > 0 ? mergeConversationWithItems(priorHistory, currentTurn) : currentTurn;
+      needsHistory && source ? await loadResponseHistory(sdk, source, options) : [];
+    const history = (data: string | Message[]) => {
+      const currentTurn = this.client.normalizeConversationHistory(
+        needsHistory && source ? textHistory(data) : data
+      );
+      const normalizedConversation =
+        priorHistory.length > 0
+          ? mergeConversationWithItems(priorHistory, currentTurn)
+          : currentTurn;
 
-    // Determine latest user message text when a list of messages is provided
-    let latestMessage: string;
-    if (Array.isArray(input)) {
-      [latestMessage] = this.client.extractLatestUserTextMessage(input);
-    } else {
-      latestMessage = input;
+      if (
+        needsHistory &&
+        source &&
+        normalizedConversation.some(
+          (entry) =>
+            entry.role === 'tool' ||
+            entry.type === 'tool_result' ||
+            entry.type?.endsWith('_output') ||
+            entry.type?.endsWith('_call')
+        ) &&
+        !normalizedConversation.some((entry) => entry.role === 'user' && entry.content?.trim())
+      ) {
+        throw new GuardrailExecutionError('Missing user goal for Responses tool continuation');
+      }
+
+      return normalizedConversation;
+    };
+
+    // A stored handle cannot be rewritten. Check fetched user text locally
+    // before any remote guardrail can receive that history.
+    for (const check of guardrails.pre_flight) {
+      if (check.definition.name !== 'Contains PII') continue;
+      for (const entry of priorHistory) {
+        if (entry.role !== 'user' || !entry.content) continue;
+        options?.signal?.throwIfAborted();
+        const result = await check.run({}, entry.content).catch(() => undefined);
+        if (
+          !result ||
+          result.executionFailed ||
+          result.tripwireTriggered ||
+          result.info?.encoded_analysis_incomplete ||
+          result.info?.pii_detected !== false
+        ) {
+          throw new GuardrailExecutionError(
+            'Cannot safely use stored Responses history. Start a new conversation with sanitized user text.'
+          );
+        }
+      }
     }
 
-    // Preflight first (run checks on the latest user message text, with full conversation)
-    const preflightResults = await this.client.runStageGuardrails(
-      'pre_flight',
-      latestMessage,
-      normalizedConversation,
+    const { data, normalizedConversation, preflightResults, inputResults } = await prepareRequest(
+      this.client,
+      currentInput,
       suppressTripwire,
-      this.client.raiseGuardrailErrors
+      options?.signal,
+      history
     );
-
-    // Apply pre-flight modifications (PII masking, etc.)
-    const modifiedInput = this.client.applyPreflightModifications(input, preflightResults);
-
-    // Input guardrails and LLM call concurrently
     // biome-ignore lint/suspicious/noExplicitAny: Resource adapters bridge protected SDK members without changing the public client API.
     const resourceClient = (this.client as any)._resourceClient;
 
     // Build API call parameters
     const apiParams: Record<string, unknown> = {
-      input: modifiedInput,
+      input: data,
       model,
       stream,
       tools,
@@ -105,16 +170,7 @@ export class Responses {
       apiParams.safety_identifier = SAFETY_IDENTIFIER;
     }
 
-    const [inputResults, llmResponse] = await Promise.all([
-      this.client.runStageGuardrails(
-        'input',
-        latestMessage,
-        normalizedConversation,
-        suppressTripwire,
-        this.client.raiseGuardrailErrors
-      ),
-      resourceClient.responses.create(apiParams, options),
-    ]);
+    const llmResponse = await resourceClient.responses.create(apiParams, options);
 
     // Handle streaming vs non-streaming
     if (stream) {
@@ -125,7 +181,8 @@ export class Responses {
         preflightResults,
         inputResults,
         normalizedConversation,
-        suppressTripwire
+        suppressTripwire,
+        options?.signal
       );
     } else {
       // biome-ignore lint/suspicious/noExplicitAny: Resource adapters bridge protected SDK members without changing the public client API.

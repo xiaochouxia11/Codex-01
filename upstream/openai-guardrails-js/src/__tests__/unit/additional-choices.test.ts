@@ -118,6 +118,26 @@ describe('Chat choice validation', () => {
     ]);
   });
 
+  it('checks each field with history without changing an exact text match', async () => {
+    const client = new ChoiceClient();
+    const reply = completion(['first choice', 'second choice']);
+    reply.choices[1].message.tool_calls = [
+      { id: 'c', type: 'function', function: { name: 'lookup', arguments: '{}' } },
+    ];
+    await expect(client.handle(reply)).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
+    expect(client.check.mock.calls.map(([, text]) => text)).toEqual([
+      'first choice',
+      'second choice',
+      '{}',
+    ]);
+    const [context] = client.check.mock.calls[2];
+    expect((context as GuardrailLLMContextWithHistory).getConversationHistory?.()).toMatchObject([
+      { role: 'user', content: 'question' },
+      { role: 'assistant', content: 'second choice' },
+      { type: 'function_call', arguments: '{}' },
+    ]);
+  });
+
   it('keeps alternatives and their conversation contexts separate in suppressed mode', async () => {
     const client = new ChoiceClient();
     const original = completion(['first choice', 'second choice', 'third choice']);
@@ -183,8 +203,6 @@ describe('Chat choice validation', () => {
         )
       );
       expect(client.check.mock.calls.map(([, text]) => text)).toEqual([
-        'first choice',
-        'other answer',
         'first choice',
         'other answer',
       ]);
@@ -272,13 +290,12 @@ describe('Chat choice validation', () => {
     expect(responses.at(-1)?.guardrail_results.tripwiresTriggered).toBe(true);
   });
 
-  it('retains earlier final results and token usage when a later choice trips', async () => {
+  it('retains earlier final results and token usage for suppressed later violations', async () => {
     const client = new ChoiceClient();
     client.check.mockImplementation((_context, text) => ({
       tripwireTriggered: text === 'second choice',
       info: { text, token_usage: { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 } },
     }));
-    const responses: GuardrailsResponse[] = [];
     const iterator = StreamingMixin.streamWithGuardrailsSync(
       client,
       stream([
@@ -289,68 +306,16 @@ describe('Chat choice validation', () => {
       ]),
       [],
       [],
-      []
+      [],
+      true
     );
-    await expect(async () => {
-      for await (const response of iterator) {
-        responses.push(response);
-      }
-    }).rejects.toBeInstanceOf(GuardrailTripwireTriggered);
-    const final = responses.at(-1);
+    const final = (await collect(iterator)).at(-1);
     expect(final).toMatchObject({ type: 'final', accumulated_text: 'first choice' });
     expect(final?.guardrail_results.output.map((result) => result.info.text)).toEqual([
       'first choice',
       'second choice',
     ]);
     expect(final?.guardrail_results.totalTokenUsage).toMatchObject({ total_tokens: 10 });
-  });
-
-  it('starts all periodic choice checks before waiting for any to finish', async () => {
-    const client = new ChoiceClient();
-    let finishFirst!: (results: GuardrailResult[]) => void;
-    let finishSecond!: (results: GuardrailResult[]) => void;
-    let secondStarted!: () => void;
-    const started = new Promise<void>((resolve) => {
-      secondStarted = resolve;
-    });
-    const first = new Promise<GuardrailResult[]>((resolve) => {
-      finishFirst = resolve;
-    });
-    const second = new Promise<GuardrailResult[]>((resolve) => {
-      finishSecond = resolve;
-    });
-    const check = vi
-      .spyOn(client, 'runStageGuardrails')
-      .mockImplementationOnce(() => first)
-      .mockImplementationOnce(() => {
-        secondStarted();
-        return second;
-      });
-    const original = chunk([
-      [0, 'first choice'],
-      [1, 'other choice'],
-    ]);
-    const iterator = StreamingMixin.prototype.streamWithGuardrails.call(
-      client,
-      stream([original]),
-      [],
-      [],
-      [],
-      1,
-      false
-    );
-    const next = iterator.next();
-    try {
-      await started;
-      expect(check.mock.calls.map(([, text]) => text)).toEqual(['first choice', 'other choice']);
-      finishSecond([]);
-      finishFirst([]);
-      expect((await next).value).toHaveProperty('choices', original.choices);
-    } finally {
-      finishFirst([]);
-      finishSecond([]);
-      await iterator.return(undefined);
-    }
   });
 
   it.each([false, true])(
@@ -387,7 +352,6 @@ describe('Chat choice validation', () => {
         [],
         []
       );
-      await iterator.next();
       const next = iterator.next();
       const firstResult: GuardrailResult = { tripwireTriggered: false, info: { text: 'first' } };
       const secondResult: GuardrailResult = {
@@ -399,11 +363,12 @@ describe('Chat choice validation', () => {
         expect(check.mock.calls.map(([, text]) => text)).toEqual(['first choice', 'second choice']);
         finishSecond([secondResult]);
         finishFirst([firstResult]);
-        const final = (await next).value;
-        expect(final.guardrail_results.output).toEqual([firstResult, secondResult]);
         if (tripwire) {
-          await expect(iterator.next()).rejects.toMatchObject({ guardrailResult: secondResult });
+          await expect(next).rejects.toMatchObject({ guardrailResult: secondResult });
         } else {
+          expect((await next).value).toHaveProperty('choices', original.choices);
+          const final = (await iterator.next()).value;
+          expect(final.guardrail_results.output).toEqual([firstResult, secondResult]);
           expect((await iterator.next()).done).toBe(true);
         }
       } finally {
@@ -464,8 +429,7 @@ describe('Chat choice validation', () => {
           [],
           true
         );
-        await iterator.next();
-        // An execution error that is itself a tripwire must not produce final diagnostics.
+        // An execution error that is itself a tripwire must not produce any response.
         await expect(iterator.next()).rejects.toBe(error);
       }
     }

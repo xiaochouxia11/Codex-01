@@ -8,6 +8,7 @@
 import { defaultSpecRegistry } from './registry';
 import type { GuardrailSpec } from './spec';
 import type { GuardrailResult, TContext, TextInput, TIn } from './types';
+import { getGuardrailFailure } from './utils/guardrail-failure';
 
 /**
  * Configuration for a single guardrail instance.
@@ -100,7 +101,7 @@ export class ConfiguredGuardrail<TContext = object, TIn = TextInput, TCfg = obje
  * @param text Input text to validate.
  * @param bundle Guardrail bundle configuration.
  * @param context Optional context object for the guardrails.
- * @throws {Error} If any guardrail tripwire is triggered.
+ * @throws {Error} If a guardrail fails to execute or triggers a tripwire.
  */
 export async function checkPlainText(
   text: string,
@@ -133,14 +134,15 @@ export async function checkPlainText(
  * @param data Input data to validate.
  * @param bundle Guardrail bundle configuration.
  * @param context Optional context object for the guardrails.
- * @param raiseGuardrailErrors If true, raise exceptions when guardrails fail to execute.
+ * @param raiseGuardrailErrors Raise execution errors by default. Pass false to
+ *   inspect failed checks alongside the other results.
  * @returns Array of guardrail results.
  */
 export async function runGuardrails(
   data: TIn,
   bundle: GuardrailBundle,
   context?: TContext,
-  raiseGuardrailErrors: boolean = false
+  raiseGuardrailErrors: boolean = true
 ): Promise<GuardrailResult[]> {
   const guardrails = await instantiateGuardrails(bundle);
 
@@ -163,16 +165,9 @@ export async function runGuardrails(
 
   const results = (await Promise.all(promises)) as GuardrailResult[];
 
-  // Check for guardrail execution failures and re-raise if configured
-  if (raiseGuardrailErrors) {
-    const executionFailures = results.filter((r) => r.executionFailed);
-
-    if (executionFailures.length > 0) {
-      // Re-raise the first execution failure
-      console.debug('Re-raising guardrail execution error due to raiseGuardrailErrors=true');
-      throw executionFailures[0].originalException;
-    }
-  }
+  // runGuardrails returns tripwires for callers such as checkPlainText to handle.
+  const failure = getGuardrailFailure(results, true, raiseGuardrailErrors);
+  if (failure) throw failure.error;
 
   return results;
 }
@@ -293,17 +288,21 @@ export async function loadConfigBundleFromFile(filePath: string): Promise<Guardr
 export async function loadPipelineBundles(
   config: string | PipelineConfig
 ): Promise<PipelineConfig> {
-  if (typeof config === 'string') {
-    // Check if it's a file path (contains .json extension or path separators)
-    if (config.includes('.json') || config.includes('/') || config.includes('\\')) {
-      // Dynamic import to avoid bundling issues
-      const fs = await import('node:fs/promises');
-      const content = await fs.readFile(config, 'utf-8');
-      return JSON.parse(content) as PipelineConfig;
-    } else {
-      // It's a JSON string
-      return JSON.parse(config) as PipelineConfig;
-    }
+  if (typeof config !== 'string') {
+    return config;
   }
-  return config;
+
+  // A nonempty JSON object starts with a quoted key. Its values can contain path separators.
+  const startsWithObjectKey = /^\s*\{\s*"/.test(config);
+  if (
+    !startsWithObjectKey &&
+    (config.includes('.json') || config.includes('/') || config.includes('\\'))
+  ) {
+    // Dynamic import to avoid bundling issues
+    const fs = await import('node:fs/promises');
+    const content = await fs.readFile(config, 'utf-8');
+    return JSON.parse(content) as PipelineConfig;
+  }
+
+  return JSON.parse(config) as PipelineConfig;
 }
