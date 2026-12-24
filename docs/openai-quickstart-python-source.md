@@ -1,8 +1,8 @@
 # openai/openai-quickstart-python 同步记录
 
 - 上游：https://github.com/openai/openai-quickstart-python
-- 上游提交：ec8890d101bdc17d66512d94a76b5e7131d188a1
-- 上游 tree：3961f1841095093b53a175a909344334e15542b7
+- 上游提交：2180c788f6ac6abed41167d95b1daefa5dcee501
+- 上游 tree：e54bbc98cf1b1dfba7879eb4fd8b77400398703f
 - 目录：upstream/openai-quickstart-python/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
