@@ -24,6 +24,8 @@ class SQLiteSession(SessionABC):
     """
 
     session_settings: SessionSettings | None = None
+    # The retrieval limit does not remove older rows on insert.
+    _preserves_history_on_append = True
     _file_locks: ClassVar[dict[Path, threading.RLock]] = {}
     _file_lock_counts: ClassVar[dict[Path, int]] = {}
     _file_locks_guard: ClassVar[threading.Lock] = threading.Lock()
@@ -476,6 +478,8 @@ class SQLiteSession(SessionABC):
             The most recent item if it exists, None if the session is empty
         """
         return await self._pop_item_with_validation()
+
+    _validatable_pop = pop_item
 
     async def _pop_item_with_validation(
         self, validate: Callable[[TResponseInputItem], None] | None = None
