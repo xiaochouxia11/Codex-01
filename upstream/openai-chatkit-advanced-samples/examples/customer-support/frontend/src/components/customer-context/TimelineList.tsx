@@ -4,22 +4,20 @@ import type { TimelineEntry } from "../../hooks/useCustomerContext";
 
 type TimelineListProps = {
   timeline: TimelineEntry[];
-  limit?: number;
 };
 
-export function TimelineList({ timeline, limit }: TimelineListProps) {
-  const entries = limit ? timeline.slice(0, limit) : timeline;
-  if (!entries.length) {
+export function TimelineList({ timeline }: TimelineListProps) {
+  if (!timeline.length) {
     return null;
   }
 
   return (
     <section className="rounded-3xl border border-slate-200 bg-white/80 p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900/70">
       <h3 className="text-sm font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-        Service timeline
+        Session activity
       </h3>
       <ul className="mt-4 space-y-3 text-sm text-slate-600 dark:text-slate-300">
-        {entries.map((entry) => (
+        {timeline.map((entry) => (
           <li
             key={`${entry.timestamp}-${entry.entry}`}
             className="flex items-start gap-3 rounded-2xl border border-slate-200/60 bg-white/90 px-4 py-3 dark:border-slate-800/60 dark:bg-slate-900/60"
@@ -46,4 +44,3 @@ export function TimelineList({ timeline, limit }: TimelineListProps) {
     </section>
   );
 }
-

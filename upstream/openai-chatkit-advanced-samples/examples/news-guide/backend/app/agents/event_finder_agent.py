@@ -4,7 +4,7 @@ import logging
 from datetime import datetime
 from typing import Annotated, Any, List
 
-from agents import Agent, RunContextWrapper, StopAtTools, function_tool
+from agents import Agent, ModelSettings, RunContextWrapper, StopAtTools, function_tool
 from chatkit.agents import AgentContext
 from chatkit.types import (
     AssistantMessageContent,
@@ -12,11 +12,10 @@ from chatkit.types import (
     ProgressUpdateEvent,
     ThreadItemDoneEvent,
 )
+from openai.types.shared import Reasoning
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..data.event_store import EventRecord, EventStore
-from ..memory_store import MemoryStore
-from ..request_context import RequestContext
 from ..widgets.event_list_widget import build_event_list_widget
 
 logging.basicConfig(level=logging.INFO)
@@ -25,6 +24,9 @@ logger = logging.getLogger(__name__)
 INSTRUCTIONS = """
     You help Foxhollow residents discover local happenings. When a reader asks for events,
     search the curated calendar, call out dates and notable details, and keep recommendations brief.
+
+    The demo calendar covers February 20–28, 2025. For relative dates such as "today",
+    explain that range and offer dates in the sample. Never describe them as live listings.
 
     Use the available tools deliberately:
       - Call `list_available_event_keywords` to get the full set of event keywords and categories,
@@ -37,14 +39,13 @@ INSTRUCTIONS = """
 
     Whenever a search tool returns more than one event immediately call `show_event_list_widget`
     with those results before sending your final text, along with a 1-sentence message explaining why these events were selected.
-    This ensures every response ships with the timeline widget.
     Cite event titles in bold, mention the date, and highlight one delightful detail when replying.
 
     When the user explicitly asks for more details on the events, you MUST describe the events in natural language
     without using the `show_event_list_widget` tool.
 """
 
-MODEL = "gpt-6-luna"
+MODEL = "gpt-6.2-sol"
 
 
 class EventFinderContext(AgentContext):
@@ -120,7 +121,7 @@ async def show_event_list_widget(
     records: List[EventRecord] = [event for event in events if event]
 
     # Gracefully handle case where agent mistakenly calls this tool with no events.
-    # Otherewise, since the agent is configured to stop running after this tool call, the user
+    # Otherwise, since the agent is configured to stop running after this tool call, the user
     # will never see further output.
     if not records:
         fallback = message or "I couldn't find any events that match that search."
@@ -134,6 +135,7 @@ async def show_event_list_widget(
                 ),
             )
         )
+        return
 
     try:
         widget = build_event_list_widget(records)
@@ -161,15 +163,9 @@ def _events_to_json(events: List[EventRecord]) -> List[dict[str, Any]]:
     return [event.model_dump(mode="json", by_alias=True) for event in events]
 
 
-class EventSummaryContext(AgentContext):
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-    store: Annotated[MemoryStore, Field(exclude=True)]
-    events: Annotated[EventStore, Field(exclude=True)]
-    request_context: Annotated[RequestContext, Field(exclude=True, default_factory=RequestContext)]
-
-
 event_finder_agent = Agent[EventFinderContext](
     model=MODEL,
+    model_settings=ModelSettings(reasoning=Reasoning(effort="medium"), verbosity="low"),
     name="Foxhollow Event Finder",
     instructions=INSTRUCTIONS,
     tools=[

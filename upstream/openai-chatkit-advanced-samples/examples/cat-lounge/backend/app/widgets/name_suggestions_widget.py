@@ -1,6 +1,6 @@
 """
 Defines an interactive widget that prompts the user to select a name for the cat.
-This widget wires up two client action configs.
+The server saves a selected name. The client can ask for more suggestions.
 """
 
 from __future__ import annotations
@@ -31,11 +31,9 @@ def build_name_suggestions_widget(
     selected: str | None = None,
 ) -> WidgetRoot:
     """Render the selectable list widget for cat name suggestions."""
-    print(f"Building name suggestions widget with selected: {selected}")
-    print(f"Names: {names}")
     return name_suggestions_widget_template.build(
         data={
             "items": [suggestion.model_dump() for suggestion in names],
-            "selected": selected.strip().title() if selected else None,
+            "selected": selected,
         }
     )

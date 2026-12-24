@@ -1,4 +1,4 @@
-import { StartScreenPrompt } from "@openai/chatkit";
+import type { StartScreenPrompt } from "@openai/chatkit";
 
 import type { SupportView } from "../types/support";
 
@@ -53,8 +53,8 @@ const TRIP_PROMPTS: StartScreenPrompt[] = [
     icon: "lightbulb",
   },
   {
-    label: "Cancel trip",
-    prompt: "Cancel my upcoming trip and request a refund.",
+    label: "Cancel a flight",
+    prompt: "I need to cancel one flight. Which flights are on my itinerary?",
     icon: "sparkle",
   },
   {
@@ -82,8 +82,8 @@ const LOYALTY_PROMPTS: StartScreenPrompt[] = [
     icon: "chart",
   },
   {
-    label: "Upgrade offers",
-    prompt: "Surface any upgrade or lounge offers we should mention today.",
+    label: "Upgrades and lounges",
+    prompt: "Which upgrade and lounge benefits come with my status?",
     icon: "sparkle-double",
   },
 ];

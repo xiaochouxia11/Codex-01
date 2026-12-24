@@ -1,17 +1,11 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import ReactModal from "react-modal";
 import { ChevronDown } from "lucide-react";
 
-import { fetchMetroMap, Station, updateMetroMap, type Line, type MetroMap } from "../lib/map";
+import { addStation, fetchMetroMap } from "../lib/map";
 import { useMapStore } from "../store/useMapStore";
 import { useAppStore } from "../store/useAppStore";
 import { MetroMapCanvas } from "./MetroMapCanvas";
-
-function toTitleCase(name: string) {
-  return name.toLowerCase().replace(/\b\w/g, function(char) {
-    return char.toUpperCase();
-  });
-}
 
 export function MapPanel() {
   const map = useMapStore((state) => state.map);
@@ -22,9 +16,10 @@ export function MapPanel() {
   const setInteractionMode = useMapStore((state) => state.setInteractionMode);
   const chatkit = useAppStore((state) => state.chatkit);
 
+  const stationNameInput = useRef<HTMLInputElement>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [newStationName, setNewStationName] = useState("");
-  const [selectedLineId, setSelectedLineId] = useState("");
+  const [chosenLineId, setSelectedLineId] = useState("");
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
@@ -35,55 +30,10 @@ export function MapPanel() {
   }, []);
 
   useEffect(() => {
-    fetchMetroMap().then(setMap);
+    fetchMetroMap().then(setMap).catch((error) => console.error("Failed to load map", error));
   }, [setMap]);
 
-  useEffect(() => {
-    if (lines.length && !selectedLineId) {
-      setSelectedLineId(lines[0].id);
-    }
-  }, [lines, selectedLineId]);
-
-  const computePosition = (line: Line, currentMap: MetroMap) => {
-    const lastStationId = line.stations[line.stations.length - 1];
-    const anchor = currentMap.stations.find((station) => station.id === lastStationId);
-    if (!anchor) {
-      return { x: 0, y: 0 };
-    }
-
-    const name = line.name.toLowerCase();
-    const isOrange = name.includes("orange");
-    const isBlue = name.includes("blue");
-    const isPurple = name.includes("purple");
-
-    if (isOrange) {
-      return { x: anchor.x, y: anchor.y + 1 };
-    }
-    if (isBlue || isPurple) {
-      return { x: anchor.x + 1, y: anchor.y };
-    }
-
-    return { x: anchor.x + 1, y: anchor.y };
-  };
-
-  const normalizeId = (value: string) =>
-    value
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "") || "station";
-
-  const nextStationId = (name: string, currentMap: MetroMap) => {
-    const base = normalizeId(name);
-    const existing = new Set(currentMap.stations.map((station) => station.id));
-    if (!existing.has(base)) return base;
-    let counter = 2;
-    let candidate = `${base}-${counter}`;
-    while (existing.has(candidate)) {
-      counter += 1;
-      candidate = `${base}-${counter}`;
-    }
-    return candidate;
-  };
+  const selectedLineId = chosenLineId || lines[0]?.id || "";
 
   const closeModal = () => {
     setIsModalOpen(false);
@@ -94,8 +44,8 @@ export function MapPanel() {
 
   const handleAddStation = async (event: FormEvent) => {
     event.preventDefault();
-    if (!map) return;
-    const trimmedName = toTitleCase(newStationName.trim());
+    if (!map || isSaving) return;
+    const trimmedName = newStationName.trim();
     if (!trimmedName) {
       setSaveError("Please enter a station name.");
       return;
@@ -106,43 +56,18 @@ export function MapPanel() {
       return;
     }
 
-    const stationId = nextStationId(trimmedName, map);
-    const position = computePosition(line, map);
-
-    const updatedLine: Line = {
-      ...line,
-      stations: [...line.stations, stationId],
-    };
-
-    const station: Station = {
-      id: stationId,
-      name: trimmedName,
-      x: position.x,
-      y: position.y,
-      description: "",
-      lines: [line.id],
-    }
-
-    const updatedMap: MetroMap = {
-      ...map,
-      stations: [
-        ...map.stations,
-        station,
-      ],
-      lines: map.lines.map((entry) => (entry.id === line.id ? updatedLine : entry)),
-    };
-
     setIsSaving(true);
     setSaveError(null);
     try {
-      const saved = await updateMetroMap(updatedMap);
+      const { map: saved, stationId } = await addStation(trimmedName, line.id);
       setMap(saved);
       clearLocationSelectMode();
       closeModal();
       requestAnimationFrame(() => focusStation(stationId, saved));
       if (chatkit) {
         const followUpPrompt = `How would you describe the ${trimmedName} station?`;
-        chatkit.sendUserMessage({ text: followUpPrompt, newThread: true })
+        void chatkit.sendUserMessage({ text: followUpPrompt, newThread: true })
+          .catch((error) => console.error("Could not start the station conversation", error));
       }
     } catch (error) {
       const message =
@@ -193,6 +118,7 @@ export function MapPanel() {
 
           <ReactModal
             isOpen={isModalOpen}
+            onAfterOpen={() => stationNameInput.current?.focus()}
             onRequestClose={closeModal}
             contentLabel="Add a station"
             className="relative w-full max-w-md rounded-2xl bg-white px-5 pt-3 pb-5 shadow-2xl ring-1 ring-slate-200 outline-none dark:bg-slate-900 dark:ring-slate-700"
@@ -207,6 +133,7 @@ export function MapPanel() {
               </h3>
               <button
                 type="button"
+                disabled={isSaving}
                 onClick={closeModal}
                 className="rounded-full p-2 -mr-2 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-slate-800 w-[40px] h-[40px]"
                 aria-label="Close add station dialog"
@@ -214,7 +141,7 @@ export function MapPanel() {
                 ✕
               </button>
             </div>
-            <form className="flex flex-col gap-4" onSubmit={handleAddStation}>
+            <form className="flex flex-col gap-4" onSubmit={(event) => void handleAddStation(event)}>
               <label className="flex flex-col gap-2 text-sm font-medium text-slate-700 dark:text-slate-200">
                 Station name
                 <input
@@ -223,7 +150,7 @@ export function MapPanel() {
                   onChange={(event) => setNewStationName(event.target.value)}
                   className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 shadow-inner focus:border-sky-400 focus:outline-none focus:ring-2 focus:ring-sky-200 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-50 dark:focus:border-sky-500 dark:focus:ring-slate-700"
                   placeholder="Solstice Point"
-                  autoFocus
+                  ref={stationNameInput}
                 />
               </label>
 
@@ -257,6 +184,7 @@ export function MapPanel() {
               <div className="flex items-center justify-end gap-3 pt-2">
                 <button
                   type="button"
+                  disabled={isSaving}
                   onClick={closeModal}
                   className="rounded-full px-4 py-2 text-sm font-semibold text-slate-600 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
                 >

@@ -1,10 +1,9 @@
-import { useCallback, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import clsx from "clsx";
 
 import { ChatKitPanel, type ChatKitInstance } from "./ChatKitPanel";
 import { CustomerContextPanel } from "./CustomerContextPanel";
 import { ThemeToggle } from "./ThemeToggle";
-import type { CustomerProfile } from "../hooks/useCustomerContext";
 import { useCustomerContext } from "../hooks/useCustomerContext";
 import type { ColorScheme } from "../hooks/useColorScheme";
 import { SUPPORT_GREETINGS, SUPPORT_STARTER_PROMPTS } from "../lib/config";
@@ -29,25 +28,6 @@ export default function Home({ scheme, onThemeChange }: HomeProps) {
       : "from-slate-100 via-white to-slate-200 text-slate-900"
   );
 
-  const handleThreadChange = useCallback((nextThreadId: string | null) => {
-    setThreadId(nextThreadId);
-  }, []);
-
-  const handleResponseCompleted = useCallback(() => {
-    void refresh();
-  }, [refresh]);
-
-  const handleWidgetActionComplete = useCallback(() => {
-    void refresh();
-  }, [refresh]);
-
-  const handleProfileEffect = useCallback(
-    (nextProfile: CustomerProfile) => {
-      setProfile(nextProfile);
-    },
-    [setProfile]
-  );
-
   const startScreen = useMemo(
     () => ({
       greeting: SUPPORT_GREETINGS[view],
@@ -68,25 +48,22 @@ export default function Home({ scheme, onThemeChange }: HomeProps) {
               Airline customer support workspace
             </h1>
             <p className="max-w-3xl text-sm text-slate-600 dark:text-slate-300">
-              Chat with the concierge on the left. Use the tabs below to switch
-              between overview details, trips, and loyalty, while the agent
-              keeps everything up to date.
+              Ask the concierge to change a seat or choose a meal. Open Trips to
+              check the itinerary or Loyalty to see progress toward Platinum.
             </p>
           </div>
           <ThemeToggle value={scheme} onChange={onThemeChange} />
         </header>
 
         <div className="grid flex-1 grid-cols-1 gap-8 lg:h-[calc(100vh-260px)] lg:grid-cols-[minmax(320px,380px)_1fr] lg:items-stretch xl:grid-cols-[minmax(360px,420px)_1fr]">
-          <section className="flex flex-1 flex-col overflow-hidden rounded-3xl bg-white/80 shadow-[0_45px_90px_-45px_rgba(15,23,42,0.6)] ring-1 ring-slate-200/60 backdrop-blur dark:bg-slate-900/70 dark:shadow-[0_45px_90px_-45px_rgba(15,23,42,0.85)] dark:ring-slate-800/60">
+          <section className="flex max-lg:h-[max(20rem,60dvh)] flex-1 flex-col overflow-hidden rounded-3xl bg-white/80 shadow-[0_45px_90px_-45px_rgba(15,23,42,0.6)] ring-1 ring-slate-200/60 backdrop-blur dark:bg-slate-900/70 dark:shadow-[0_45px_90px_-45px_rgba(15,23,42,0.85)] dark:ring-slate-800/60">
             <div className="flex flex-1">
               <ChatKitPanel
                 theme={scheme}
                 greeting={startScreen.greeting}
                 prompts={startScreen.prompts}
-                onThreadChange={handleThreadChange}
-                onResponseCompleted={handleResponseCompleted}
-                onProfileUpdate={handleProfileEffect}
-                onWidgetActionComplete={handleWidgetActionComplete}
+                onThreadChange={setThreadId}
+                onProfileUpdate={setProfile}
                 onChatKitReady={setChatkit}
               />
             </div>
@@ -96,6 +73,7 @@ export default function Home({ scheme, onThemeChange }: HomeProps) {
             profile={profile}
             loading={loading}
             error={error}
+            onRetry={() => void refresh()}
             view={view}
             onViewChange={setView}
             chatkit={chatkit}

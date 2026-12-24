@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from random import choice
 from typing import Any
 
@@ -13,7 +13,7 @@ DESCRIPTIONS = {
     "calico": "A calico cat with pale green eyes, cream paws, and orange and black spots.",
     "colorpoint": "A ragdoll cat with blue eyes and colorpoint coat. Cream fur with darker patches on the ears, face, paws, and tail.",
     "tabby": "A shaggy orange tabby cat with a striped coat and a temper.",
-    "white": "A white smily cat with odd eyes - right eye yellow, left eye blue. Pink inner ears.",
+    "white": "A smiling white cat with a yellow right eye and a blue left eye. Pink inner ears.",
 }
 
 
@@ -30,10 +30,10 @@ class CatState:
     age: int = 2
     color_pattern: str | None = None
     description: str | None = None
-    updated_at: datetime = field(default_factory=datetime.utcnow)
+    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     def touch(self) -> None:
-        self.updated_at = datetime.now()
+        self.updated_at = datetime.now(UTC)
 
     def feed(self, amount: int = 3) -> None:
         self.energy = _clamp(self.energy + amount)
@@ -62,13 +62,10 @@ class CatState:
         self.touch()
 
     def rename(self, value: str) -> None:
-        print(f"Renaming cat to {value}")
         self.name = value
         if not self.color_pattern:
-            print(f"Choosing random color pattern for {value}")
             self.color_pattern = choice(COLOR_PATTERNS)
             self.description = DESCRIPTIONS[self.color_pattern]
-            print(f"Color pattern: {self.color_pattern}")
         self.touch()
 
     def set_age(self, value: int | None) -> None:

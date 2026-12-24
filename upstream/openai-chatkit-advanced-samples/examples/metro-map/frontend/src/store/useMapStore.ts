@@ -1,7 +1,7 @@
 import { create } from "zustand";
 
 import { X_UNIT, Y_UNIT, type MetroMap } from "../lib/map";
-import type { ReactFlowInstance } from "reactflow";
+import type { ReactFlowInstance } from "@xyflow/react";
 
 type InteractionMode = "select" | "pan";
 
@@ -28,15 +28,18 @@ type MapState = {
 
 export const useMapStore = create<MapState>((set, get) => ({
   map: null,
-  setMap: (map) => set({ map }),
+  setMap: (map) => {
+    // Stations can only be added. Ignore older responses that arrive late.
+    if (map && map.stations.length < (get().map?.stations.length ?? 0)) return;
+    set({ map });
+  },
   reactFlow: null,
   setReactFlow: (instance) => set({ reactFlow: instance }),
   fitView: () => {
     const instance = get().reactFlow;
     if (!instance) return;
-    instance.fitView({
-      padding: 0.2,
-      minZoom: 0.55,
+    void instance.fitView({
+      padding: "10%",
       maxZoom: 1.4,
       duration: 800,
     });
@@ -55,7 +58,7 @@ export const useMapStore = create<MapState>((set, get) => ({
     const y = station.y * Y_UNIT;
     const zoom = Math.max(1.05, Math.min(1.3, instance.getZoom() + 0.1));
 
-    instance.setCenter(x, y, { zoom, duration: 800 });
+    void instance.setCenter(x, y, { zoom, duration: 800 });
   },
   locationSelectLineId: null,
   setLocationSelectLineId: (lineId) => {
@@ -64,7 +67,9 @@ export const useMapStore = create<MapState>((set, get) => ({
       get().fitView();
     }
   },
-  clearLocationSelectMode: () => set({ locationSelectLineId: null }),
+  clearLocationSelectMode: () => {
+    if (get().locationSelectLineId !== null) get().setLocationSelectLineId(null);
+  },
   selectedStationId: null,
   selectedStationIds: [],
   setSelectedStationId: (stationId) =>
@@ -81,5 +86,8 @@ export const useMapStore = create<MapState>((set, get) => ({
   lockInteraction: () => set({ interactionLocked: true }),
   unlockInteraction: () => set({ interactionLocked: false }),
   interactionMode: "select",
-  setInteractionMode: (mode) => set({ interactionMode: mode }),
+  setInteractionMode: (mode) => {
+    if (mode === get().interactionMode) return;
+    set({ interactionMode: mode, selectedStationId: null, selectedStationIds: [] });
+  },
 }));

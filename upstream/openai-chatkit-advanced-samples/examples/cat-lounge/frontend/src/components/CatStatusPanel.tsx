@@ -1,12 +1,12 @@
 import clsx from "clsx";
 import { useCallback, useMemo } from "react";
 
-import blackCatImage from "../assets/black-cat.png";
-import calicoCatImage from "../assets/calico-cat.png";
-import ragDollCatImage from "../assets/rag-doll-cat.png";
-import maineCoonCatImage from "../assets/maine-coon-cat.png";
-import whiteCatImage from "../assets/white-cat.png";
-import unknownCatImage from "../assets/whos-that-cat.png";
+import blackCatImage from "../assets/black-cat.webp";
+import calicoCatImage from "../assets/calico-cat.webp";
+import ragDollCatImage from "../assets/rag-doll-cat.webp";
+import maineCoonCatImage from "../assets/maine-coon-cat.webp";
+import whiteCatImage from "../assets/white-cat.webp";
+import unknownCatImage from "../assets/whos-that-cat.webp";
 import type { CatColorPattern, CatStatePayload } from "../lib/cat";
 import { useAppStore } from "../store/useAppStore";
 
@@ -63,8 +63,8 @@ export function CatStatusPanel({ onQuickAction, className }: CatStatusPanelProps
   const cat = useAppStore((state) => state.cat);
 
   const handleQuickAction = useCallback(
-    (action: QuickAction) => onQuickAction(action.prompt(cat)),
-    [cat]
+    (action: QuickAction) => onQuickAction?.(action.prompt(cat)),
+    [cat, onQuickAction]
   );
 
   const catImage = useMemo(() => {
@@ -143,7 +143,7 @@ export function CatStatusPanel({ onQuickAction, className }: CatStatusPanelProps
                 <button
                   key={action.id}
                   type="button"
-                  onClick={() => handleQuickAction(action)}
+                  onClick={() => void handleQuickAction(action)}
                   className={clsx(
                     "flex-1 rounded-2xl border px-4 py-3 text-left shadow-sm transition-colors",
                     "border-slate-200 bg-white/80 text-slate-800 hover:border-slate-300 hover:bg-white dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-100 dark:hover:border-slate-600",

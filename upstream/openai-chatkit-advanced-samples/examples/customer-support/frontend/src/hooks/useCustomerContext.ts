@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 
 import { SUPPORT_CUSTOMER_URL } from "../lib/config";
 
 export type FlightSegment = {
+  segment_id: string;
   flight_number: string;
   date: string;
   origin: string;
@@ -30,6 +31,7 @@ export type LoyaltyProgress = {
 };
 
 export type CustomerProfile = {
+  scenario_date: string;
   customer_id: string;
   name: string;
   loyalty_status: string;
@@ -53,50 +55,76 @@ type CustomerResponse = {
   customer: CustomerProfile;
 };
 
-export function useCustomerContext(threadId: string | null) {
-  const [profile, setProfile] = useState<CustomerProfile | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+async function loadProfile(threadId: string | null, signal: AbortSignal) {
+  const url = threadId
+    ? `${SUPPORT_CUSTOMER_URL}?thread_id=${encodeURIComponent(threadId)}`
+    : SUPPORT_CUSTOMER_URL;
+  const response = await fetch(url, { headers: { Accept: "application/json" }, signal });
+  if (!response.ok) {
+    throw new Error(`Failed to load customer context (${response.status})`);
+  }
+  const payload = (await response.json()) as CustomerResponse;
+  return payload.customer;
+}
 
-  const fetchProfile = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+type Result = {
+  threadId: string | null;
+  profile: CustomerProfile | null;
+  error: string | null;
+};
+
+// Each visit gets its own loader, even when returning to the same thread.
+export function createProfileLoader(
+  threadId: string | null,
+  display: (result: Result | null) => void
+) {
+  let request: AbortController | undefined;
+
+  async function load() {
+    request?.abort();
+    request = new AbortController();
+    const { signal } = request;
+    display(null);
     try {
-      const url = threadId
-        ? `${SUPPORT_CUSTOMER_URL}?thread_id=${encodeURIComponent(threadId)}`
-        : SUPPORT_CUSTOMER_URL;
-      const response = await fetch(url, {
-        headers: { Accept: "application/json" },
-      });
-      if (!response.ok) {
-        throw new Error(`Failed to load customer context (${response.status})`);
-      }
-      const payload = (await response.json()) as CustomerResponse;
-      setProfile(payload.customer);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setError(message);
-      setProfile(null);
-    } finally {
-      setLoading(false);
+      const profile = await loadProfile(threadId, signal);
+      if (!signal.aborted) display({ threadId, profile, error: null });
+    } catch (error) {
+      if (signal.aborted) return;
+      const message = error instanceof Error ? error.message : String(error);
+      display({ threadId, profile: null, error: message });
     }
-  }, [threadId]);
-
-  useEffect(() => {
-    void fetchProfile();
-  }, [fetchProfile]);
-
-  const applyProfileUpdate = useCallback((nextProfile: CustomerProfile) => {
-    setProfile(nextProfile);
-    setLoading(false);
-    setError(null);
-  }, []);
+  }
 
   return {
-    profile,
-    loading,
-    error,
-    refresh: fetchProfile,
-    setProfile: applyProfileUpdate,
+    start() {
+      void load();
+      return () => {
+        request?.abort();
+        request = undefined;
+      };
+    },
+    refresh: () => (request ? load() : Promise.resolve()),
+    setProfile: (profile: CustomerProfile, sourceThread: string) => {
+      if (!request || threadId !== sourceThread) return;
+      // The server already sent the new profile. Ignore the older snapshot.
+      request.abort();
+      display({ threadId, profile, error: null });
+    },
+  };
+}
+
+export function useCustomerContext(threadId: string | null) {
+  const [result, setResult] = useState<Result | null>(null);
+  const loader = useMemo(() => createProfileLoader(threadId, setResult), [threadId]);
+  useLayoutEffect(() => loader.start(), [loader]);
+
+  // Hide the last profile on the very first render of a new thread.
+  const current = result?.threadId === threadId ? result : null;
+  return {
+    profile: current?.profile ?? null,
+    loading: !current,
+    error: current?.error ?? null,
+    refresh: loader.refresh,
+    setProfile: loader.setProfile,
   };
 }

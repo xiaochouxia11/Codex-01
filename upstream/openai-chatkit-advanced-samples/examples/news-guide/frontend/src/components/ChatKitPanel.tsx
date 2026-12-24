@@ -1,7 +1,6 @@
-import { ChatKit, useChatKit, Widgets, type Entity } from "@openai/chatkit-react";
+import { ChatKit, useChatKit, type Entity } from "@openai/chatkit-react";
 import type { Command } from "@openai/chatkit";
-import clsx from "clsx";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 
 import {
@@ -16,33 +15,18 @@ import { LORA_SOURCES } from "../lib/fonts";
 import { useTags } from "../hooks/useTags";
 import { useAppStore } from "../store/useAppStore";
 
-export type ChatKit = ReturnType<typeof useChatKit>;
-
-type ChatKitPanelProps = {
-  onChatKitReady: (chatkit: ChatKit) => void;
-  className?: string;
-};
-
 const FIND_EVENTS_COMMAND: Command = {
   id: "find-events",
   label: "Find events",
-  description: "Search Foxhollow events by date range",
+  description: "Demo calendar for February 20–28, 2025",
   icon: "calendar",
 };
 
-const EVENT_RANGE_COMMANDS: Command[] = [
-  { id: "find-events-today", label: "Today", icon: "calendar" },
-  { id: "find-events-weekend", label: "This weekend", icon: "calendar" },
-  { id: "find-events-next-week", label: "Next week", icon: "calendar" },
-  { id: "find-events-custom", label: "Choose dates", icon: "calendar" },
+const EVENT_DATES = [
+  { id: "find-events-thursday", label: "Thursday, Feb 20", date: "2025-02-20" },
+  { id: "find-events-saturday", label: "Saturday, Feb 22", date: "2025-02-22" },
+  { id: "find-events-sunday", label: "Sunday, Feb 23", date: "2025-02-23" },
 ];
-
-const EVENT_RANGE_PROMPTS: Record<string, string> = {
-  "find-events-today": "Find events happening today.",
-  "find-events-weekend": "Find events happening this weekend.",
-  "find-events-next-week": "Find events happening next week.",
-  "find-events-custom": "Find events between [start date] and [end date].",
-};
 
 const commandMatchesQuery = (command: Command, query: string) => {
   const normalizedQuery = query.trim().toLowerCase();
@@ -54,12 +38,8 @@ const commandMatchesQuery = (command: Command, query: string) => {
   );
 };
 
-export function ChatKitPanel({
-  onChatKitReady,
-  className,
-}: ChatKitPanelProps) {
+export function ChatKitPanel() {
   const chatkitRef = useRef<ReturnType<typeof useChatKit> | null>(null);
-  const [lastActionedArticle, setLastActionedArticle] = useState<string | null>(null);
   const navigate = useNavigate();
   const { search, getPreview } = useTags();
 
@@ -87,35 +67,23 @@ export function ChatKitPanel({
   const handleWidgetAction = useCallback(
     async (
       action: { type: string; payload?: Record<string, unknown> },
-      widgetItem: { id: string; widget: Widgets.Card | Widgets.ListView }
+      widgetItem: { id: string }
     ) => {
-      switch (action.type) {
-        case "open_article": {
-          const id = action.payload?.id;
-          if (typeof id === "string" && id) {
-            navigate(`/article/${id}`);
-            const chatkit = chatkitRef.current;
-
-              if (chatkit) {
-                if (id !== lastActionedArticle) {
-                  await chatkit.sendCustomAction(action, widgetItem.id);
-                  setLastActionedArticle(id);
-                }
-              }
-            }
-            break;
-        }
-      }
+      if (action.type !== "open_article") return;
+      const id = action.payload?.id;
+      if (typeof id !== "string" || !id) return;
+      void navigate(`/article/${id}`);
+      await chatkitRef.current?.sendCustomAction(action, widgetItem.id);
     },
-    [navigate, lastActionedArticle]
+    [navigate]
   );
 
   const handleEntityClick = useCallback(
     (entity: Entity) => {
-      const rawId = entity.data?.["article_id"];
+      const rawId = entity.data?.article_id;
       const articleId = typeof rawId === "string" ? rawId.trim() : "";
       if (articleId) {
-        navigate(`/article/${articleId}`);
+        void navigate(`/article/${articleId}`);
       }
     },
     [navigate]
@@ -153,19 +121,25 @@ export function ChatKitPanel({
     },
     commands: {
       enabled: true,
-      onSearch: async (query) =>
-        commandMatchesQuery(FIND_EVENTS_COMMAND, query)
-          ? [FIND_EVENTS_COMMAND]
-          : [],
+      onSearch: (query) =>
+        Promise.resolve(commandMatchesQuery(FIND_EVENTS_COMMAND, query) ? [FIND_EVENTS_COMMAND] : []),
       onSelect: async (command) => {
         if (command.id === "find-events") {
-          return { type: "menu", commands: EVENT_RANGE_COMMANDS };
+          return {
+            type: "menu",
+            commands: [
+              ...EVENT_DATES.map(({ id, label }): Command => ({ id, label, icon: "calendar" })),
+              { id: "find-events-custom", label: "Choose dates", icon: "calendar" },
+            ],
+          };
         }
 
-        const prompt = EVENT_RANGE_PROMPTS[command.id];
-        if (prompt) {
+        const choice = EVENT_DATES.find(({ id }) => id === command.id);
+        if (choice || command.id === "find-events-custom") {
           await chatkitRef.current?.setComposerValue({
-            text: prompt,
+            text: choice
+              ? `Find events on ${choice.date}.`
+              : "Find events between 2025-02-20 and 2025-02-28.",
             selectedToolId: "event_finder",
           });
         }
@@ -187,14 +161,13 @@ export function ChatKitPanel({
     onError: ({ error }) => {
       console.error("ChatKit error", error);
     },
-    onReady: () => {
-      onChatKitReady?.(chatkit);
-    },
   });
-  chatkitRef.current = chatkit;
+  useLayoutEffect(() => {
+    chatkitRef.current = chatkit;
+  }, [chatkit]);
 
   return (
-    <div className={clsx("relative h-full w-full overflow-hidden", className)}>
+    <div className="relative h-full w-full flex-1 overflow-hidden">
       <ChatKit control={chatkit.control} className="block h-full w-full" />
     </div>
   );

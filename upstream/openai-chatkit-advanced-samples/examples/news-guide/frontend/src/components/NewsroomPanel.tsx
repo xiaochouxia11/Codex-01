@@ -1,14 +1,14 @@
 import type { Components } from "react-markdown";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
 import "./NewsroomPanel.css";
 
 import {
-  Article,
-  ArticleMetadata,
+  type Article,
+  type ArticleMetadata,
   fetchArticle,
   fetchArticles,
   formatArticleDate,
@@ -41,7 +41,7 @@ const markdownComponents: Components = {
   strong: (props) => <strong {...props} className="font-semibold" />,
   em: (props) => <em {...props} className="italic text-slate-600 dark:text-slate-200" />,
   img: (props) => (
-    <img {...props} className="mb-4 w-full border border-slate-200 object-cover dark:border-slate-700" />
+    <img {...props} alt={props.alt ?? ""} className="mb-4 w-full border border-slate-200 object-cover dark:border-slate-700" />
   ),
 };
 
@@ -95,19 +95,13 @@ export function NewsroomPanel() {
   }, []);
 
   useEffect(() => {
-    if (!articleId) {
-      setSelectedArticle(null);
-      setArticleError(null);
-      setLoadingArticle(false);
-      return;
-    }
-
+    if (!articleId) return;
     let cancelled = false;
-    async function loadArticle() {
+    async function loadArticle(id: string) {
       try {
         setLoadingArticle(true);
         setArticleError(null);
-        const data = await fetchArticle(articleId);
+        const data = await fetchArticle(id);
         if (!cancelled) {
           setSelectedArticle(data);
         }
@@ -122,21 +116,14 @@ export function NewsroomPanel() {
         }
       }
     }
-    void loadArticle();
+    void loadArticle(articleId);
     return () => {
       cancelled = true;
     };
   }, [articleId]);
 
-  const lastUpdated = useMemo(() => {
-    if (!articles.length) {
-      return null;
-    }
-    return formatArticleDate(articles[0].date);
-  }, [articles]);
-
-  const handleSelectArticle = (id: string) => navigate(`/article/${id}`);
-  const handleClearSelection = () => navigate("/");
+  const handleSelectArticle = (id: string) => void navigate(`/article/${id}`);
+  const handleClearSelection = () => void navigate("/");
 
   const showLanding = !articleId;
 
@@ -147,12 +134,11 @@ export function NewsroomPanel() {
           articles={articles}
           loading={loadingList}
           error={listError}
-          lastUpdated={lastUpdated}
           onSelect={handleSelectArticle}
         />
       ) : (
         <ArticleDetail
-          article={selectedArticle}
+          article={selectedArticle?.id === articleId ? selectedArticle : null}
           loading={loadingArticle}
           error={articleError}
           onBack={handleClearSelection}
@@ -166,11 +152,10 @@ type LandingGridProps = {
   articles: ArticleMetadata[];
   loading: boolean;
   error: string | null;
-  lastUpdated: string | null;
   onSelect: (id: string) => void;
 };
 
-function LandingGrid({ articles, loading, error, lastUpdated, onSelect }: LandingGridProps) {
+function LandingGrid({ articles, loading, error, onSelect }: LandingGridProps) {
   let content: ReactNode;
 
   if (loading) {
@@ -179,7 +164,7 @@ function LandingGrid({ articles, loading, error, lastUpdated, onSelect }: Landin
     content = <StatusMessage message={error} tone="error" />;
   } else if (!articles.length) {
     content = (
-      <StatusMessage message="No dispatches yet. Add entries to backend/app/content/articles.json." />
+      <StatusMessage message="No dispatches yet. Add entries to backend/app/data/articles.json." />
     );
   } else {
     const [featured, ...rest] = articles;
@@ -215,10 +200,11 @@ function FeaturedArticleCard({ article, onSelect }: ArticleCardProps) {
     <button
       type="button"
       onClick={() => onSelect(article.id)}
-      className="group flex w-full flex-col gap-0 overflow-hidden border border-slate-800 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-slate-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 dark:border-slate-300 dark:hover:border-slate-200 dark:focus-visible:outline-slate-100 md:flex-row md:items-stretch md:min-h-[20rem]"
+      className="group flex w-full max-md:shrink-0 flex-col gap-0 overflow-hidden border border-slate-800 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-slate-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 dark:border-slate-300 dark:hover:border-slate-200 dark:focus-visible:outline-slate-100 md:flex-row md:items-stretch md:min-h-[20rem]"
     >
       <img
         src={article.heroImage}
+        alt=""
         className="h-64 w-full object-cover md:h-auto md:w-1/2 md:self-stretch"
       />
       <div className="flex flex-1 flex-col gap-3 px-6 pb-6 pt-6 md:p-6">
@@ -297,17 +283,17 @@ function ArticleDetail({ article, loading, error, onBack }: ArticleDetailProps) 
         >
           ← Back to landing
       </button>
-      {!loading && article && (
-        <div className="flex-1 overflow-y-auto px-20 py-8">
+      {!loading && (
+        <div className="flex-1 overflow-y-auto px-5 pb-8 pt-14 md:px-20 md:pt-8">
           {error ? (
             <p className="text-sm font-semibold text-rose-600 dark:text-rose-300">{error}</p>
           ) : article ? (
             <div>
-              <div className="flex flex-col gap-5 items-center justify-center text-center w-[70%] mx-auto">
+              <div className="flex flex-col gap-5 items-center justify-center text-center md:w-[70%] mx-auto">
                 <p className="text-xs font-semibold uppercase tracking-[0.3em] text-slate-500 dark:text-slate-400">
                   {formatArticleDate(article.date)}
                 </p>
-                <h3 className="mt-3 text-4xl font-semibold text-slate-900 dark:text-white">
+                <h3 className="mt-3 text-2xl md:text-4xl font-semibold text-slate-900 dark:text-white">
                   {article.title}
                 </h3>
                 <p className="mt-2 text-sm font-semibold text-slate-600 dark:text-slate-300">
@@ -315,7 +301,8 @@ function ArticleDetail({ article, loading, error, onBack }: ArticleDetailProps) 
                 </p>
                 <div className="w-full border border-slate-800 dark:border-slate-200">
                   <img
-                    src={`http://localhost:5172/${article.heroImage}`}
+                    src={`/${article.heroImage}`}
+                    alt=""
                     className="w-full object-cover"
                   />
                 </div>
@@ -330,9 +317,11 @@ function ArticleDetail({ article, loading, error, onBack }: ArticleDetailProps) 
                   })}
                 </div>
               </div>
-              <ReactMarkdown className="mt-6" remarkPlugins={[remarkGfm]} components={markdownComponents}>
-                {article.content}
-              </ReactMarkdown>
+              <div className="mt-6">
+                <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+                  {article.content}
+                </ReactMarkdown>
+              </div>
             </div>
           ) : (
             <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">

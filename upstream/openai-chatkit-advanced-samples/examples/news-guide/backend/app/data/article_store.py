@@ -28,7 +28,7 @@ class ArticleMetadata(BaseModel):
     title: str
     heroImage: str
     heroImageUrl: str
-    url: str
+    url: str = Field(default_factory=lambda data: f"/article/{data['id']}")
     filename: str
     date: datetime
     author: str
@@ -69,6 +69,8 @@ class ArticleStore:
         order: List[str] = []
 
         for entry in metadata_entries:
+            if entry.id in articles:
+                raise ValueError(f"Duplicate article id {entry.id!r} in articles.json")
             markdown = self._load_markdown(entry)
             record = ArticleRecord(**entry.model_dump(), content=markdown)
             articles[record.id] = record
@@ -277,7 +279,7 @@ class ArticleStore:
             author_slug = slugify(record.author)
             if (
                 normalized in author_name
-                or normalized_slug == author_slug
+                or (normalized_slug != "" and normalized_slug == author_slug)
                 or normalized in author_slug
             ):
                 metadata = record.model_dump(exclude={"content"})

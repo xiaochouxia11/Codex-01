@@ -1,4 +1,3 @@
-import type { Attachment } from "@openai/chatkit";
 import { Mail, Phone } from "lucide-react";
 import clsx from "clsx";
 import { useRef, useState } from "react";
@@ -8,16 +7,17 @@ import type { CustomerProfile } from "../hooks/useCustomerContext";
 import type { BookingDestinationCard, SupportView } from "../types/support";
 import type { ChatKitInstance } from "./ChatKitPanel";
 import { DEFAULT_DESTINATIONS } from "../lib/destinations";
-import { MAX_UPLOAD_BYTES, MAX_UPLOAD_SIZE_MB } from "../lib/uploads";
-import { SUPPORT_CHATKIT_API_URL } from "../lib/config";
+import { IMAGE_ATTACHMENT_ACCEPT, MAX_UPLOAD_BYTES, MAX_UPLOAD_SIZE_MB } from "../lib/uploads";
 import { DestinationIdeasShelf } from "./customer-context/DestinationIdeasShelf";
 import { LoyaltyView } from "./customer-context/LoyaltyView";
+import { formatDate } from "./customer-context/utils";
 import { TripsView } from "./customer-context/TripsView";
 
 type CustomerContextPanelProps = {
   profile: CustomerProfile | null;
   loading: boolean;
   error: string | null;
+  onRetry: () => void;
   view: SupportView;
   onViewChange: (view: SupportView) => void;
   chatkit: ChatKitInstance | null;
@@ -33,6 +33,7 @@ export function CustomerContextPanel({
   profile,
   loading,
   error,
+  onRetry,
   view,
   onViewChange,
   chatkit,
@@ -67,6 +68,9 @@ export function CustomerContextPanel({
           <h2 className="text-xl font-semibold">Customer profile</h2>
         </header>
         <p className="text-sm">{error}</p>
+        <button type="button" className="self-start text-sm font-medium underline" onClick={onRetry}>
+          Retry
+        </button>
       </section>
     );
   }
@@ -81,7 +85,7 @@ export function CustomerContextPanel({
         </header>
         <div className="flex flex-1 items-center justify-center">
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Start a chat to load the traveller&apos;s account context.
+            Start a chat to load the traveler&apos;s account context.
           </p>
         </div>
       </section>
@@ -99,13 +103,13 @@ export function CustomerContextPanel({
     }
     setUploadError(null);
     try {
-      const file = await dataUrlToFile(
+      const file = await imageUrlToFile(
         destination.preview_data_url ?? destination.image_url,
-        `${destination.name}.jpg`
+        `${destination.name}.webp`
       );
       if (file.size > MAX_UPLOAD_BYTES) {
         setUploadError(
-          `Use an image under ${MAX_UPLOAD_SIZE_MB}MB so it streams quickly.`
+          `Choose an image up to ${MAX_UPLOAD_SIZE_MB} MB.`
         );
         return;
       }
@@ -124,9 +128,13 @@ export function CustomerContextPanel({
   };
 
   const handleCustomUpload = async (file: File) => {
+    if (!Object.hasOwn(IMAGE_ATTACHMENT_ACCEPT, file.type)) {
+      setUploadError("Choose a PNG, JPEG or WebP image.");
+      return;
+    }
     if (file.size > MAX_UPLOAD_BYTES) {
       setUploadError(
-        `Use an image under ${MAX_UPLOAD_SIZE_MB}MB so it streams quickly.`
+        `Choose an image up to ${MAX_UPLOAD_SIZE_MB} MB.`
       );
       return;
     }
@@ -155,7 +163,7 @@ export function CustomerContextPanel({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <p className="text-xs uppercase tracking-[0.25em] text-blue-500 dark:text-blue-300">
-            Concierge customer
+            Demo · {formatDate(profile.scenario_date)}
           </p>
           <h2 className="text-2xl font-semibold text-slate-800 dark:text-slate-100">
             {profile.name}
@@ -218,15 +226,15 @@ export function CustomerContextPanel({
       </div>
       <input
         type="file"
-        accept="image/*"
+        accept={Object.keys(IMAGE_ATTACHMENT_ACCEPT).join(",")}
         ref={fileInputRef}
         className="sr-only"
-        onChange={async (event) => {
+        onChange={(event) => {
           const file = event.target.files?.[0];
           if (!file) {
             return;
           }
-          await handleCustomUpload(file);
+          void handleCustomUpload(file);
           event.target.value = "";
         }}
       />
@@ -234,9 +242,10 @@ export function CustomerContextPanel({
   );
 }
 
-async function dataUrlToFile(dataUrl: string, filename: string): Promise<File> {
-  const response = await fetch(dataUrl);
+async function imageUrlToFile(url: string, filename: string): Promise<File> {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error("Unable to load the destination photo.");
   const blob = await response.blob();
-  const mimeType = blob.type || "image/jpeg";
+  const mimeType = blob.type || "image/webp";
   return new File([blob], filename, { type: mimeType });
 }

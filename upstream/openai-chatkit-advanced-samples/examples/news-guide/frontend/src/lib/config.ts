@@ -1,4 +1,4 @@
-import { StartScreenPrompt, ToolOption } from "@openai/chatkit";
+import type { StartScreenPrompt, ToolOption } from "@openai/chatkit";
 
 export const CHATKIT_API_URL =
   import.meta.env.VITE_CHATKIT_API_URL ?? "/chatkit";
@@ -53,9 +53,7 @@ export const TOOL_CHOICES: ToolOption[] = [
     id: "event_finder",
     label: "Event finder",
     icon: "calendar",
-    placeholderOverride: "Anything happening this weekend?",
-    // @ts-ignore
-    // TODO: add to public API
+    placeholderOverride: "What’s on for February 22, 2025?",
     persistent: true,
   },
   {
@@ -64,7 +62,6 @@ export const TOOL_CHOICES: ToolOption[] = [
     shortLabel: "Puzzle",
     icon: "atom",
     placeholderOverride: "Give me a puzzle to solve",
-    // @ts-ignore
     persistent: true,
   },
 ];
