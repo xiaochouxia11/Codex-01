@@ -1,12 +1,28 @@
-import { FAQExtract } from "@/stores/useDataStore";
-import { Action } from "@/stores/useConversationStore";
+import type { Action } from "@/stores/useConversationStore";
+import type { FAQExtract } from "@/stores/useDataStore";
 
 export const AGENT_NAME = "Blossom";
 
-export const CUSTOMER_DETAILS = {
+export const USER_INFO = {
   name: "Janet Deer",
+  email: "janet.deer@gmail.com",
+  phone: "+1234567890",
+  address: "123 Main St, Anytown, USA",
+  order_history: [
+    "ORD1001",
+    "ORD1002",
+    "ORD1003",
+    "ORD1004",
+    "ORD1005",
+    "ORD1006",
+    "ORD1007",
+  ],
+};
+
+export const CUSTOMER_DETAILS = {
+  name: USER_INFO.name,
   id: "cus_28X44",
-  orderNb: 8,
+  orderNb: USER_INFO.order_history.length,
   signupDate: "2023-11-28",
 };
 
@@ -16,6 +32,7 @@ export const DEFAULT_ACTION: Action = {
     user_id: CUSTOMER_DETAILS.id,
     type: "other",
     details: "Need more help with the request",
+    order_id: "N/A",
   },
 };
 
@@ -44,28 +61,10 @@ export const DEFAULT_ARTICLES: FAQExtract[] = [
   },
 ];
 
-export const KB_FOLDERS = ["knowledge_base", "faq"];
-
 const getDate = (daysAgo: number) => {
   const date = new Date();
   date.setDate(date.getDate() - daysAgo);
   return date.toISOString().split("T")[0];
-};
-
-export const USER_INFO = {
-  name: "Janet Deer",
-  email: "janet.deer@gmail.com",
-  phone: "+1234567890",
-  address: "123 Main St, Anytown, USA",
-  order_history: [
-    "ORD1001",
-    "ORD1002",
-    "ORD1003",
-    "ORD1004",
-    "ORD1005",
-    "ORD1006",
-    "ORD1007",
-  ],
 };
 
 export const DEMO_ORDERS = [

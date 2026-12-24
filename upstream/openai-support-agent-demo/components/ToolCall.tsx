@@ -1,13 +1,36 @@
-import React from "react";
-
-import { ToolCallItem } from "@/lib/assistant";
+import { toJsxRuntime } from "hast-util-to-jsx-runtime";
 import { BookOpenText, ChevronRight, Clock, Zap } from "lucide-react";
-import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
-import { coy } from "react-syntax-highlighter/dist/esm/styles/prism";
-import { agentTools } from "@/config/tools-list";
+import React from "react";
+import { Fragment, jsx, jsxs } from "react/jsx-runtime";
+import { refractor } from "refractor/core";
+import json from "refractor/json";
+import { automaticTools, isToolName } from "@/config/tools-list";
+import type { ToolCallItem } from "@/lib/assistant";
+
+refractor.register(json);
+
+function JsonBlock({ value }: { value: unknown }) {
+  const tree = refractor.highlight(JSON.stringify(value, null, 2), "json");
+  return (
+    <pre className="py-2">
+      <code className="language-json">
+        {toJsxRuntime(tree, { Fragment, jsx, jsxs })}
+      </code>
+    </pre>
+  );
+}
 
 interface ToolCallProps {
   toolCall: ToolCallItem;
+}
+
+function functionLabel({ name = "", status }: ToolCallItem) {
+  const label = name.replaceAll("_", " ").replaceAll("-", " ");
+  if (status === "failed") return "Tool failed";
+  if (status === "approved") return `Approved ${label}`;
+  if (isToolName(name) && !automaticTools.has(name))
+    return `Suggested ${label}`;
+  return status === "completed" ? `Called ${label}` : `Calling ${label}...`;
 }
 
 function FunctionCall({ toolCall }: ToolCallProps) {
@@ -16,25 +39,17 @@ function FunctionCall({ toolCall }: ToolCallProps) {
     setShowDetails(!showDetails);
   };
 
-  const formatName = (name: string) => {
-    return name.replace(/_/g, " ").replace("-", " ");
-  };
-
   return (
     <div className="w-full mb-4">
-      <div
+      <button
+        type="button"
+        aria-expanded={showDetails}
         className="flex gap-1 items-center justify-end w-full px-4 text-[#ED6A5E]  cursor-pointer"
         onClick={toggleShowDetails}
       >
         <div className="flex gap-2 items-center">
           <Zap size={16} />
-          <div className="text-sm font-medium">
-            {toolCall.name && agentTools.includes(toolCall.name)
-              ? `Suggested ${formatName(toolCall.name || "")}`
-              : toolCall.status === "completed"
-              ? `Called ${formatName(toolCall.name || "")}`
-              : `Calling ${formatName(toolCall.name || "")}...`}
-          </div>
+          <div className="text-sm font-medium">{functionLabel(toolCall)}</div>
         </div>
 
         <div
@@ -44,38 +59,17 @@ function FunctionCall({ toolCall }: ToolCallProps) {
         >
           <ChevronRight size={16} />
         </div>
-      </div>
+      </button>
       {showDetails && (
         <div className="bg-[#fafafa] rounded-xl p-2 mx-2 md:ml-24 mt-4 mb-2">
           <div className="max-h-96 overflow-y-scroll text-xs border-b mx-6 p-2">
-            <SyntaxHighlighter
-              customStyle={{
-                backgroundColor: "#fafafa",
-                padding: "8px",
-                paddingLeft: "0px",
-                marginTop: 0,
-                marginBottom: 0,
-              }}
-              language="json"
-              style={coy}
-            >
-              {JSON.stringify(toolCall.parsedArguments, null, 2)}
-            </SyntaxHighlighter>
+            <JsonBlock value={toolCall.parsedArguments ?? {}} />
           </div>
           <div className="max-h-96 overflow-y-scroll mx-6 p-2 text-xs">
             {toolCall.output ? (
-              <SyntaxHighlighter
-                customStyle={{
-                  backgroundColor: "#fafafa",
-                  padding: "8px",
-                  paddingLeft: "0px",
-                  marginTop: 0,
-                }}
-                language="json"
-                style={coy}
-              >
-                {JSON.stringify(JSON.parse(toolCall.output), null, 2)}
-              </SyntaxHighlighter>
+              <JsonBlock value={JSON.parse(toolCall.output)} />
+            ) : toolCall.status === "failed" ? (
+              <div>No result available.</div>
             ) : (
               <div className="text-zinc-500 flex items-center gap-2 py-2">
                 <Clock size={16} /> Waiting for result...
@@ -95,7 +89,9 @@ function FileSearchCall({ toolCall }: ToolCallProps) {
       <div className="text-sm font-medium mb-0.5">
         {toolCall.status === "completed"
           ? "Searched files"
-          : "Searching files..."}
+          : toolCall.status === "failed"
+            ? "Search failed"
+            : "Searching files..."}
       </div>
     </div>
   );

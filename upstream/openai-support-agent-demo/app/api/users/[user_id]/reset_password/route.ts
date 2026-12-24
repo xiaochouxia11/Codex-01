@@ -1,18 +1,18 @@
+import { toolSchemas } from "@/config/tools-list";
+import { invalidAction, readAction } from "@/lib/action-request";
+
 export async function POST(
   request: Request,
-  { params }: { params: { user_id: string } }
+  { params }: { params: Promise<{ user_id: string }> },
 ) {
-  try {
-    const { user_id } = params;
-    // Simulate sending a reset password email
-    return new Response(
-      JSON.stringify({
-        message: `Password reset email sent to user ${user_id}`,
-      }),
-      { status: 200 }
-    );
-  } catch (error) {
-    console.error("Error resetting password:", error);
-    return new Response("Error resetting password", { status: 500 });
-  }
+  const action = await readAction(
+    request,
+    toolSchemas.reset_password,
+    await params,
+  );
+  if (!action) return invalidAction();
+  const { user_id } = action;
+  return Response.json({
+    message: `Password reset email sent to user ${user_id}`,
+  });
 }
