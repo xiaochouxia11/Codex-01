@@ -1,28 +1,21 @@
-// Fetch the ISS position
-export async function GET() {
+import { parsePosition } from "@/lib/coordinates";
+
+export async function GET(request: Request) {
   try {
-    const response = await fetch("http://api.open-notify.org/iss-now.json");
-    if (!response.ok) {
-      console.error("Failed to fetch ISS position", response);
-      return new Response(
-        JSON.stringify({ error: "Failed to fetch ISS position" }),
-        {
-          status: response.status,
-        }
-      );
-    }
+    const response = await fetch("http://api.open-notify.org/iss-now.json", {
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(8_000)]),
+    });
+    if (!response.ok) throw new Error("ISS lookup failed");
     const data = await response.json();
-    console.log("ISS position:", data.iss_position);
-    return new Response(JSON.stringify(data.iss_position), {
-      status: 200,
-      headers: {
-        "Content-Type": "application/json",
-      },
+    return Response.json(parsePosition(data.iss_position), {
+      headers: { "Cache-Control": "no-store" },
     });
-  } catch (error: any) {
-    console.error("Failed to fetch ISS location:", error);
-    return new Response(JSON.stringify({ error: error.message }), {
-      status: 500,
-    });
+  } catch {
+    return Response.json(
+      { error: "Failed to fetch ISS position" },
+      { status: 502 },
+    );
   }
 }
