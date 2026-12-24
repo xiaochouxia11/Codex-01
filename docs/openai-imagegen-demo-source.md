@@ -1,8 +1,8 @@
 # openai/openai-imagegen-demo 同步记录
 
 - 上游：https://github.com/openai/openai-imagegen-demo
-- 上游提交：5c18c2abd96f4345e5f0ba2484c71280814f1b16
-- 上游 tree：c2e949750c464a241e216f6ace54d1d27ba43414
+- 上游提交：ebc3198af74006c01369aaa442b173f2ebdd1347
+- 上游 tree：5f5b3dc16c6175db96f6df0f5bb64276b09be212
 - 目录：upstream/openai-imagegen-demo/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
