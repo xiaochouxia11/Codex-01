@@ -2,79 +2,60 @@ import OpenAI from "openai";
 
 const openai = new OpenAI();
 
-const USER_INPUT = "What is the weather in New York and Paris?";
+// This mock returns the same temperature for every city.
+function getWeather(args) {
+  const { location, unit } = args ?? {};
+  if (
+    typeof location !== "string" ||
+    !location.trim() ||
+    !["celsius", "fahrenheit"].includes(unit) ||
+    Object.keys(args).length !== 2
+  ) {
+    throw new Error("Invalid weather arguments.");
+  }
+  return `${location}: ${unit === "fahrenheit" ? "68°F" : "20°C"}`;
+}
 
-const messages = [
-  { role: "system", content: "You are a helpful assistant." },
-  {
-    role: "user",
-    content: USER_INPUT,
-  },
-];
-
-const tools = [
-  {
+const weatherTool = {
+  type: "function",
+  function: {
     name: "get_weather",
-    description: "Get the weather for a given location",
+    description: "Get simulated weather in a city using its local units.",
+    function: getWeather,
+    parse: JSON.parse,
+    strict: true,
     parameters: {
       type: "object",
       properties: {
-        location: {
-          type: "string",
-          description:
-            "The location to get the weather for, in the format of: city, state (if applicable), country",
-        },
-        unit: {
-          type: "string",
-          description:
-            "The unit of measurement for the weather. If not specified, use the most common unit used at the provided location (e.g. celsius for Europe, fahrenheit for USA).",
-          enum: ["celsius", "fahrenheit"],
-        },
+        location: { type: "string", description: "City and country" },
+        unit: { type: "string", enum: ["celsius", "fahrenheit"] },
       },
       required: ["location", "unit"],
+      additionalProperties: false,
     },
   },
-];
-
-const getCompletion = async () => {
-  console.log(`User input: ${USER_INPUT}`);
-
-  const completion = await openai.chat.completions.create({
-    model: "gpt-4o",
-    messages: messages,
-    tools: tools.map((tool) => ({ type: "function", function: tool })),
-  });
-
-  console.log(completion.choices[0].message);
-
-  for (const toolCall of completion.choices[0].message.tool_calls) {
-    const name = toolCall.function.name;
-    const args = JSON.parse(toolCall.function.arguments);
-
-    console.log(
-      `Calling function '${name}' with args: ${JSON.stringify(args)}`
-    );
-
-    const result = await callFunction(name, args);
-    console.log(result);
-  }
 };
 
-const callFunction = async (name, args) => {
-  if (name === "get_weather") {
-    return getWeather(args.location, args.unit);
-  }
-};
+// The SDK runs the callback for each call and sends results back with their IDs.
+const runner = openai.chat.completions.runTools(
+  {
+    model: "gpt-6-luna",
+    // Luna requires this setting for tools in Chat Completions.
+    reasoning_effort: "none",
+    messages: [
+      { role: "user", content: "What is the weather in New York and Paris?" },
+    ],
+    tools: [weatherTool],
+  },
+  { maxChatCompletions: 4 },
+);
 
-// Mocking a weather API call
-const getWeather = async (location, unit) => {
-  let unitSymbol = "C";
-  let temperature = 20;
-  if (unit === "fahrenheit") {
-    temperature = 68;
-    unitSymbol = "F";
-  }
-  return `The current weather in ${location} is ${temperature}°${unitSymbol}.`;
-};
-
-getCompletion();
+const message = await runner.finalMessage();
+if (message.tool_calls?.length) {
+  throw new Error("Reached the turn limit before receiving a final answer.");
+}
+const reply = message.refusal ?? message.content;
+if (!reply) {
+  throw new Error("No weather reply received.");
+}
+console.log(reply);

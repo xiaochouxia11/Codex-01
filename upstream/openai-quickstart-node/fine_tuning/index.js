@@ -1,22 +1,21 @@
 import OpenAI from "openai";
-import fs from "fs";
+
 const openai = new OpenAI();
 
-// Create a training file for the fine-tuning job
-const trainingFile = await openai.files.create({
-  file: fs.createReadStream("fine_tuning/training_data.jsonl"),
-  purpose: "fine-tune",
-});
+// Existing fine-tuned models remain available until their base model shuts down.
+const { data } = await openai.models.list();
+const models = data.filter((model) => model.id.startsWith("ft:"));
+const shutdownDates = new Map(
+  data.map((model) => [model.id, model.shutdown_date]),
+);
 
-console.log("Training file created");
-console.log(trainingFile);
-
-// Create a fine-tuning job
-const fineTuningJob = await openai.fineTuning.jobs.create({
-  training_file: trainingFile.id,
-  model: "gpt-4o-mini-2024-07-18",
-});
-
-console.log("Fine tuning job created");
-console.log(fineTuningJob);
-console.log("Next step: Run use_model.js with Job ID ", fineTuningJob.id);
+if (models.length === 0) {
+  console.log("This project has no accessible fine-tuned models.");
+} else {
+  for (const { id, shutdown_date } of models) {
+    // A fine-tuned model ID starts with ft:<base-model>:...
+    const baseModel = id.split(":")[1];
+    const shutdown = shutdown_date ?? shutdownDates.get(baseModel);
+    console.log(shutdown ? `${id} (shuts down ${shutdown})` : id);
+  }
+}
