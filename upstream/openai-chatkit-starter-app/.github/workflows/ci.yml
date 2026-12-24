@@ -2,87 +2,62 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   python:
-    name: Python checks (${{ matrix.project }})
+    name: Python checks (chatkit/backend)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        project:
-          - chatkit/backend
-          - managed-chatkit/backend
+    defaults:
+      run:
+        working-directory: chatkit/backend
     steps:
-      - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-
-      - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.13"
-
-      - name: Install dependencies (${{ matrix.project }})
-        working-directory: ${{ matrix.project }}
-        env:
-          PIP_DISABLE_PIP_VERSION_CHECK: "1"
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install ".[dev]"
-          python -m pip install mypy
-
-      - name: Syntax check (${{ matrix.project }})
-        working-directory: ${{ matrix.project }}
-        run: python -m compileall app
-
-      - name: Ruff lint (${{ matrix.project }})
-        working-directory: ${{ matrix.project }}
-        run: python -m ruff check app
-
-      - name: Ruff format check (${{ matrix.project }})
-        working-directory: ${{ matrix.project }}
-        run: |
-          python -m ruff format --check app || {
-            echo "::error ::Ruff format check failed. Run 'python -m ruff format app' locally to apply formatting.";
-            exit 1;
-          }
-
-      - name: mypy (${{ matrix.project }})
-        working-directory: ${{ matrix.project }}
-        run: python -m mypy app --ignore-missing-imports
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: "3.15"
+          enable-cache: true
+          cache-dependency-glob: chatkit/backend/uv.lock
+      - run: uv sync --locked
+      - run: uv run --locked ruff format --check app tests
+      - run: uv run --locked ruff check app tests
+      - run: uv run --locked ty check app tests
+      - run: uv run --locked python -m unittest discover -s tests -v
 
   node:
-    name: Node checks (${{ matrix.project }})
+    name: Node checks (chatkit/frontend)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        project:
-          - managed-chatkit/frontend
-          - chatkit/frontend
-
+    defaults:
+      run:
+        working-directory: chatkit
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 22
-          cache-dependency-path: ${{ matrix.project }}/package-lock.json
-          cache: "npm"
-
-      - name: Install dependencies
-        working-directory: ${{ matrix.project }}
-        run: npm ci
-
-      - name: Run ESLint
-        working-directory: ${{ matrix.project }}
-        run: npm run lint
-
-      - name: Run build
-        working-directory: ${{ matrix.project }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: chatkit/package-lock.json
+      - name: Require TypeScript and ESM source files
+        working-directory: .
+        env:
+          GIT_ICASE_PATHSPECS: "1"
+        run: |
+          if git ls-files -- '*.js' '*.jsx' '*.mjs' '*.cjs' '*.cts' | grep .; then
+            echo "::error::Use TypeScript ESM (.ts, .tsx, or .mts) for source files and tooling."
+            exit 1
+          fi
+      - run: npm ci
+      - run: npm run format:check
+      - run: npm run lint
+      - run: npm test
+      - name: Type-check and build
         run: npm run build
-  
