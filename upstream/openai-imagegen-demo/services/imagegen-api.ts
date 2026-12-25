@@ -1,4 +1,5 @@
 import { IMAGEGEN_API_ROUTE } from "@/lib/constants";
+import { isImageDataUrl } from "@/lib/image-data";
 import {
   DEFAULT_IMAGE_COMPLEXITY,
   type ImageComplexity,
@@ -6,43 +7,23 @@ import {
   supportsImageComplexity,
 } from "@/lib/image-models";
 import type { PhotoboothStyleId } from "@/lib/photobooth-styles";
-import { parseSseChunk } from "@/lib/sse";
+import { isEventStream, readSse } from "@/lib/sse";
 
-export interface HttpError<T = unknown> extends Error {
-  status: number;
-  payload: T;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && !!value && !Array.isArray(value);
 }
 
-const parseJson = async <T = unknown>(response: Response): Promise<T> => {
-  const text = await response.text();
-  if (!text) return {} as T;
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    return {} as T;
-  }
-};
+const eventNames = [
+  "session-start",
+  "style-start",
+  "style-partial",
+  "style-final",
+  "style-error",
+  "session-error",
+  "session-complete",
+] as const;
 
-const buildHttpError = <T>(response: Response, payload: T): HttpError<T> => {
-  const detail = (payload as { error?: string | { message?: string } })?.error;
-  const message =
-    (typeof detail === "string" ? detail : detail?.message) ||
-    response.statusText ||
-    "Request failed";
-  const error = new Error(message) as HttpError<T>;
-  error.status = response.status;
-  error.payload = payload;
-  return error;
-};
-
-export type ImagegenStreamEventName =
-  | "session-start"
-  | "style-start"
-  | "style-partial"
-  | "style-final"
-  | "style-error"
-  | "session-error"
-  | "session-complete";
+export type ImagegenStreamEventName = (typeof eventNames)[number];
 
 export interface StreamImagegenRequest {
   model: ImageModelId;
@@ -66,6 +47,7 @@ export const streamImagegenStyles = async ({
 }: StreamImagegenRequest): Promise<void> => {
   const response = await fetch(IMAGEGEN_API_ROUTE, {
     method: "POST",
+    redirect: "error",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       imageDataUrl,
@@ -77,96 +59,95 @@ export const streamImagegenStyles = async ({
   });
 
   if (!response.ok) {
-    const payload = await parseJson(response);
-    throw buildHttpError(response, payload);
+    const payload: unknown = await response.json().catch(() => null);
+    const error = isRecord(payload) ? payload.error : null;
+    const message = isRecord(error) ? error.message : error;
+    throw new Error(
+      typeof message === "string" && message
+        ? message
+        : response.statusText || "Request failed",
+    );
   }
 
-  if (!response.body) {
-    throw new Error("No stream body returned by server.");
-  }
+  if (!response.body) throw new Error("No stream body returned by server.");
 
-  const contentType = response.headers.get("content-type") || "";
-  if (!contentType.includes("text/event-stream")) {
-    const payload = await parseJson<{
-      results?: Array<{
-        styleId?: string;
-        label?: string;
-        imageUrl?: string | null;
-        error?: string | null;
-      }>;
-    }>(response);
+  // Both streaming and JSON responses must contain local raster data. Never
+  // pass a remote URL or an executable link to a preview or download button.
+  const pending = new Set<string>(styleIds);
+  const deliver = (
+    name: ImagegenStreamEventName,
+    payload: Record<string, unknown>,
+  ) => {
+    if (name.startsWith("style-")) {
+      const { styleId, imageDataUrl } = payload;
+      if (typeof styleId !== "string" || !pending.has(styleId)) return;
+      if (name === "style-final" || name === "style-error")
+        pending.delete(styleId);
+      if (
+        (name === "style-partial" || name === "style-final") &&
+        !isImageDataUrl(imageDataUrl)
+      ) {
+        if (name === "style-final")
+          onEvent("style-error", {
+            styleId,
+            message: "Missing or invalid final image.",
+          });
+        return;
+      }
+    }
+    onEvent(name, payload);
+  };
 
-    for (const result of payload.results ?? []) {
-      if (typeof result.imageUrl === "string" && result.imageUrl) {
-        onEvent("style-final", {
-          styleId: result.styleId,
-          label: result.label,
-          imageDataUrl: result.imageUrl,
-        });
+  if (!isEventStream(response)) {
+    const payload: unknown = await response.json().catch(() => null);
+    if (!isRecord(payload) || !Array.isArray(payload.results)) {
+      throw new Error("Invalid image generation response.");
+    }
+    for (const result of payload.results) {
+      if (!isRecord(result)) continue;
+      const { styleId, label, imageUrl, error } = result;
+      if (imageUrl) {
+        deliver("style-final", { styleId, label, imageDataUrl: imageUrl });
       } else {
-        onEvent("style-error", {
-          styleId: result.styleId,
-          message: result.error ?? "Style generation failed.",
+        deliver("style-error", {
+          styleId,
+          message:
+            typeof error === "string" ? error : "Style generation failed.",
         });
       }
     }
-
     onEvent("session-complete", {});
     return;
   }
 
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  const dispatchChunk = (chunk: string): boolean => {
-    const parsed = parseSseChunk(chunk);
-    if (!parsed || parsed.data === "[DONE]") return false;
-
-    let payload: Record<string, unknown>;
+  for await (const { eventName, data } of readSse(response.body)) {
+    if (data === "[DONE]") break;
+    const name = eventNames.find((value) => value === eventName);
+    if (!name) continue;
+    let payload: unknown;
     try {
-      payload = JSON.parse(parsed.data) as Record<string, unknown>;
+      payload = JSON.parse(data);
     } catch {
-      payload = { message: parsed.data };
+      throw new Error("Invalid image generation event.");
     }
-
-    if (parsed.eventName === "session-error") {
-      throw new Error(
-        typeof payload.message === "string"
-          ? payload.message
-          : "Image generation failed.",
-      );
-    }
-    onEvent(parsed.eventName as ImagegenStreamEventName, payload);
-    return parsed.eventName === "session-complete";
-  };
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      buffer = buffer.replace(/\r/g, "");
-
-      let boundary = buffer.indexOf("\n\n");
-      while (boundary !== -1) {
-        const chunk = buffer.slice(0, boundary);
-        buffer = buffer.slice(boundary + 2);
-
-        if (dispatchChunk(chunk)) return;
-
-        boundary = buffer.indexOf("\n\n");
-      }
-    }
-
-    buffer += decoder.decode();
-    const remaining = buffer.trim();
-    if (remaining && dispatchChunk(remaining)) return;
-    throw new Error(
-      "Connection closed before generation finished. Please try again.",
-    );
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
+    if (!isRecord(payload)) throw new Error("Invalid image generation event.");
+    if (name === "session-error") throw new ImagegenSessionError(payload);
+    deliver(name, payload);
+    if (name === "session-complete") return;
   }
+  throw new Error(
+    "Connection closed before generation finished. Please try again.",
+  );
 };
+
+export class ImagegenSessionError extends Error {
+  readonly code?: string;
+  constructor(payload: Record<string, unknown>) {
+    super(
+      typeof payload.message === "string"
+        ? payload.message
+        : "Image generation failed.",
+    );
+    if (typeof payload.code === "string") this.code = payload.code;
+  }
+}
