@@ -12,6 +12,16 @@ export MPLBACKEND=Agg
 run_uv() {
   uv run --no-env-file --python 3.14 "$@"
 }
+
+(
+  cd examples/partners/AWS/chatgpt_agents_sdk_aws_agentcore_cookbook/runtime-agent
+  # Keep the offline AWS tests independent of local profiles and instance metadata.
+  unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+  unset AWS_REGION AWS_DEFAULT_REGION COOKBOOK_EXECUTION_MODE FLIGHT_DATA_SOURCE
+  export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true
+  run_uv --isolated --locked --extra dev python -m pytest -q tests
+)
+
 # Exercise all 992 synthetic traces without calling the embeddings API.
 (
   cd examples/partners/macro_evals_for_agentic_systems
@@ -55,9 +65,18 @@ run_uv --with ruff==0.17.8 ruff format --check examples/csv_insights_skill examp
   run_uv --with ruff==0.17.8 ruff format --check "$processor" "$tests"
 )
 
-run_script examples/gpt_live_guardrails/test_recorded_demos.py
-run_uv --with ruff==0.17.8 ruff check --select E4,E7,E9,F,I,B,UP --target-version py314 examples/gpt_live_guardrails/test_recorded_demos.py
-run_uv --with ruff==0.17.8 ruff format --check examples/gpt_live_guardrails/test_recorded_demos.py
+(
+  cd examples/gpt_live_guardrails
+  test -f test_cli.py
+  test -f test_policies.py
+  test -f test_guardrail_runtime.py
+  test -f test_recorded_demos.py
+  run_uv --isolated --no-project python -I -S guardrails.py
+  run_uv --isolated --no-project --with-requirements requirements-mic.txt python -m unittest discover -v
+  run_uv --with ruff==0.17.8 ruff check --select E4,E7,E9,F,B --target-version py311 .
+  run_uv --with ruff==0.17.8 ruff check --select I,UP --target-version py311 guardrails.py policies.py recordings.py test_cli.py test_policies.py test_recorded_demos.py
+  run_uv --with ruff==0.17.8 ruff format --check guardrails.py policies.py recordings.py test_cli.py test_policies.py test_recorded_demos.py
+)
 
 (
   cd examples/multimodal/floorplan
@@ -75,6 +94,15 @@ done
   cd examples/agents_api/apps/data_analyst
   run_uv main.py --help
   run_uv --with ruff==0.17.8 ruff check --select E4,E7,E9,F,I,B,UP,S --target-version py314 ./*.py
+  run_uv --with ruff==0.17.8 ruff format --check ./*.py
+)
+
+(
+  cd examples/agents_api/migrate-from-claude-managed-agents
+  test -f test_orders.py
+  run_uv python orders.py
+  run_uv --with-requirements requirements.txt python -m unittest discover -s . -p test_orders.py -v
+  run_uv --with ruff==0.17.8 ruff check --select E4,E7,E9,F,I,B,UP,S --target-version py311 ./*.py
   run_uv --with ruff==0.17.8 ruff format --check ./*.py
 )
 
@@ -169,9 +197,10 @@ run_script examples/test_skills_in_api.py
 (
   cd examples/agents_sdk/deployment_manager
   test -f tests/test_request_validation.py
-  run_uv --isolated --no-dev python -m unittest discover -s tests -t . -p test_request_validation.py -v
-  run_uv --no-project --with ruff==0.17.8 ruff check --select E4,E7,E9,F,I,B,UP --target-version py312 app/main.py tests/test_request_validation.py
-  run_uv --no-project --with ruff==0.17.8 ruff format --check app/main.py tests/test_request_validation.py
+  run_uv --isolated --locked --no-dev python -m unittest discover -s tests -t . -p test_request_validation.py -v
+  files=(app/main.py scripts/start_manager.py tests/test_request_validation.py)
+  run_uv --isolated --locked ruff check --select E4,E7,E9,F,I,B,UP --target-version py312 "${files[@]}"
+  run_uv --isolated --locked ruff format --check "${files[@]}"
 )
 
 # Discovery puts the example's own modules on the import path. Guard against
@@ -195,16 +224,34 @@ run_uv python -m unittest discover -s examples/decisions -p test_customer_reques
 )
 
 (
+  cd examples/audio/sop_voice_workflows
+  export PYTHONPATH="$PWD"
+  test -f tests/test_cli.py
+  run_uv --isolated --with-requirements requirements-dev.txt ruff check --select E4,E7,E9,F,UP --target-version py312 .
+  run_uv --isolated --with-requirements requirements-dev.txt python -m pytest -q
+)
+
+(
   cd examples/audio/audio_understanding_voice_tuning
-  test -f tests/test_notebook_replay.py
-  run_uv --with-requirements requirements.txt python -m unittest discover -s tests -v
+  test -f tests/test_cli.py
+  test -f tests/test_experiments.py
+  run_uv --isolated --no-project --with ruff==0.17.8 ruff check --select E4,E7,E9,F,B --target-version py311 .
+  run_uv --isolated --no-project python -I -S voice_tuning.py
+  run_uv --isolated --no-project --with-requirements requirements.txt python -m unittest discover -s tests -v
 )
 
 (
   cd examples/audio/duplex_voice_agent_evaluation
   node --check run_harness/visualization/templates/viewer.js
   node --check run_harness/tests/viewer_dom_test.cjs
-  run_uv --locked pytest -q run_harness/tests/test_viewer_activity.py run_harness/tests/test_viewer_delegations.py run_harness/tests/test_run_visualization.py
+  # Exercise deterministic contracts in each harness alongside the viewer.
+  run_uv --locked pytest -q \
+    assistants/tests/test_restaurant_baseline.py \
+    crawl_harness/tests/test_harness_config.py \
+    walk_harness/tests/test_walk_harness.py::test_walk_dataset_reuses_crawl_restaurant_examples_and_explicit_recordings \
+    run_harness/tests/test_result_schema.py \
+    run_harness/tests/test_viewer_activity.py run_harness/tests/test_viewer_delegations.py \
+    run_harness/tests/test_run_visualization.py
   run_uv --locked ruff check run_harness/tests/test_viewer_activity.py
   run_uv --locked ruff format --check run_harness/tests/test_viewer_activity.py
 )
@@ -219,11 +266,19 @@ run_uv python -m unittest discover -s examples/decisions -p test_customer_reques
 
 (
   cd examples/evals/realtime_evals
-  # Both pip fallbacks must install the versions and hashes in uv.lock.
+  # A plain install should match the runtime export without the optional tools.
   uv export --locked --no-header | diff -u <(sed '/^#/d' requirements.txt) -
+  # Both pip fallbacks must install the versions and hashes in uv.lock.
+  uv export --locked --no-dev --no-header | diff -u <(sed '/^#/d' requirements.txt) -
   uv export --locked --no-header --group dev | diff -u <(sed '/^#/d' requirements-dev.txt) -
-  run_uv --isolated --locked ruff check .
-  run_uv --isolated --locked python -m pytest -q tests
+  # Verify the data and the CLI imports without installing plot or viewer packages.
+  run_uv --isolated --locked --no-dev python main.py
+  for harness in crawl walk run; do
+    run_uv --isolated --locked --no-dev python "${harness}_harness/run_realtime_evals.py" --help > /dev/null
+  done
+  run_uv --isolated --locked --group dev ruff check .
+  run_uv --isolated --locked --group dev mypy --explicit-package-bases .
+  run_uv --isolated --locked --group dev python -m pytest -q tests
 )
 
 # These tests arrive in separate changes. Once a suite reaches main, deleting
@@ -273,7 +328,9 @@ run_if_present examples/agents_sdk/test_agent_improvement_workspace.py
 
 run_if_present examples/chatgpt/daily_usage_limits/scripts/test_package_starter.py
 run_if_present examples/chatgpt/workspace_agents/test_workspace_agent_trigger.py
+run_if_present examples/chatgpt/sharepoint_site_access/test_sharepoint_site_access_admin.py
 run_if_present examples/codex/test_iterative_repair.py
+run_if_present examples/gpt-5/test_apply_patch.py --with-requirements examples/gpt-5/apply_patch.py
 
 test_codex_example() (
   cd "examples/codex/$1"
