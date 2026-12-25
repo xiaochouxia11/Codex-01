@@ -11,7 +11,7 @@ import copy
 import dataclasses as _dc
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack, aclosing
+from contextlib import AsyncExitStack, aclosing, suppress
 from functools import partial
 from typing import Any, TypeVar, cast
 from uuid import uuid4
@@ -2885,6 +2885,14 @@ async def start_streaming(
             # tool failure observable instead of ending the stream successfully.
             streamed_result._stored_exception = error
             streamed_result._stored_failure_stage = None
+        if (
+            isinstance(error, asyncio.CancelledError)
+            and streamed_result._cancel_mode == "immediate"
+        ):
+            # A synchronous stop can raise before the task receives its own cancel request.
+            # Deliver it here so it cannot interrupt the first asynchronous disposer.
+            with suppress(asyncio.CancelledError):
+                await asyncio.sleep(0)
         raise
     else:
         streamed_result.is_complete = True
@@ -3484,8 +3492,26 @@ async def run_single_turn_streamed(
 
     stream_failed_retry_attempts: list[int] = [0]
     reported_usage: dict[int, Usage] = {}
+    model_call_started = False
+
+    def start_model_call() -> None:
+        nonlocal model_call_started
+        if not model_call_started:
+            if streamed_result._cancel_mode == "immediate":
+                raise asyncio.CancelledError
+            model_call_started = True
+            _notify_model_call_start()
+        if streamed_result._cancel_mode == "immediate":
+            raise asyncio.CancelledError
+
+    def dispatch(dispatched: bool) -> None:
+        # A processor can cancel synchronously before the runner charges this turn.
+        start_model_call()
+        if on_model_dispatch is not None:
+            on_model_dispatch(dispatched)
+
     turn_steering = (
-        _TurnSteering(get_steer if steer is not None else None, on_model_dispatch)
+        _TurnSteering(get_steer if steer is not None else None, dispatch)
         if live and (steer is not None or protected_input)
         else None
     )
@@ -3496,10 +3522,8 @@ async def run_single_turn_streamed(
 
     updated_effort: str | None = None
 
-    model_call_started = False
-
     def get_model_stream() -> AsyncIterator[TResponseStreamEvent]:
-        nonlocal model_call_started, updated_effort
+        nonlocal updated_effort
         tripwire = streamed_result._triggered_input_guardrail_result
         if tripwire is not None:
             raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
@@ -3507,16 +3531,15 @@ async def run_single_turn_streamed(
             model,
             filtered.input,
             model_settings,
-            on_model_dispatch,
+            dispatch,
             turn_steering,
             server_conversation_tracker,
             protected_input,
             stream=True,
         )
         updated_effort = _request_effort(items, settings, server_conversation_tracker)
-        if not model_call_started:
-            model_call_started = True
-            _notify_model_call_start()
+        # Some adapters defer dispatch until they are ready to send.
+        start_model_call()
         return model.stream_response(
             filtered.instructions,
             items,
@@ -3742,10 +3765,14 @@ async def run_single_turn_streamed(
     if on_response_accepted is not None:
         response_accepted = on_response_accepted(final_response, None)
 
+    has_function_calls = False
+
     async def after_invocation_validation(
         processed_response: ProcessedResponse | None,
         _skipped_raw_item_ids: set[int],
     ) -> bool:
+        nonlocal has_function_calls
+        has_function_calls = processed_response is not None and bool(processed_response.functions)
         if response_accepted and on_response_accepted is not None:
             on_response_accepted(final_response, processed_response)
         if response_accepted and on_response_hooks_started is not None:
@@ -3769,31 +3796,46 @@ async def run_single_turn_streamed(
     async def check_input_guardrails_before_side_effects() -> None:
         await raise_if_input_guardrail_tripwire_known()
 
-    single_step_result = await get_single_step_result_from_response(
-        bindings=bindings,
-        original_input=streamed_result.input,
-        pre_step_items=streamed_result._model_input_items,
-        new_response=final_response,
-        output_schema=output_schema,
-        all_tools=all_tools,
-        handoffs=handoffs,
-        hooks=hooks,
-        context_wrapper=context_wrapper,
-        run_config=run_config,
-        error_handlers=error_handlers,
-        tool_use_tracker=tool_use_tracker,
-        server_manages_conversation=server_conversation_tracker is not None,
-        after_invocation_validation=after_invocation_validation,
-        on_uncommitted_tool_error=(
-            on_response_accepted
-            if server_conversation_tracker is not None and not response_accepted
-            else None
-        ),
-        before_side_effects=check_input_guardrails_before_side_effects,
-        run_state=run_state,
-        on_tool_execution_error=on_tool_execution_error,
-        on_tool_error_selected=streamed_result._select_tool_error,
-    )
+    try:
+        single_step_result = await get_single_step_result_from_response(
+            bindings=bindings,
+            original_input=streamed_result.input,
+            pre_step_items=streamed_result._model_input_items,
+            new_response=final_response,
+            output_schema=output_schema,
+            all_tools=all_tools,
+            handoffs=handoffs,
+            hooks=hooks,
+            context_wrapper=context_wrapper,
+            run_config=run_config,
+            error_handlers=error_handlers,
+            tool_use_tracker=tool_use_tracker,
+            server_manages_conversation=server_conversation_tracker is not None,
+            after_invocation_validation=after_invocation_validation,
+            on_uncommitted_tool_error=(
+                on_response_accepted
+                if server_conversation_tracker is not None and not response_accepted
+                else None
+            ),
+            before_side_effects=check_input_guardrails_before_side_effects,
+            run_state=run_state,
+            on_tool_execution_error=on_tool_execution_error,
+            on_tool_error_selected=streamed_result._select_tool_error,
+        )
+    except asyncio.CancelledError:
+        if (
+            streamed_result._cancel_mode == "immediate"
+            and server_conversation_tracker is not None
+            and has_function_calls
+            and not response_accepted
+            and run_state is not None
+        ):
+            # The server has the calls, but this checkpoint cannot supply their outputs.
+            # Replaying the turn could repeat side effects from completed siblings.
+            # Clear the previous step so it cannot accept new input.
+            run_state._current_step = None
+            run_state._terminal_unrecoverable = True
+        raise
 
     items_to_filter = session_items_for_turn(single_step_result)
 
