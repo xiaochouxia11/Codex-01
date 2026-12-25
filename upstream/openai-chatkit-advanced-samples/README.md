@@ -4,8 +4,8 @@ Each sample pairs a React and Vite frontend with a FastAPI server. The server us
 
 ## Quickstart
 
-1. Install Node.js 24 LTS or Node.js 22 (22.13+), npm 9+, Python 3.11+, and [uv](https://docs.astral.sh/uv/getting-started/installation/) 0.14 or later.
-2. Set `OPENAI_API_KEY` in the shell that starts the backend. Keep it out of browser code and `VITE_` variables. Chat, image generation, and transcription use the OpenAI API and may incur charges.
+1. Use a Bash shell on macOS, Linux or WSL. Install Node.js 24 LTS or Node.js 22 (22.13+), npm 9+, Python 3.11+, and [uv](https://docs.astral.sh/uv/getting-started/installation/) 0.14 or later.
+2. Set `OPENAI_API_KEY` in the shell that starts the backend. Keep it out of browser code and `VITE_` variables. The launcher unsets the key for the frontend and the backend dependency installer. Chat, image generation, and transcription use the OpenAI API and may incur charges.
 3. Run one command from the repository root. Open the local URL once both servers are ready.
 
 | Sample | Try this first | Command | App | API port |
@@ -15,9 +15,11 @@ Each sample pairs a React and Vite frontend with a FastAPI server. The server us
 | [News Guide](examples/news-guide) | Open a story and ask for a summary | `npm run news-guide` | [localhost:5172](http://localhost:5172) | 8002 |
 | [Metro Map](examples/metro-map) | Plan a route and click a station source | `npm run metro-map` | [localhost:5173](http://localhost:5173) | 8003 |
 
-From a sample directory, `npm ci && npm start` runs the same launcher. It installs the frontend and backend from their lockfiles. The apps include a local ChatKit domain key and use Vite to proxy requests to the backend. Stop both servers with Ctrl+C. Restarting the backend resets the in-memory data.
+From a sample directory, `npm ci --ignore-scripts && npm start` runs the same launcher. It installs the frontend and backend from their lockfiles. The apps include a local ChatKit domain key and use Vite to proxy requests to the backend. Stop both servers with Ctrl+C. Restarting the backend resets the in-memory data.
 
-These demos use fictional data and unauthenticated endpoints. Read [Running the samples safely](SECURITY.md#running-the-samples-safely) before exposing a sample to other users.
+Keep the [shared Python helpers](shared/chatkit_sample) alongside the examples when copying a sample. The backend installs them automatically. Each demo uses a separate browser cookie and in-memory store. Tabs on the same host share that demo’s session. Sessions expire after an hour of inactivity. Use a separate browser profile to start independently.
+
+These demos use fictional data and unauthenticated endpoints on loopback. Read [Running the samples safely](SECURITY.md#running-the-samples-safely) before exposing a sample to other users.
 
 ## Feature index
 
@@ -60,9 +62,10 @@ Run the following commands from a sample’s `backend` directory. The tests use 
 
 ```sh
 uv sync --locked
-uv run --locked ruff check app tests ../../../tests
-uv run --locked ruff format --check app tests ../../../tests
-uv run --locked ty check app
+uv audit --locked
+uv run --locked ruff check app tests ../../../tests ../../../shared/chatkit_sample
+uv run --locked ruff format --check app tests ../../../tests ../../../shared/chatkit_sample
+uv run --locked ty check app ../../../shared/chatkit_sample
 uv run --locked python -m unittest discover -s ../../../tests -v
 uv run --locked python -m unittest discover -s tests -v
 ```
@@ -70,13 +73,20 @@ uv run --locked python -m unittest discover -s tests -v
 Run the frontend checks from the same sample’s `frontend` directory. The lint command runs [Biome](biome.json) with React and type-aware rules. The type check uses TypeScript 7.
 
 ```sh
-npm ci
+npm ci --ignore-scripts
 npm run lint
 npm run typecheck
 npm run test --if-present
 npm run build
 ```
 
-For the [browser layout check](tests/layout.mjs), install the test dependency with `npm ci` at the repository root. From the built `frontend` directory, run `node ../../../tests/layout.mjs`. The test uses Chrome, local fixtures and a stand-in ChatKit element. Set `CHROME_PATH` to use a different Chromium executable.
+Install the browser test dependency with `npm ci --ignore-scripts` at the repository root. After installing the backend and building the frontend, run both checks from `frontend`. They use Chrome by default. Set `CHROME_PATH` to use a different Chromium executable.
 
-[GitHub Actions](.github/workflows/ci.yml) runs these checks on pull requests and pushes to `main`. It tests Python 3.11 and 3.15, uses Node.js 24, and audits the npm dependencies.
+```sh
+node --experimental-strip-types ../../../tests/layout.ts
+node --experimental-strip-types ../../../tests/browser.ts
+```
+
+The [layout check](tests/layout.ts) uses local fixtures. The [browser integration check](tests/browser.ts) runs two browser contexts against Vite and the sample’s real FastAPI server. Both use a stand-in for the hosted ChatKit element. The integration check substitutes a local reply for model inference and needs no API key.
+
+[GitHub Actions](.github/workflows/ci.yml) runs these checks on pull requests and pushes to `main`. It tests Python 3.11 and 3.15, uses Node.js 24, and audits the locked Python and npm dependencies.

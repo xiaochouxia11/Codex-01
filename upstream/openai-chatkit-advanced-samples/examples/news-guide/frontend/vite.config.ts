@@ -1,6 +1,6 @@
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
-import react from "@vitejs/plugin-react-swc";
+import react from "@vitejs/plugin-react";
 
 const backendTarget = process.env.BACKEND_URL ?? "http://127.0.0.1:8002";
 
@@ -8,19 +8,20 @@ const backendTarget = process.env.BACKEND_URL ?? "http://127.0.0.1:8002";
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
+    cors: false,
     port: 5172,
     proxy: {
       "/chatkit": {
         target: backendTarget,
-        changeOrigin: true,
+        changeOrigin: false,
       },
       "/articles": {
         target: backendTarget,
-        changeOrigin: true,
+        changeOrigin: false,
       },
       "/tags": {
         target: backendTarget,
-        changeOrigin: true,
+        changeOrigin: false,
       },
     },
   },
