@@ -2,8 +2,10 @@ import { HandoffInputData } from '../handoff';
 import {
   RunHandoffCallItem,
   RunHandoffOutputItem,
+  RunInputItem,
   RunItem,
   RunReasoningItem,
+  RunProviderItem,
   RunToolApprovalItem,
   RunToolCallItem,
   RunToolCallOutputItem,
@@ -11,6 +13,13 @@ import {
   RunToolSearchOutputItem,
 } from '../items';
 import { AgentInputItem } from '../types';
+
+const TIMING_TYPES = new Set([
+  'reasoning_deadline',
+  'current_time_reminder',
+  'clock_call',
+  'clock_call_output',
+]);
 
 const TOOL_TYPES = new Set([
   'function_call',
@@ -27,6 +36,7 @@ const TOOL_TYPES = new Set([
   'program_output',
   'hosted_tool_call',
   'reasoning',
+  ...TIMING_TYPES,
 ]);
 
 /**
@@ -66,6 +76,10 @@ function removeToolsFromItems(items: RunItem[]): RunItem[] {
       !(item instanceof RunToolCallItem) &&
       !(item instanceof RunToolCallOutputItem) &&
       !(item instanceof RunReasoningItem) &&
+      !(
+        (item instanceof RunProviderItem || item instanceof RunInputItem) &&
+        TIMING_TYPES.has(item.rawItem.type ?? '')
+      ) &&
       !(item instanceof RunToolApprovalItem),
   );
 }

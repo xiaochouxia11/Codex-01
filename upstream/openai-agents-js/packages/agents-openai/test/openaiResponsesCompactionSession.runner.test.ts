@@ -73,6 +73,51 @@ function startRun(
 }
 
 describe('Runner compaction ownership', () => {
+  it.each(['typed', 'legacy', 'reference', 'override'])(
+    'keeps manual compaction current when skipping %s history',
+    async (mode) => {
+      const { runner, session, compact, decision } = setup();
+      const model = new ScriptedModel([
+        [assistantMessage('A')],
+        [assistantMessage('B')],
+      ]);
+      const agent = new Agent({
+        name: 'Worker',
+        model,
+        modelSettings: { store: true },
+      });
+      decision.mockReturnValue(false);
+      await runner.run(agent, 'first', { session });
+      decision.mockClear();
+      decision.mockReturnValue(true);
+      const update = OpenAIResponsesModel.persistentReasoningUpdate();
+      const input: AgentInputItem[] =
+        mode === 'typed'
+          ? [update]
+          : mode === 'legacy'
+            ? [{ type: 'unknown', providerData: update }]
+            : mode === 'reference'
+              ? [{ type: 'unknown', id: 'ref', providerData: {} }]
+              : [user('again')];
+      agent.modelSettings.reasoning = {
+        experimental: { persistent: { deadline: '24h' } },
+      };
+      if (mode === 'override')
+        agent.modelSettings.providerData = { previous_response_id: 'external' };
+      if (mode === 'typed') agent.modelSettings.store = false;
+      await runner.run(agent, input, { session });
+      expect(decision).not.toHaveBeenCalled();
+      expect(compact).not.toHaveBeenCalled();
+      await session.runCompaction({ force: true });
+      expect(compact).toHaveBeenCalledOnce();
+      if (mode === 'typed')
+        expect(compact.mock.calls[0][0].input).toContainEqual(update);
+      else
+        expect(compact.mock.calls[0][0].previous_response_id).toBe(
+          'scripted-response-2',
+        );
+    },
+  );
   it('rejects an incompatible wrapper before retrying a failed streamed input write', async () => {
     const underlying = new MemorySession();
     const { session, runner } = setup(underlying);
@@ -1187,6 +1232,47 @@ describe('Runner compaction model visibility', () => {
       return super.addItems(kept);
     }
   }
+
+  it.each([1, 2])(
+    'uses the stored replacement for the next manual compaction (capacity=%i)',
+    async (capacity) => {
+      const { session, compact, decision } = setup(
+        new RollingSession(capacity),
+        'input',
+      );
+      const first = assistantMessage('first');
+      const last = assistantMessage('last');
+      compact.mockResolvedValueOnce({ output: [first, last] });
+      await session.addItems([user('hello')]);
+      await session.runCompaction({ force: true });
+
+      const expected = capacity === 1 ? [last] : [first, last];
+      expect(await session.getItems()).toEqual(expected);
+      await session.runCompaction();
+
+      expect(decision).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionItems: expected,
+          compactionCandidateItems: expected,
+        }),
+      );
+      expect(compact.mock.calls[1][0].input).toMatchObject(expected);
+    },
+  );
+
+  it('refuses forced compaction when a default read hides part of the replacement', async () => {
+    const { session, compact } = setup(new RollingSession(2, 1), 'input');
+    const output = [assistantMessage('first'), assistantMessage('last')];
+    compact.mockResolvedValueOnce({ output });
+    await session.addItems([user('hello')]);
+    await session.runCompaction({ force: true });
+
+    await expect(session.runCompaction({ force: true })).rejects.toThrow(
+      'Manual compaction input may be incomplete',
+    );
+    expect(compact).toHaveBeenCalledTimes(1);
+    expect(await session.getItems(2)).toEqual(output);
+  });
 
   it('uses only the history retained by the store after an append', async () => {
     const { session, compact, compacted, decision } = setup(

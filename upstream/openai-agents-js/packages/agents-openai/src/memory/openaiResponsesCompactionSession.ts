@@ -1,9 +1,8 @@
+import { skipsAutomaticCompaction } from '@openai/agents-core/utils/internal';
 import OpenAI from 'openai';
 import {
   getLogger,
   MemorySession,
-  RequestUsage,
-  protocol,
   Usage,
   UserError,
 } from '@openai/agents-core';
@@ -26,6 +25,7 @@ import {
 } from '@openai/agents-core/utils/internal';
 import { DEFAULT_OPENAI_MODEL, getDefaultOpenAIClient } from '../defaults';
 import { getInputItems } from '../openaiResponsesModel';
+import { toRequestUsageEntry } from '../responsesUtils';
 import {
   OPENAI_SESSION_API,
   type OpenAISessionApiTagged,
@@ -244,6 +244,15 @@ export class OpenAIResponsesCompactionSession
       let completeApprovalGroups = true;
       if (ownership !== undefined) {
         if (!modelExchange) return null;
+        // The latest owned exchange remains available to an explicit force request.
+        if (
+          modelExchange.opaque ||
+          modelExchange.items.some(skipsAutomaticCompaction)
+        ) {
+          this.responseId = modelExchange.responseId;
+          this.lastStore = args.store;
+          return null;
+        }
         if (
           (args.compactionMode ?? this.compactionMode) ===
             'previous_response_id' &&
@@ -389,6 +398,12 @@ export class OpenAIResponsesCompactionSession
     const compacted = await this.client.responses.compact(compactRequest);
 
     const outputItems = normalizeCompactionOutputItems(compacted.output ?? []);
+    if (
+      outputItems.some(
+        (item) => item.type === 'configuration_update' && item.reasoning,
+      )
+    )
+      throw new UserError('Compaction cannot change reasoning settings.');
     const outputCompactionCandidateItems =
       selectCompactionCandidateItems(outputItems);
     const marker = this.replayRetainedUserMessages
@@ -413,21 +428,20 @@ export class OpenAIResponsesCompactionSession
           previousItems,
         });
       } finally {
+        // Even a successful replacement can evict items, so reload both views on demand.
         this.compactionCandidateItems = undefined;
         this.sessionItems = undefined;
         this.retainedWindow = undefined;
         this.mutationGeneration = {};
       }
     } catch (error) {
-      const usage = toRequestUsage(compacted.usage);
+      const usage = toRequestUsageEntry(compacted.usage, 'responses.compact');
       attachModelFailureUsage(
         error,
         new Usage({ ...usage, requests: 1, requestUsageEntries: [usage] }),
       );
       throw error;
     }
-    this.compactionCandidateItems = outputCompactionCandidateItems;
-    this.sessionItems = outputItems;
     this.retainedWindow = retainedWindow;
 
     logger.debug('compact: done %o', {
@@ -438,7 +452,7 @@ export class OpenAIResponsesCompactionSession
     });
 
     return {
-      usage: toRequestUsage(compacted.usage),
+      usage: toRequestUsageEntry(compacted.usage, 'responses.compact'),
     };
   }
 
@@ -841,21 +855,6 @@ function isOpenAIModelName(model: string): boolean {
   }
 
   return false;
-}
-
-function toRequestUsage(
-  usage: OpenAI.Responses.ResponseUsage | undefined,
-): RequestUsage {
-  return new RequestUsage({
-    inputTokens: usage?.input_tokens ?? 0,
-    outputTokens: usage?.output_tokens ?? 0,
-    totalTokens: usage?.total_tokens ?? 0,
-    inputTokensDetails: protocol.TokenDetails.parse(
-      usage?.input_tokens_details ?? {},
-    ),
-    outputTokensDetails: { ...usage?.output_tokens_details },
-    endpoint: 'responses.compact',
-  });
 }
 
 type CompactionOutputItem =

@@ -194,7 +194,7 @@ export async function resumeAcceptedModelResponse<
     )
   ) {
     throw new UserError(
-      'An accepted model response has unfinished local tool work and cannot be resumed safely; start a new run instead',
+      'An accepted model response has unfinished local tool work and cannot be resumed safely. A tool may have already run. Check which actions took effect before starting a new run.',
       state,
     );
   }
@@ -284,13 +284,35 @@ export function applyTurnResult<
   state._commitToolInvocations(turnResult.toolInvocationCommitItems);
   state._toolUseTracker.addToolUse(agent, toolsUsed);
   state._originalInput = turnResult.originalInput;
+  if (
+    options.session &&
+    turnResult.nextStep.type === 'next_step_handoff' &&
+    state._currentTurnPersistedItemCount > 0 &&
+    turnResult.preStepItems.length < state._generatedItems.length
+  ) {
+    // A filter can remove already saved input. Count only retained entries
+    // in the saved prefix, leaving new output for the next session write.
+    const retained = turnResult.preStepItems;
+    let next = 0;
+    let removed = 0;
+    for (const [index, item] of state._generatedItems.entries()) {
+      if (retained[next] === item) {
+        next++;
+      } else if (index < state._currentTurnPersistedItemCount) {
+        removed++;
+      }
+    }
+    // Only a deletion-only filter preserves this correspondence.
+    if (next === retained.length) state.rewindTurnPersistence(removed);
+  }
   state._replaceGeneratedItems(turnResult.generatedItems);
   if (state._currentStep && state._currentStep !== turnResult.nextStep) {
     interruptedAgentToolRunResults.delete(state._currentStep);
   }
   if (
     resetTurnPersistence &&
-    turnResult.nextStep.type === 'next_step_run_again'
+    turnResult.nextStep.type === 'next_step_run_again' &&
+    !turnResult.nextStep.checkpointReason
   ) {
     state.resetTurnPersistence();
   }
