@@ -15,6 +15,11 @@ function call(id: string, name: string, args = {}) {
   };
 }
 
+function outputOf(event: ToolEvent) {
+  assert.equal(event.type, "conversation.item.create");
+  return JSON.parse(event.item.output);
+}
+
 const followUp = { type: "response.create", response: { tool_choice: "none" } };
 
 function session() {
@@ -60,7 +65,7 @@ test("a preamble and two tools update the scene together and request one answer"
       item: {
         type: "function_call_output",
         call_id,
-        output: JSON.stringify({ success: true }),
+        output: JSON.stringify({ status: "requested" }),
       },
     })),
     followUp,
@@ -99,8 +104,7 @@ test("a malformed call returns an error without losing the next tool", async () 
   ]);
   assert.deepEqual(scenes, [[{ name: "show_moons", moons: ["Io", "Europa"] }]]);
   for (const event of events.slice(0, 2)) {
-    assert.equal(event.type, "conversation.item.create");
-    assert.ok(JSON.parse(event.item.output).error);
+    assert.ok(outputOf(event).error);
   }
   assert.equal(events.length, 4);
 });
@@ -111,8 +115,7 @@ test("the ISS tool reports lookup failures and skips the animation", async (t) =
   );
   const { scenes, events } = await run([call("iss", "get_iss_position")]);
   assert.deepEqual(scenes, []);
-  assert.equal(events[0].type, "conversation.item.create");
-  assert.deepEqual(JSON.parse(events[0].item.output), {
+  assert.deepEqual(outputOf(events[0]), {
     error: "ISS position unavailable",
   });
   assert.deepEqual(events[1], followUp);
@@ -137,8 +140,7 @@ test("a stalled ISS lookup times out without blocking other tools", async (t) =>
   t.mock.timers.tick(10_000);
   const { scenes, events } = await pending;
   assert.deepEqual(scenes, [[{ name: "show_orbit" }]]);
-  assert.equal(events[0].type, "conversation.item.create");
-  assert.ok(JSON.parse(events[0].item.output).error);
+  assert.ok(outputOf(events[0]).error);
   assert.deepEqual(events[2], followUp);
 });
 
@@ -222,8 +224,7 @@ test("model arguments cannot send arbitrary scene events or invalid data to a ch
   assert.deepEqual(scenes, []);
   assert.equal(events.length, 10);
   for (const event of events.slice(0, -1)) {
-    assert.equal(event.type, "conversation.item.create");
-    assert.ok(JSON.parse(event.item.output).error);
+    assert.ok(outputOf(event).error);
   }
 });
 
@@ -237,16 +238,9 @@ test("ISS calls share one lookup per turn and return only numeric coordinates", 
   ]);
   assert.equal(fetch.mock.callCount(), 1);
   assert.deepEqual(scenes, [[{ name: "get_iss_position" }]]);
-  assert.deepEqual(
-    events.map((e) =>
-      e.type === "conversation.item.create" ? JSON.parse(e.item.output) : e,
-    ),
-    [
-      { issPosition: { latitude: 90, longitude: -180 } },
-      { issPosition: { latitude: 90, longitude: -180 } },
-      followUp,
-    ],
-  );
+  const result = { issPosition: { latitude: 90, longitude: -180 } };
+  assert.deepEqual(events.slice(0, -1).map(outputOf), [result, result]);
+  assert.deepEqual(events.at(-1), followUp);
 });
 
 test("invalid coordinates never reach the model or the scene", async (t) => {
@@ -264,8 +258,7 @@ test("invalid coordinates never reach the model or the scene", async (t) => {
   for (const position of positions) {
     const { events, scenes } = await run([call("iss", "get_iss_position")]);
     assert.deepEqual(scenes, [], JSON.stringify(position));
-    assert.equal(events[0].type, "conversation.item.create");
-    assert.deepEqual(JSON.parse(events[0].item.output), {
+    assert.deepEqual(outputOf(events[0]), {
       error: "ISS position unavailable",
     });
   }
@@ -273,15 +266,14 @@ test("invalid coordinates never reach the model or the scene", async (t) => {
 
 test("camera tools only accept arguments supported by the hosted scene", async () => {
   const { scenes, events } = await run([
-    call("venus", "focus_planet", { planet: "Venus" }),
-    call("uranus", "focus_planet", { planet: "Uranus" }),
+    call("nonplanet", "focus_planet", { planet: "Io" }),
+    call("unknown", "focus_planet", { planet: "Ceres" }),
     call("extra", "focus_planet", { planet: "Earth", unexpected: true }),
     call("earth", "focus_planet", { planet: "Earth" }),
   ]);
   assert.deepEqual(scenes, [[{ name: "focus_planet", planet: "Earth" }]]);
   for (const event of events.slice(0, 3)) {
-    assert.equal(event.type, "conversation.item.create");
-    assert.ok(JSON.parse(event.item.output).error);
+    assert.ok(outputOf(event).error);
   }
 });
 
@@ -303,4 +295,75 @@ test("pie charts reject duplicate labels, zero totals and overflow while bar cha
     call("valid", "display_data", bar),
   ]);
   assert.deepEqual(scenes, [[{ name: "display_data", chart: bar }]]);
+});
+
+test("Venus and Uranus have app-provided camera views", async () => {
+  for (const planet of ["Venus", "Uranus"]) {
+    const { scenes } = await run([call("body", "focus_planet", { planet })]);
+    assert.deepEqual(scenes, [[{ name: "focus_planet", planet }]]);
+  }
+});
+
+const iss = call("iss", "get_iss_position");
+const earth = call("earth", "focus_planet", { planet: "Earth" });
+const chart = {
+  title: "Sizes",
+  chart: "bar",
+  data: [{ label: "Io", value: "1" }],
+};
+const display = call("chart", "display_data", chart);
+const position = { latitude: 1, longitude: 2 };
+
+test("cancelling an ISS batch discards the chart in either order", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => Response.json(position));
+  for (const output of [
+    [display, iss],
+    [iss, display],
+  ]) {
+    const tools = session();
+    const pending = tools.handleResponse({ status: "completed", output });
+    assert.deepEqual(tools.events, []);
+    tools.cancel();
+    await pending;
+    assert.deepEqual(tools.scenes, []);
+    assert.deepEqual(tools.events, []);
+  }
+});
+
+test("conflicting camera results identify which request was skipped", async () => {
+  const { scenes, events } = await run([
+    call("moon", "show_moons", { moons: ["Io"] }),
+    call("reset", "reset_camera"),
+  ]);
+  assert.deepEqual(scenes, [[{ name: "reset_camera" }]]);
+  assert.deepEqual(outputOf(events[0]), {
+    skipped: true,
+    requestedView: "reset_camera",
+  });
+});
+
+test("local navigation supersedes a delayed ISS move but preserves coordinates and a chart", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => Response.json(position));
+  const tools = session();
+  const response = tools.handleResponse({
+    status: "completed",
+    output: [iss, earth, display],
+  });
+  tools.onNavigation();
+  await response;
+  assert.deepEqual(tools.scenes, [[{ name: "display_data", chart }]]);
+  assert.deepEqual(outputOf(tools.events[0]), { issPosition: position });
+  assert.equal(outputOf(tools.events[1]).skipped, true);
+  await tools.handleResponse({
+    status: "completed",
+    output: [call("fresh", "get_iss_position")],
+  });
+  assert.deepEqual(tools.scenes[1], [{ name: "get_iss_position" }]);
+});
+
+test("an unavailable ISS position falls back to an explicit Earth request", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => Response.error());
+  const { scenes, events } = await run([iss, earth]);
+  assert.deepEqual(scenes, [[{ name: "focus_planet", planet: "Earth" }]]);
+  assert.ok(outputOf(events[0]).error);
 });
