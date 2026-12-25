@@ -1,8 +1,8 @@
 # openai/openai-ruby 同步记录
 
 - 上游：https://github.com/openai/openai-ruby
-- 上游提交：11a435cff6acc67828ca9e5c251f1b8a47c75f33
-- 上游 tree：5283c3eb15be9604abfa4f97497f4e2a68cb5d2a
+- 上游提交：79f191748105e6530786ac68a318327475f4865f
+- 上游 tree：8b4433e38b427f3cf677caa8cb1164a2dd31211a
 - 目录：upstream/openai-ruby/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
