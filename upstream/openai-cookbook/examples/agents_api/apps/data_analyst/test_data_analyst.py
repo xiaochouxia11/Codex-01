@@ -14,6 +14,7 @@ import os
 import sqlite3
 import sys
 import unittest
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -26,7 +27,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
 from examples.agents_api.apps.data_analyst import main
 from examples.agents_api.apps.data_analyst.agent import DEFAULT_MODEL, DataAnalyst
+from examples.agents_api.apps.data_analyst.memory import MemoryStore
 from examples.agents_api.apps.data_analyst.warehouse import Warehouse
+
+NOTE = "Monthly active user counts exclude internal accounts."
 
 
 def turn(answer="Five signups were paid."):
@@ -281,6 +285,116 @@ class BrowserTests(unittest.TestCase):
         response = self.http.post("/api/ask", json={"question": "Count signups."})
         self.assertEqual(response.status_code, 502)
         self.assertNotIn("private detail", response.text)
+
+
+class TableContextTests(unittest.TestCase):
+    def postgres_warehouse(self, tables):
+        warehouse = object.__new__(Warehouse)
+        warehouse.context = {"tables": tables}
+        warehouse.engine = "PostgreSQL"
+        warehouse.connection = MagicMock()
+        cursor = warehouse.connection.cursor.return_value
+        cursor.fetchall.return_value = [
+            {"column_name": "id", "data_type": "integer", "is_nullable": "NO"}
+        ]
+        self.enterContext(
+            patch.object(
+                warehouse,
+                "table_names",
+                return_value=["finance.orders", "staging.orders"],
+            )
+        )
+        return warehouse
+
+    def test_qualified_context_does_not_cross_schemas(self):
+        warehouse = self.postgres_warehouse(
+            [{"name": "finance.orders", "owner": "Treasury"}]
+        )
+        self.assertEqual(
+            warehouse.table_context("finance.orders").get("owner"), "Treasury"
+        )
+        self.assertEqual(
+            warehouse.table_context("staging.orders"), {"name": "staging.orders"}
+        )
+        self.assertEqual(
+            warehouse.inspect_table({"table": "staging.orders"}),
+            {
+                "name": "staging.orders",
+                "columns": [{"name": "id", "type": "integer", "nullable": False}],
+            },
+        )
+        tables = warehouse.search_tables({"query": "Treasury"})["tables"]
+        self.assertEqual([table["name"] for table in tables], ["finance.orders"])
+
+    def test_generic_context_is_used_only_without_an_exact_match(self):
+        shared = {"name": "orders", "owner": "Shared"}
+        finance = {"name": "finance.orders", "owner": "Treasury"}
+        for records in ([shared, finance], [finance, shared]):
+            with self.subTest(records=records):
+                warehouse = self.postgres_warehouse(records)
+                self.assertEqual(warehouse.table_context("finance.orders"), finance)
+                self.assertEqual(
+                    warehouse.table_context("staging.orders"),
+                    {"name": "staging.orders", "owner": "Shared"},
+                )
+                for query in ("staging", "Shared"):
+                    tables = warehouse.search_tables({"query": query})["tables"]
+                    self.assertEqual(
+                        [(table["name"], table.get("owner")) for table in tables],
+                        [("staging.orders", "Shared")],
+                        query,
+                    )
+                self.assertEqual(shared["name"], "orders")
+
+    def test_sqlite_table_does_not_inherit_qualified_context(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "warehouse.db"
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute("CREATE TABLE orders (id INTEGER)")
+        warehouse = Warehouse(
+            f"sqlite://{path}",
+            context={"tables": [{"name": "finance.orders", "owner": "Treasury"}]},
+        )
+        self.addCleanup(warehouse.close)
+        self.assertEqual(warehouse.table_context("orders"), {"name": "orders"})
+        self.assertEqual(warehouse.search_tables({"query": "Treasury"}), {"tables": []})
+
+
+class MemorySearchTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.store = MemoryStore(Path(directory) / "memories.json")
+        self.region_notes = [
+            f"Region {region} reports local currency." for region in range(10)
+        ]
+        for note in self.region_notes:
+            self.store.save({"note": note, "scope": "team"})
+        self.store.save({"note": NOTE, "scope": "team"})
+
+    def search(self, query):
+        return [
+            memory["note"] for memory in self.store.search({"query": query})["memories"]
+        ]
+
+    def test_field_names_do_not_crowd_out_the_matching_note(self):
+        self.assertEqual(self.search("monthly active user"), [NOTE])
+
+    def test_stored_metadata_does_not_match_unrelated_notes(self):
+        for query in ("team churn", "not churn"):
+            with self.subTest(query=query):
+                self.assertEqual(self.search(query), [])
+
+    def test_json_escapes_do_not_crowd_out_the_matching_note(self):
+        for region in range(10):
+            self.store.save({"note": f"Region {region}\nETL runs daily."})
+        correction = "Net revenue excludes taxes."
+        self.store.save({"note": correction})
+        self.assertEqual(self.search("net revenue"), [correction])
+
+    def test_empty_and_filtered_queries_return_first_ten_in_saved_order(self):
+        self.store.save({"note": "Region 10 reports local currency."})
+        for query in ("", "region"):
+            with self.subTest(query=query):
+                self.assertEqual(self.search(query), self.region_notes)
 
 
 if __name__ == "__main__":

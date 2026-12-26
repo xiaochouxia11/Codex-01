@@ -46,7 +46,7 @@ run_script() {
 }
 
 (
-  cd examples/gpt-5/personalities
+  cd examples/prompting/personalities
   test -f test_compare.py
   run_uv --with-requirements requirements.txt python -m unittest discover -s . -p test_compare.py -v
   run_uv --with ruff==0.17.8 ruff check --select E4,E7,E9,F,I,B,UP --target-version py314 .
@@ -198,9 +198,15 @@ run_script examples/test_skills_in_api.py
   cd examples/agents_sdk/deployment_manager
   test -f tests/test_request_validation.py
   run_uv --isolated --locked --no-dev python -m unittest discover -s tests -t . -p test_request_validation.py -v
+  for suite in test_timeline test_run_errors test_trace_store; do
+    test -f "tests/$suite.py"
+    run_uv --isolated --locked --no-dev python -m unittest discover -s tests -t . -p "$suite.py" -v
+  done
   files=(app/main.py scripts/start_manager.py tests/test_request_validation.py)
   run_uv --isolated --locked ruff check --select E4,E7,E9,F,I,B,UP --target-version py312 "${files[@]}"
   run_uv --isolated --locked ruff format --check "${files[@]}"
+  run_uv --isolated --locked --no-dev python -m unittest tests.test_trace_capture -v
+  node --test tests/runList.test.js
 )
 
 # Discovery puts the example's own modules on the import path. Guard against
@@ -246,8 +252,12 @@ run_uv python -m unittest discover -s examples/decisions -p test_customer_reques
   node --check run_harness/tests/viewer_dom_test.cjs
   # Exercise deterministic contracts in each harness alongside the viewer.
   run_uv --locked pytest -q \
+    assistants/tests/test_security_hardening.py::test_audio_trace_resolves_redaction_once_per_stream \
+    assistants/tests/test_security_hardening.py::test_audio_traces_reuse_environment_name_checks \
+    assistants/tests/test_security_hardening.py::test_trace_redaction_tracks_environment_changes \
     assistants/tests/test_restaurant_baseline.py \
     crawl_harness/tests/test_harness_config.py \
+    crawl_harness/tests/test_required_tool_progress.py \
     walk_harness/tests/test_walk_harness.py::test_walk_dataset_reuses_crawl_restaurant_examples_and_explicit_recordings \
     run_harness/tests/test_result_schema.py \
     run_harness/tests/test_viewer_activity.py run_harness/tests/test_viewer_delegations.py \
@@ -330,7 +340,6 @@ run_if_present examples/chatgpt/daily_usage_limits/scripts/test_package_starter.
 run_if_present examples/chatgpt/workspace_agents/test_workspace_agent_trigger.py
 run_if_present examples/chatgpt/sharepoint_site_access/test_sharepoint_site_access_admin.py
 run_if_present examples/codex/test_iterative_repair.py
-run_if_present examples/gpt-5/test_apply_patch.py --with-requirements examples/gpt-5/apply_patch.py
 
 test_codex_example() (
   cd "examples/codex/$1"

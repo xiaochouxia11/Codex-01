@@ -14,9 +14,12 @@ from unittest.mock import patch
 
 from editing_harness import run_imagegen_evals as editing
 from generation_harness import run_imagegen_evals as generation
+from shared.reporting import save_results
 from vision_harness.graders import LLMajRubricGrader, rubric_scores
+from vision_harness.io import image_to_data_url
+from vision_harness.runners import ImageEditRunner
 from vision_harness.storage import OutputStore
-from vision_harness.types import Artifact, ModelResponse, Score
+from vision_harness.types import Artifact, ImageInputs, ModelResponse, ModelRun, Score
 from vision_harness.types import TestCase as ImageCase
 
 PNG = b"\x89PNG\r\n\x1a\n"
@@ -38,6 +41,36 @@ class ImageEvalsTest(unittest.TestCase):
         self.client.images.generate.side_effect = self.images
         self.client.images.edit.side_effect = self.images
         self.client.responses.create.side_effect = self.answer
+
+    def test_rejects_unsupported_edit_inputs_before_opening_files_or_paying(self):
+        first = self.output / "missing.png"
+        for inputs in (
+            ImageInputs([first, self.output / "second.bmp"]),
+            ImageInputs([first], mask_path=self.output / "mask"),
+        ):
+            with self.subTest(inputs=inputs):
+                case = ImageCase("test", "image_editing", "edit", "check", inputs)
+                run = ModelRun("edit", "image_editing", {"model": "unused"})
+                with self.assertRaisesRegex(ValueError, "Unsupported image extension"):
+                    ImageEditRunner(self.client).run(
+                        case, run, OutputStore(self.output)
+                    )
+                self.client.images.edit.assert_not_called()
+
+    def test_edit_uploads_and_grading_agree_on_mime_types(self):
+        paths = [self.output / name for name in ("a.JpG", "b.jpeg", "c.WEBP", "d.PnG")]
+        for path in paths:
+            path.write_bytes(b"fixture")
+        inputs = ImageInputs(paths[:-1], mask_path=paths[-1])
+        case = ImageCase("test", "image_editing", "edit", "check", inputs)
+        run = ModelRun("edit", "image_editing", {"model": "gpt-image-2.6-sunburst"})
+        ImageEditRunner(self.client).run(case, run, OutputStore(self.output))
+        kwargs = self.client.images.edit.call_args.kwargs
+        uploads = [*kwargs["image"], kwargs["mask"]]
+        expected = ["image/jpeg", "image/jpeg", "image/webp", "image/png"]
+        self.assertEqual([upload[2] for upload in uploads], expected)
+        for path, mime in zip(paths, expected, strict=True):
+            self.assertTrue(image_to_data_url(path).startswith(f"data:{mime};base64,"))
 
     def images(self, *, n, model, **kwargs):
         self.assertEqual(model, "gpt-image-2.6-sunburst")
@@ -72,6 +105,43 @@ class ImageEvalsTest(unittest.TestCase):
             ["run_imagegen_evals.py", "--results-dir", str(self.output), *args],
         ):
             module.main()
+
+    def test_save_results_preserves_fields_first_seen_in_later_rows(self):
+        rows = [
+            {"id": "first"},
+            {
+                "id": "second",
+                "scores": {"passed": True, "quality": 0},
+                "artifact_paths": ["a,b.png"],
+            },
+            {"id": "third", "scores": {"quality": 4}, "details": {"count": 2}},
+        ]
+        save_results(self.output, rows)
+        self.assertEqual(json.loads((self.output / "results.json").read_text()), rows)
+        with (self.output / "results.csv").open(newline="", encoding="utf-8") as report:
+            reader = csv.DictReader(report)
+            self.assertEqual(
+                reader.fieldnames, ["id", "scores", "artifact_paths", "details"]
+            )
+            csv_rows = list(reader)
+        self.assertEqual([row["id"] for row in csv_rows], [row["id"] for row in rows])
+        first, second, third = csv_rows
+        self.assertEqual(first["scores"], "")
+        self.assertEqual(first["artifact_paths"], "")
+        self.assertEqual(first["details"], "")
+        self.assertEqual(second["details"], "")
+        self.assertEqual(json.loads(second["scores"]), rows[1]["scores"])
+        self.assertEqual(
+            json.loads(second["artifact_paths"]), rows[1]["artifact_paths"]
+        )
+        self.assertEqual(json.loads(third["scores"]), rows[2]["scores"])
+        self.assertEqual(third["artifact_paths"], "")
+        self.assertEqual(json.loads(third["details"]), rows[2]["details"])
+
+        summary = json.loads((self.output / "summary.json").read_text())
+        self.assertEqual(summary["total_examples"], 3)
+        self.assertEqual(summary["passed_pass_rate"], 1.0)
+        self.assertEqual(summary["quality_avg"], 2.0)
 
     def results(self, count):
         (folder,) = self.output.iterdir()
