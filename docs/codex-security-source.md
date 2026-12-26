@@ -1,8 +1,8 @@
 # openai/codex-security 同步记录
 
 - 上游：https://github.com/openai/codex-security
-- 上游提交：cf5734a0b36de24e254dd3dd2a63a85940945b64
-- 上游 tree：e6f89bcedea451745527482e2164d5ab138073b8
+- 上游提交：6d55b16a12b3a497fe656eb9adc9a9a8151a9f2a
+- 上游 tree：8df6ed0117d74a38d976b2a9436a90330d06a3ef
 - 目录：upstream/codex-security/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
