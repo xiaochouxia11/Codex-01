@@ -5,7 +5,7 @@ import random
 import string
 from copy import deepcopy
 
-from agents import FunctionTool, RunContextWrapper, function_tool
+from agents import FunctionTool, ModelBehaviorError, RunContextWrapper, function_tool
 from agents.tool_context import ToolContext
 from chatkit.types import ClientEffectEvent, ProgressUpdateEvent
 
@@ -75,17 +75,27 @@ async def get_trip_details(
     )
 
 
+def _booking_argument_error(
+    context: ToolContext[AirlineAgentChatContext], tool: FunctionTool
+) -> str | None:
+    # Non-strict callers can send conflicting identifiers that the SDK silently drops.
+    if not context.tool_arguments:
+        return "Missing booking details. No change was made."
+    pairs = json.loads(context.tool_arguments, object_pairs_hook=list)
+    keys = {key for key, _ in pairs}
+    if len(keys) != len(pairs) or keys.difference(tool.params_json_schema["properties"]):
+        return "Unexpected or duplicate booking details. No change was made."
+    return None
+
+
 def _select_tool_booking(
     context: ToolContext[AirlineAgentChatContext],
     tool: FunctionTool,
     confirmation_number: str,
     flight_number: str | None,
 ) -> str | None:
-    # Non-strict callers can send conflicting identifiers that the SDK silently drops.
-    pairs = json.loads(context.tool_arguments, object_pairs_hook=list)
-    keys = {key for key, _ in pairs}
-    if len(keys) != len(pairs) or keys.difference(tool.params_json_schema["properties"]):
-        return "Unexpected or duplicate booking details. No change was made."
+    if error := _booking_argument_error(context, tool):
+        return error
     return select_booking(context.context.state, confirmation_number, flight_number)
 
 
@@ -235,12 +245,14 @@ async def get_matching_flights(
         if (origin is None or origin.lower() in opt.get("origin", "").lower())
         and (destination is None or destination.lower() in opt.get("destination", "").lower())
     ]
-    final_options = filtered or options
     await context.context.stream(
-        ProgressUpdateEvent(text=f"Found {len(final_options)} matching flight option(s)")
+        ProgressUpdateEvent(text=f"Found {len(filtered)} matching flight option(s)")
     )
+    if not filtered:
+        return "No matching flights found for this route."
+
     lines = []
-    for opt in final_options:
+    for opt in filtered:
         lines.append(
             f"{opt.get('flight_number')} {opt.get('origin')} -> {opt.get('destination')} "
             f"dep {opt.get('departure')} arr {opt.get('arrival')} | seat {opt.get('seat', 'auto-assign')} | {opt.get('note', '')}"
@@ -253,31 +265,47 @@ async def get_matching_flights(
     return "Matching flights:\n" + "\n".join(lines)
 
 
+def _rebooking_error(context: RunContextWrapper[AirlineAgentChatContext], error: Exception) -> str:
+    # The SDK can reject malformed arguments before entering book_new_flight.
+    if not isinstance(error, ModelBehaviorError):
+        raise error
+    context.context.rebooking_blocked = True
+    return "Invalid rebooking details. No change was made."
+
+
 @function_tool(
     name_override="book_new_flight",
-    description_override="Book a new or replacement flight and auto-assign a seat.",
+    description_override="Book the requested flight. Use null only for automatic selection.",
+    failure_error_function=_rebooking_error,
 )
 async def book_new_flight(
-    context: RunContextWrapper[AirlineAgentChatContext], flight_number: str | None = None
+    context: ToolContext[AirlineAgentChatContext], flight_number: str | None = None
 ) -> str:
     """Book a replacement flight using mock inventory and update context."""
-    await context.context.stream(ProgressUpdateEvent(text="Booking replacement flight..."))
+    if context.context.rebooking_blocked:
+        return "Wait for the customer to choose another flight. No change was made."
+    if error := _booking_argument_error(context, book_new_flight):
+        context.context.rebooking_blocked = True
+        return error
+
     ctx_state = context.context.state
-    scenario_key, itinerary = active_itinerary(ctx_state)
-    apply_itinerary_defaults(ctx_state, scenario_key=scenario_key)
-    options = itinerary.get("rebook_options", [])
-    selection = None
-    if flight_number:
+    # Resolving an itinerary can set the scenario before we validate the requested flight.
+    scenario_key, itinerary = active_itinerary(ctx_state.model_copy())
+    options = itinerary["rebook_options"]
+    if flight_number is None:
+        selection = options[0] if options else None
+    else:
+        requested = flight_number.strip().upper()
         selection = next(
-            (
-                opt
-                for opt in options
-                if opt.get("flight_number", "").lower() == flight_number.lower()
-            ),
-            None,
+            (opt for opt in options if opt["flight_number"].upper() == requested), None
         )
-    if selection is None and options:
-        selection = options[0]
+        if selection is None:
+            context.context.rebooking_blocked = True
+            return "That flight is not available for rebooking. No change was made."
+
+    await context.context.stream(ProgressUpdateEvent(text="Booking replacement flight..."))
+    ctx_state.scenario = scenario_key
+    apply_itinerary_defaults(ctx_state, scenario_key=scenario_key)
     if selection is None:
         seat = ctx_state.seat_number or "auto-assign"
         confirmation = ctx_state.confirmation_number or "".join(
@@ -285,10 +313,7 @@ async def book_new_flight(
         )
         ctx_state.confirmation_number = confirmation
         await context.context.stream(ProgressUpdateEvent(text="Booked placeholder flight"))
-        return (
-            f"Booked flight {flight_number or 'TBD'} with confirmation {confirmation}. "
-            f"Seat assignment: {seat}."
-        )
+        return f"Booked flight TBD with confirmation {confirmation}. Seat assignment: {seat}."
     segments = ctx_state.itinerary or deepcopy(itinerary["segments"])
     updated_itinerary = [
         seg
