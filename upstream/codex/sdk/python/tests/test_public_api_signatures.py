@@ -5,6 +5,8 @@ import inspect
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 import openai_codex
 import openai_codex.types as public_types
 from openai_codex import (
@@ -57,6 +59,7 @@ EXPECTED_ROOT_EXPORTS = [
     "retry_on_overload",
     "CodexError",
     "OutputParseError",
+    "TurnFailedError",
     "TransportClosedError",
     "JsonRpcError",
     "CodexRpcError",
@@ -73,12 +76,14 @@ EXPECTED_ROOT_EXPORTS = [
 EXPECTED_TYPES_EXPORTS = [
     "Account",
     "AccountLoginCompletedNotification",
+    "AgentMessageDeltaNotification",
     "ApprovalsReviewer",
     "AskForApproval",
     "CancelLoginAccountResponse",
     "CancelLoginAccountStatus",
     "GetAccountResponse",
     "InitializeResponse",
+    "ItemCompletedNotification",
     "JsonObject",
     "ModelListResponse",
     "Notification",
@@ -102,6 +107,9 @@ EXPECTED_TYPES_EXPORTS = [
     "ThreadStartSource",
     "ThreadTokenUsage",
     "ThreadTokenUsageUpdatedNotification",
+    "ToolRequestUserInputOption",
+    "ToolRequestUserInputParams",
+    "ToolRequestUserInputQuestion",
     "Turn",
     "TurnCompletedNotification",
     "TurnError",
@@ -128,7 +136,7 @@ def _keyword_default(fn: object, name: str) -> object:
 
 def _assert_no_any_annotations(fn: object) -> None:
     """Reject loose annotations on public wrapper methods."""
-    signature = inspect.signature(fn)
+    signature = inspect.signature(fn, eval_str=True)
     for param in signature.parameters.values():
         if param.annotation is Any:
             raise AssertionError(f"{fn} has public parameter typed as Any: {param.name}")
@@ -158,6 +166,7 @@ def test_root_exports_turn_result() -> None:
             "final_response",
             "items",
             "usage",
+            "diff",
         ],
     }
 
@@ -213,7 +222,7 @@ def test_root_exports_sandbox_presets() -> None:
 
 def test_package_and_default_client_versions_follow_project_version() -> None:
     """The importable package version should stay aligned with pyproject metadata."""
-    pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    pyproject_path = Path(__file__).absolute().parents[1] / "pyproject.toml"
     pyproject = tomllib.loads(pyproject_path.read_text())
 
     assert openai_codex.__version__ == pyproject["project"]["version"]
@@ -304,7 +313,7 @@ def test_types_star_import_matches_public_types() -> None:
 
 def test_examples_use_public_import_surfaces() -> None:
     """Examples should teach users the public root and type-module imports only."""
-    examples_root = Path(__file__).resolve().parents[1] / "examples"
+    examples_root = Path(__file__).absolute().parents[1] / "examples"
     private_import_markers = [
         "openai_codex.api",
         "openai_codex.client",
@@ -562,15 +571,52 @@ def test_lifecycle_methods_are_codex_scoped() -> None:
         _assert_no_any_annotations(fn)
 
 
-def test_initialize_metadata_parses_user_agent_shape() -> None:
+@pytest.mark.parametrize(
+    ("user_agent", "name", "version"),
+    [
+        ("codex-cli/1.2.3", "codex-cli", "1.2.3"),
+        (
+            "codex/0.167.0-alpha.4.1 (Windows 10.0.26200; x86_64) dumb (codex_python_sdk; 0.0.0-dev)",
+            "codex",
+            "0.167.0-alpha.4.1",
+        ),
+        ("codex/1.2 terminal", "codex", "1.2"),
+        ("codex 1.2 terminal", "codex", "1.2"),
+        ("codex 1.2 (OS) client/3", "codex", "1.2"),
+        ("Codex Desktop/1.2 (OS) client/3", "Codex Desktop", "1.2"),
+    ],
+)
+def test_initialize_metadata_parses_user_agent_shape(
+    user_agent: str, name: str, version: str
+) -> None:
     """Initialize metadata should accept the legacy user-agent-only payload shape."""
-    payload = InitializeResponse.model_validate({"userAgent": "codex-cli/1.2.3"})
+    payload = InitializeResponse(userAgent=user_agent)
     parsed = validate_initialize_metadata(payload)
     assert parsed is payload
-    assert parsed.userAgent == "codex-cli/1.2.3"
-    assert parsed.serverInfo is not None
-    assert parsed.serverInfo.name == "codex-cli"
-    assert parsed.serverInfo.version == "1.2.3"
+    assert parsed.model_dump(exclude_none=True) == {
+        "userAgent": user_agent,
+        "serverInfo": {"name": name, "version": version},
+    }
+
+
+@pytest.mark.parametrize(
+    "server_info",
+    [
+        {"name": "custom"},
+        {"version": "2.0 custom build"},
+        {"name": "custom", "version": "2.0 custom build"},
+    ],
+)
+def test_initialize_metadata_preserves_explicit_server_info(server_info: dict[str, str]) -> None:
+    user_agent = "codex/1.2 (OS) client/3"
+    payload = InitializeResponse.model_validate(
+        {"userAgent": user_agent, "serverInfo": server_info}
+    )
+    parsed = validate_initialize_metadata(payload)
+    assert parsed.model_dump(exclude_none=True) == {
+        "userAgent": user_agent,
+        "serverInfo": {"name": "codex", "version": "1.2", **server_info},
+    }
 
 
 def test_initialize_metadata_requires_non_empty_information() -> None:

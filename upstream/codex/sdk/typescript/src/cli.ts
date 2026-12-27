@@ -1,15 +1,22 @@
-import { spawn } from "node:child_process";
-import { statSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { lstatSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 
-import { appServerAuthArgs } from "./appServerAuth";
+import { appServerAuthArgs, isApiKeyVariable } from "./appServerAuth";
+import type { IdleServers } from "./appServerConnection";
 import type { CodexConfigObject, CodexConfigValue, CodexOptions } from "./codexOptions";
 import { envKey } from "./env";
+import { ToolCallQueue, type TurnTools } from "./functionTools";
 
 const INTERNAL_ORIGINATOR_ENV = "CODEX_INTERNAL_ORIGINATOR_OVERRIDE";
 const TYPESCRIPT_SDK_ORIGINATOR = "codex_sdk_ts";
 const CODEX_NPM_NAME = "@openai/codex";
+
+const nodePreload =
+  /((?:^|\s)(?:--(?:require|import|(?:experimental-)?loader)(?:=|\s+)|-r\s+))(?:"([^"]+)"|(\S+))/g;
 
 const PLATFORM_PACKAGE_BY_TARGET: Record<string, string> = {
   "x86_64-unknown-linux-musl": "@openai/codex-linux-x64",
@@ -27,20 +34,38 @@ type CodexPathResolution = {
   pathDirs: string[];
 };
 
-/** Resolve the native binary once, then start an independent stdio server for each turn. */
+/** Resolve the native binary once, then prepare each stdio server with the current settings. */
 export class CodexCli {
+  readonly idleServers: IdleServers = new Map();
+  readonly closingWriters = new Map<string, Promise<void>>();
+  // Resume replies omit tool schemas. Remember the original definitions, never callbacks.
+  readonly toolDefinitions = new Map<string, TurnTools["definitions"]>();
   private readonly executablePath: string;
   private readonly pathDirs: string[];
   readonly options: CodexOptions;
+  readonly toolCallQueue?: ToolCallQueue;
 
   constructor(options: CodexOptions) {
-    this.options = options;
+    const { baseUrl, apiKey, config, configOverrides, env, toolConcurrency } = options;
+    this.options = {
+      baseUrl,
+      apiKey,
+      config: structuredClone(config),
+      configOverrides: configOverrides?.slice(),
+      env: env && { ...env },
+    };
+    if (toolConcurrency !== undefined) {
+      if (toolConcurrency !== "read-write") {
+        throw new TypeError('Expected toolConcurrency to be "read-write"');
+      }
+      // A callback can outlive its turn, including after cancellation.
+      this.toolCallQueue = new ToolCallQueue();
+    }
     const executable = options.codexPathOverride;
     if (executable) {
-      // Preserve relative overrides when the server starts in a different working directory.
       this.executablePath =
         executable.includes("/") || executable.includes(path.sep)
-          ? path.resolve(executable)
+          ? resolveCallerPath(executable)
           : executable;
       this.pathDirs = [];
     } else {
@@ -50,7 +75,11 @@ export class CodexCli {
     }
   }
 
-  startAppServer(cwd: string, config: CodexConfigObject, apiKey?: string) {
+  // The account check and the subsequent key login must use the same home,
+  // executable and config even if the caller changes process.env meanwhile.
+  prepareAppServer(cwd: string, config: CodexConfigObject, serverCwd?: string) {
+    const callerCwd = serverCwd ?? process.cwd();
+    serverCwd ??= cwd;
     const { config: defaults, configOverrides, baseUrl } = this.options;
     const overrides = [
       ...serializeConfigOverrides(defaults ?? {}),
@@ -59,21 +88,53 @@ export class CodexCli {
       ...serializeConfigOverrides(config),
     ];
     const env: Record<string, string> = {};
-    for (const [key, value] of Object.entries(this.options.env ?? process.env)) {
+    const source = this.options.env ?? process.env;
+    // A change in key order must not invalidate a running command's launch settings.
+    for (const key of Object.keys(source).sort()) {
+      const value = source[key];
       if (value !== undefined) env[key] = value;
     }
     env[envKey(env, INTERNAL_ORIGINATOR_ENV)] ||= TYPESCRIPT_SDK_ORIGINATOR;
-    if (apiKey) env[envKey(env, "CODEX_API_KEY")] = apiKey;
-    let executable = this.executablePath;
     // Starting in a project must not redirect credentials or executable lookup into it.
-    if (cwd !== process.cwd()) {
-      for (const name of ["CODEX_HOME", "HOME", "USERPROFILE"]) {
+    if (cwd !== callerCwd) {
+      for (const name of ["CODEX_HOME", "HOME", "USERPROFILE", "CODEX_CA_CERTIFICATE"]) {
         const key = envKey(env, name);
         const value = env[key];
-        if (value) env[key] = resolveCallerPath(value);
+        if (value) env[key] = resolveCallerPath(value, callerCwd);
+      }
+    }
+    const executable = this.resolveExecutable(env, callerCwd, serverCwd);
+    if (this.pathDirs.length) prependPathDirs(env, this.pathDirs);
+    return { executable, overrides, cwd: serverCwd, env };
+  }
+
+  private resolveExecutable(env: Record<string, string>, callerCwd: string, serverCwd: string) {
+    let executable = this.executablePath;
+    // When the server starts in the caller, leave relative paths for credential
+    // helpers to resolve in their configured auth.cwd.
+    if (serverCwd !== callerCwd) {
+      const cert = envKey(env, "SSL_CERT_FILE");
+      if (env[cert]) env[cert] = resolveCallerPath(env[cert], callerCwd);
+      // Node preloads run before a caller-supplied CLI wrapper can change directory.
+      const node = envKey(env, "NODE_OPTIONS");
+      if (env[node]) {
+        env[node] = env[node].replace(nodePreload, (original, flag, quoted, file) => {
+          const relative = quoted ?? file;
+          if (!/^\.\.?[\\/]/.test(relative)) return original;
+          const resolved = /--(?:import|(?:experimental-)?loader)/.test(flag)
+            ? new URL(relative, pathToFileURL(callerCwd + path.sep)).href
+            : resolveCallerPath(relative, callerCwd);
+          return flag + JSON.stringify(resolved);
+        });
       }
       const key = envKey(env, "PATH");
-      const dirs = env[key] === undefined ? undefined : resolveSearchPath(env[key]);
+      const dirs = env[key] === undefined ? undefined : resolveSearchPath(env[key], callerCwd);
+      // POSIX PATH cannot quote a colon without adding search entries.
+      if (dirs && process.platform !== "win32" && dirs.some((dir) => dir.includes(":"))) {
+        throw new Error(
+          "Cannot resolve relative PATH entries from a directory containing ':'. Use an absolute PATH.",
+        );
+      }
       if (dirs) {
         env[key] = dirs
           .map((dir) => (dir.includes(path.delimiter) ? `"${dir}"` : dir))
@@ -82,32 +143,221 @@ export class CodexCli {
       // On Windows libuv searches the child's cwd before PATH, even for absolute PATH entries.
       if (process.platform === "win32" && !path.isAbsolute(executable)) {
         // Node uses the host PATH for lookup if a custom environment omits it.
-        const search = dirs ?? resolveSearchPath(process.env[envKey(process.env, "PATH")] ?? "");
+        const search =
+          dirs ?? resolveSearchPath(process.env[envKey(process.env, "PATH")] ?? "", callerCwd);
         executable = resolveWindowsOverride(executable, search);
       }
     }
-    if (this.pathDirs.length) prependPathDirs(env, this.pathDirs);
-    return spawn(
-      executable,
-      [
-        "app-server",
-        "--listen",
-        "stdio://",
-        ...overrides.flatMap((override) => ["--config", override]),
-        ...appServerAuthArgs(apiKey),
-      ],
-      { cwd, env, windowsHide: true },
-    );
+    return executable;
+  }
+
+  // This server only reads configuration. Never run a wrapper in the checkout
+  // or let the lookup inherit the environment key.
+  async worktreeLookup(
+    launch: ReturnType<CodexCli["prepareAppServer"]>,
+    flags: Record<string, unknown> | undefined,
+    signal?: AbortSignal,
+  ) {
+    const cwd = path.parse(launch.cwd).root;
+    if (lstatSync(path.join(cwd, ".codex"), { throwIfNoEntry: false })) {
+      throw new Error(
+        "Cannot isolate worktree settings from a .codex directory at the filesystem root.",
+      );
+    }
+    const env = { ...launch.env };
+    for (const name of Object.keys(env)) {
+      if (isApiKeyVariable(name)) delete env[name];
+    }
+    const executable = this.resolveExecutable(env, launch.cwd, cwd);
+    await resolveNodePackages(env, launch.cwd, signal);
+    const sqlite = envKey(env, "CODEX_SQLITE_HOME");
+    const dir = env[sqlite]?.trim();
+    // Rust expands ~ using the caller's home and ignores a blank value.
+    if (dir && dir !== "~" && !dir.startsWith("~/") && !dir.startsWith("~" + path.sep)) {
+      const drive = path.parse(dir).root;
+      // Rust resolves D:state using the caller's directory on drive D.
+      env[sqlite] =
+        drive && !path.isAbsolute(dir)
+          ? path.win32.join(
+              drive + "\\",
+              dir === drive ? "" : launch.cwd.slice(cwd.length),
+              dir.slice(drive.length),
+            )
+          : path.resolve(launch.cwd, dir);
+    }
+    const overrides = [...launch.overrides];
+    // Use the CLI's own resolution of paths that App Server opens at startup.
+    for (const key of [
+      "model_instructions_file",
+      "model_catalog_json",
+      "experimental_compact_prompt_file",
+      "sqlite_home",
+      "log_dir",
+    ]) {
+      const file = flags?.[key];
+      if (typeof file === "string" && path.isAbsolute(file))
+        overrides.push(`${key}=${quoteTomlString(file)}`);
+    }
+    return { executable, overrides, cwd, env };
+  }
+
+  private appServerCommand(
+    { executable, overrides, cwd, env }: ReturnType<CodexCli["prepareAppServer"]>,
+    apiKey?: string,
+    keySource: "login" | "environment" = "login",
+  ) {
+    if (apiKey) {
+      // A login key belongs on stdin. Shell commands and their snapshots can
+      // see the server environment, including a shadowed key on Windows.
+      env = { ...env };
+      for (const name of Object.keys(env)) {
+        if (isApiKeyVariable(name)) {
+          delete env[name];
+        }
+      }
+      if (keySource === "environment") env.CODEX_API_KEY = apiKey;
+    }
+    const args = [
+      ...overrides.flatMap((override) => ["--config", override]),
+      ...appServerAuthArgs(apiKey),
+    ];
+    return { executable, args, options: { cwd, env, windowsHide: true } };
+  }
+
+  startAppServer(
+    launch: ReturnType<CodexCli["prepareAppServer"]>,
+    apiKey?: string,
+    keySource?: "login" | "environment",
+    checkEnv?: (env: Record<string, string>) => void,
+  ) {
+    const { executable, args, options } = this.appServerCommand(launch, apiKey, keySource);
+    checkEnv?.(options.env);
+    return spawn(executable, ["app-server", "--listen", "stdio://", ...args], options);
+  }
+
+  mcpServerLookup(
+    launch: ReturnType<CodexCli["prepareAppServer"]>,
+    apiKey: string,
+    directory: string,
+    signal?: AbortSignal,
+  ) {
+    return async (name: string, plugins: CodexConfigObject, enablePlugins: boolean) => {
+      if (signal?.aborted) return;
+      const { executable, args, options } = this.appServerCommand(launch, apiKey);
+      // mcp get ignores --cd. Carry over the target project's activation flags
+      // without resolving executables or loading Node preloads in that directory.
+      if (directory !== launch.cwd) {
+        // Ignore caller project layers only for this lookup. A same-name server
+        // there would hide the plugin and its managed policy.
+        const projects = { [launch.cwd]: { trust_level: "untrusted" } };
+        args.push(
+          "--config",
+          "project_root_markers=[]",
+          "--config",
+          `projects=${toTomlValue(projects, "projects")}`,
+        );
+        if (enablePlugins) args.push("--config", "features.plugins=true");
+        args.push("--config", `plugins=${toTomlValue(plugins, "plugins")}`);
+      }
+      // Unlike mcp list, get does not probe any HTTP servers for authentication.
+      const { stdout } = await promisify(execFile)(
+        executable,
+        [...args, "mcp", "get", "--json", "--", name],
+        { ...options, signal, timeout: 1500, killSignal: "SIGKILL" },
+      );
+      return JSON.parse(stdout);
+    };
   }
 }
 
-function resolveCallerPath(dir: string): string {
-  // Windows considers \home absolute, but its drive changes with the working directory.
-  return process.platform === "win32" || !path.isAbsolute(dir) ? path.resolve(dir) : dir;
+async function resolveNodePackages(env: Record<string, string>, cwd: string, signal?: AbortSignal) {
+  const key = envKey(env, "NODE_OPTIONS");
+  const options = env[key];
+  if (!options) return;
+
+  const packages = [];
+  for (const match of options.matchAll(nodePreload)) {
+    const flag = match[1]!;
+    const name = match[2] ?? match[3]!;
+    if (!path.isAbsolute(name) && !/^[a-z][\w+.-]*:/i.test(name)) {
+      packages.push({
+        start: match.index! + flag.length,
+        end: match.index! + match[0].length,
+        name,
+        require: /--require|-r/.test(flag),
+      });
+    }
+  }
+  if (!packages.length) return;
+
+  // Only pass flags that affect resolution. The resolver must never execute
+  // the preloads or inherit credentials.
+  const flags = [];
+  const toggles =
+    /(?:^|\s)(--(?:no-)?(?:addons|global-search-paths|(?:experimental-)?require-module|preserve-symlinks))(?=\s|$)/g;
+  for (const [, flag] of options.matchAll(toggles)) {
+    if (flag && process.allowedNodeEnvironmentFlags.has(flag)) flags.push(flag);
+  }
+  for (const [, quoted, value] of options.matchAll(
+    /(?:^|\s)(?:--conditions(?:=|\s+)|-C\s+)(?:"([^"]+)"|(\S+))/g,
+  )) {
+    flags.push(`--conditions=${quoted ?? value}`);
+  }
+
+  // Keep Node's distinct import and require conditions. On early Node 18
+  // import.meta.resolve is asynchronous and needs the experimental flag.
+  const resolver = `
+    import { createRequire } from "node:module";
+    const require = createRequire(import.meta.url);
+    const paths = await Promise.all(JSON.parse(process.argv[1]).map(async pkg => {
+      try {
+        return pkg.require ? require.resolve(pkg.name) : await import.meta.resolve(pkg.name);
+      } catch {
+        // Native binaries can ignore Node flags. A custom loader may resolve this name.
+        return null;
+      }
+    }));
+    process.stdout.write(JSON.stringify(paths));
+  `;
+  const resolverEnv: NodeJS.ProcessEnv = {};
+  for (const name of ["HOME", "USERPROFILE", "NODE_PATH"]) {
+    resolverEnv[name] = env[envKey(env, name)];
+  }
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [
+      ...flags,
+      "--experimental-import-meta-resolve",
+      "--input-type=module",
+      "--eval",
+      resolver,
+      "--",
+      JSON.stringify(packages),
+    ],
+    { cwd, env: resolverEnv, signal, windowsHide: true },
+  );
+  const paths: (string | null)[] = JSON.parse(stdout);
+  let updated = options;
+  for (const { start, end } of packages.reverse()) {
+    const resolved = paths.pop();
+    if (resolved) updated = updated.slice(0, start) + JSON.stringify(resolved) + updated.slice(end);
+  }
+  env[key] = updated;
 }
 
-function resolveSearchPath(searchPath: string): string[] {
-  if (process.platform !== "win32") return searchPath.split(path.delimiter).map(resolveCallerPath);
+function resolveCallerPath(dir: string, cwd = process.cwd()): string {
+  // Windows considers \home absolute, but its drive changes with the working directory.
+  if (process.platform === "win32") return path.resolve(cwd, dir);
+  if (path.isAbsolute(dir)) return dir;
+  // POSIX follows symlinks before evaluating .., whereas path.resolve collapses them.
+  if (dir.split("/").includes("..")) return `${cwd}/${dir}`;
+  return path.resolve(cwd, dir);
+}
+
+function resolveSearchPath(searchPath: string, callerCwd: string): string[] {
+  if (process.platform !== "win32") {
+    return searchPath.split(path.delimiter).map((dir) => resolveCallerPath(dir, callerCwd));
+  }
 
   // Like libuv, skip separators inside quoted Windows paths. Strip the quotes
   // before resolving a relative entry against the caller's directory.
@@ -125,7 +375,7 @@ function resolveSearchPath(searchPath: string): string[] {
     if (end < 0) end = searchPath.length;
     const entry = searchPath.slice(start, end);
     const dir = quoted && entry.endsWith(quote) ? entry.slice(1, -1) : entry;
-    if (dir) dirs.push(resolveCallerPath(dir));
+    if (dir) dirs.push(resolveCallerPath(dir, callerCwd));
     start = end + 1;
   }
   return dirs;
@@ -150,6 +400,63 @@ export function abortError(signal: AbortSignal): Error {
     name: "AbortError",
     code: "ABORT_ERR",
   });
+}
+
+export function appServerOverrides(
+  defaults: string[],
+  launcherProjects: ReadonlySet<string>,
+  checkProvider?: string,
+) {
+  if (!launcherProjects.size && !checkProvider) return defaults;
+  const overrides = [...defaults];
+  if (checkProvider) overrides.push(...serializeConfigOverrides({ model_provider: checkProvider }));
+  // The CLI splits flag names on every dot and the first equals sign.
+  // Use a literal TOML key when a path cannot be a dotted override.
+  const literal: CodexConfigObject = {};
+  for (const dir of launcherProjects) {
+    const value = { trust_level: "untrusted" };
+    if (/[.=]/.test(dir)) literal[dir] = value;
+    else overrides.push(...serializeConfigOverrides({ projects: { [dir]: value } }));
+  }
+  const paths = Object.keys(literal);
+  if (!paths.length) return overrides;
+
+  // Repeating a table replaces it. Preserve the latest raw projects table
+  // and the order of any later individual overrides.
+  let index = overrides.length;
+  while (index > 0 && !/^\s*projects\s*=/.test(overrides[index - 1]!)) index--;
+  let raw = index ? overrides[index - 1]!.replace(/^\s*projects\s*=\s*/, "") : "{}";
+  if (!raw.startsWith("{")) throw new Error("Expected a TOML table for the projects override.");
+  for (const dir of paths) {
+    const key = [quoteTomlString(dir), `'${dir}'`].find((key) => raw.includes(key));
+    if (!key) continue;
+    // An inline table cannot contain the same key twice. Replace only a
+    // recognizable project trust entry, never another path's settings.
+    const offset = raw.indexOf(key) + key.length;
+    const rest = raw.slice(offset);
+    // Both "path"={trust_level="trusted"} and "path".trust_level="trusted" are valid.
+    const value = rest.match(/^\s*=\s*\{([^{}]*)\}/) ?? rest.match(/^\s*\.\s*([^,}\s][^,}]*)/);
+    const field = value?.[1]?.trim();
+    if (
+      !value ||
+      (field && !/^(["']?)trust_level\1\s*=\s*(["'])(?:un)?trusted\2\s*,?$/.test(field))
+    ) {
+      throw new Error(
+        "Cannot isolate the working directory. Remove the launcher's project from configOverrides.",
+      );
+    }
+    raw =
+      raw.slice(0, offset) +
+      "=" +
+      toTomlValue(literal[dir]!, "projects") +
+      raw.slice(offset + value[0].length);
+    delete literal[dir];
+  }
+  const body = raw.slice(1).trimStart();
+  const table = toTomlValue(literal, "projects");
+  const separator = table === "{}" || body.startsWith("}") ? "" : ", ";
+  overrides.splice(index, 0, `projects=${table.slice(0, -1)}${separator}${body}`);
+  return overrides;
 }
 
 function serializeConfigOverrides(configOverrides: CodexConfigObject): string[] {
@@ -198,9 +505,14 @@ function flattenConfigOverrides(
   }
 }
 
+function quoteTomlString(value: string): string {
+  // TOML basic strings require escaping DEL even though JSON allows it literally.
+  return JSON.stringify(value).replaceAll("\u007f", "\\u007f");
+}
+
 function toTomlValue(value: CodexConfigValue, path: string): string {
   if (typeof value === "string") {
-    return JSON.stringify(value);
+    return quoteTomlString(value);
   } else if (typeof value === "number") {
     if (!Number.isFinite(value)) {
       throw new Error(`Codex config override at ${path} must be a finite number`);
@@ -233,7 +545,7 @@ function toTomlValue(value: CodexConfigValue, path: string): string {
 
 const TOML_BARE_KEY = /^[A-Za-z0-9_-]+$/;
 function formatTomlKey(key: string): string {
-  return TOML_BARE_KEY.test(key) ? key : JSON.stringify(key);
+  return TOML_BARE_KEY.test(key) ? key : quoteTomlString(key);
 }
 
 function isPlainObject(value: unknown): value is CodexConfigObject {

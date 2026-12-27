@@ -57,7 +57,7 @@ from openai_codex.types import (
 ## Codex (sync)
 
 ```python
-Codex(config: CodexConfig | None = None)
+Codex(config: CodexConfig | None = None, *, on_user_input=None, user_input_timeout_s=120.0)
 ```
 
 Properties/methods:
@@ -91,6 +91,54 @@ server's default behavior. This does not remove history from the model's
 context. Both methods return a thread handle; use `thread.read(include_turns=True)`
 to retrieve its history.
 
+### Answering agent questions (experimental)
+
+Pass `on_user_input` to answer `item/tool/requestUserInput` on active turns. Use
+`request.thread_id`, `turn_id`, and `item_id` to route prompts to the right user.
+Approval and MCP handlers are separate.
+
+```python
+from openai_codex import Codex, CodexConfig
+from openai_codex.types import ToolRequestUserInputParams
+
+
+def ask(request: ToolRequestUserInputParams) -> dict[str, str] | None:
+    answers = {}
+    for question in request.questions:
+        if question.is_secret:
+            return None
+        print(question.question)
+        for option in question.options or []:
+            print(option.label, "-", option.description)
+        answers[question.id] = input("Your answer (use the exact label to select an option): ")
+    return answers
+
+
+with Codex(CodexConfig(experimental_api=False), on_user_input=ask) as codex:
+    thread = codex.thread_start()
+    result = thread.run("Use request_user_input to ask which language to greet me in.")
+    print(result.final_response)
+```
+
+Return one nonblank string per question ID. Use exact option labels or write in
+an answer when `is_other` is true or there are no options. The model decides
+whether to ask. CLI 0.153.4 and 0.179.0 require options for model questions and
+add a write-in choice. Answers can reach the model and history, even for
+`is_secret` questions. Avoid logging answers or collecting credentials.
+
+Sync callbacks run on worker threads. With `AsyncCodex`, pass an async callback
+that awaits your UI on the turn's event loop. Return `None` to skip. Exceptions,
+invalid answers, requests beyond 16 concurrent callbacks and timeouts also send
+empty answers. Set `user_input_timeout_s` to change the 120-second deadline.
+The SDK cancels async callbacks and ignores late answers. Give blocking UI
+operations their own timeout because Python cannot stop running sync callbacks.
+
+Opting in enables `features.default_mode_request_user_input` on thread start,
+resume and fork. The SDK requires CLI 0.149.0 or newer, checks the effective
+thread flag before each turn (including on unversioned checkouts), and raises
+`CodexError` if unavailable. Both tested releases support Default mode with
+either `experimental_api` setting. Omitting the callback preserves existing behavior.
+
 ### Deprecated personality selection
 
 `thread_start(...)`, `thread_resume(...)`, and the thread's `run(...)` and
@@ -115,7 +163,7 @@ app-server; it describes selectable personality, not the separate
 ## AsyncCodex (async parity)
 
 ```python
-AsyncCodex(config: CodexConfig | None = None)
+AsyncCodex(config: CodexConfig | None = None, *, on_user_input=None, user_input_timeout_s=120.0)
 ```
 
 Preferred usage:
@@ -211,6 +259,7 @@ small result object with:
 - `duration_ms: int | None`
 - `final_response: str | None`
 - `items: list[ThreadItem]`
+- `diff: str | None`
 - `usage: ThreadTokenUsage | None`
 
 `final_response` is `None` when the turn finishes without a final-answer or
@@ -259,7 +308,10 @@ omitted fields and rejects extra keys.
 An interrupted turn, missing final response or invalid output raises
 `OutputParseError`. Its `result` contains the original turn. For invalid JSON
 or model values, `validation_error` contains the underlying error and may include
-response text. Turn failures and async cancellation propagate unchanged.
+response text. If a worker process sends a pickled `OutputParseError`, the
+receiver gets the same turn. The receiver's `validation_error` is `None` or a
+`ValueError` with the original error message.
+Turn failures and async cancellation propagate unchanged.
 The SDK never starts another turn to repair output.
 
 Omit `output_type` to keep receiving a plain `TurnResult`. You can still pass
@@ -284,6 +336,27 @@ them. Published SDK releases install a matching runtime automatically; when
 using `CodexConfig.codex_bin`, choose a compatible executable. Unversioned local
 builds are checked lazily against their experimental schema before these options
 are sent. A custom `launch_args_override` must report a supported version.
+
+### File changes reported during a turn
+
+Both sync and async `run()` return the last aggregate unified diff reported for
+the turn. Each `turn/diff/updated` notification replaces the previous snapshot.
+`result.diff` is `None` if `run()` collected no update and `""` if the last
+update was empty.
+
+```python
+from openai_codex import Codex, Sandbox
+
+with Codex() as codex:
+    thread = codex.thread_start(sandbox=Sandbox.workspace_write)
+    result = thread.run("Use apply_patch to fix typos in README.md.")
+    if result.diff is not None:
+        print(result.diff, end="")
+```
+
+The SDK doesn't scan the workspace. Edits made by shell commands or other
+tools may be missing. To follow each snapshot as it arrives, use `stream()`
+and read `event.payload.diff` on `turn/diff/updated` notifications.
 
 ## Sandbox
 
@@ -450,9 +523,16 @@ from openai_codex import (
     MethodNotFoundError,
     InvalidParamsError,
     ServerBusyError,
+    TurnFailedError,
     is_retryable_error,
 )
 ```
+
+When a turn fails, sync and async `run()` calls raise `TurnFailedError`.
+Catch `TurnFailedError` before its base classes, `CodexError` and `RuntimeError`,
+to handle turn failures separately. The exception's `error` attribute holds
+the server's `TurnError` or `None` if the server omitted it. When present,
+`error.codex_error_info` identifies the failure and can include an HTTP status code.
 
 - `retry_on_overload(...)` retries transient overload errors with exponential backoff + jitter.
 - `is_retryable_error(exc)` checks if an exception is transient/overload-like.

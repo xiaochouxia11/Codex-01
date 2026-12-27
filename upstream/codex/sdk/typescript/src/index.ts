@@ -1,3 +1,4 @@
+export { TurnFailedError } from "./events";
 export type {
   ThreadEvent,
   ThreadStartedEvent,
@@ -27,8 +28,20 @@ export type {
   ErrorItem,
 } from "./items";
 
+export { SubagentTracker, type SubagentUpdate } from "./subagentTracker";
+
 export { Thread } from "./thread";
 export type { RunResult, RunStreamedResult, Input, UserInput } from "./thread";
+export type { UserInputHandler, UserInputRequest } from "./userInput";
+
+export { estimateCost } from "./cost";
+export type {
+  CostEstimate,
+  CostEstimateOptions,
+  CostUsage,
+  ModelRates,
+  ThreadUsageSnapshot,
+} from "./cost";
 
 export type { FunctionTool } from "./functionTools";
 export { Codex } from "./codex";
@@ -36,10 +49,18 @@ export { Codex } from "./codex";
 export type { CodexOptions } from "./codexOptions";
 
 export type {
+  StartThreadOptions,
   ThreadOptions,
   ApprovalMode,
   SandboxMode,
   ModelReasoningEffort,
   WebSearchMode,
 } from "./threadOptions";
-export type { CyberAccessProgram, TurnOptions } from "./turnOptions";
+export type { CyberAccessProgram, TurnNotification, TurnOptions } from "./turnOptions";
+
+export type { ToolConfirmationOptions, ToolConfirmationRequest } from "./toolConfirmation";
+
+export { getDisplayText } from "./display";
+export type { DisplayTextTransform } from "./display";
+export { watchLocalFile } from "./watchLocalFile";
+export type { LocalFileEvent, LocalFileWatchOptions } from "./watchLocalFile";
