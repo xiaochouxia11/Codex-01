@@ -1,8 +1,8 @@
 # openai/openai-go 同步记录
 
 - 上游：https://github.com/openai/openai-go
-- 上游提交：f4030bfd287ada9c5c198f46992e99a8b162f75c
-- 上游 tree：eefe50b95ca4e300d9629c4c4fbd14b0d846b947
+- 上游提交：fbb09626fdf79628982a22f1c71f837703b34077
+- 上游 tree：4628bb5c4fed782df784a1ebb5cc68b744fdbc8d
 - 目录：upstream/openai-go/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
