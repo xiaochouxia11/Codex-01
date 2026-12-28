@@ -13,7 +13,9 @@ import {
   ModelBehaviorError,
   Agent,
   run,
+  Runner,
   RunState,
+  RunInputQueue,
   type ModelRequest,
   setTraceProcessors,
   setTracingDisabled,
@@ -22,6 +24,7 @@ import {
   withTrace,
 } from '@openai/agents-core';
 import { HEADERS } from '../src/defaults';
+import { OpenAIProvider } from '../src/openaiProvider';
 import { OpenAIResponsesWSModel } from '../src/openaiResponsesModel';
 import { ResponsesWebSocketConnection } from '../src/responsesWebSocketConnection';
 
@@ -267,6 +270,59 @@ describe('OpenAIResponsesWSModel', () => {
         });
         terminal = 'response.failed';
         await expect(read()).rejects.toThrow('response.failed');
+      } finally {
+        await model.close();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'preserves the last turn when steered during WS setup (stream=%s)',
+    async (stream) => {
+      const inputQueue = new RunInputQueue();
+      const model = new OpenAIResponsesWSModel(createFakeClient(), 'gpt-ws');
+      const agent = new Agent({
+        name: 'Worker',
+        model,
+        modelSettings: {
+          reasoning: { experimental: { persistent: { deadline: '24h' } } },
+        },
+      });
+      TestWebSocket.onCreate = (socket) => {
+        if (TestWebSocket.instances.length === 1)
+          inputQueue.steer('correction');
+        socket.onSend(() =>
+          socket.queueJSON({
+            type: 'response.completed',
+            sequence_number: 0,
+            response: {
+              id: 'resp',
+              status: 'completed',
+              output: [
+                {
+                  type: 'message',
+                  role: 'assistant',
+                  id: 'msg',
+                  status: 'completed',
+                  content: [
+                    { type: 'output_text', text: 'updated', annotations: [] },
+                  ],
+                },
+              ],
+            },
+          }),
+        );
+      };
+      try {
+        const options = { inputQueue, maxTurns: 1 };
+        const result = stream
+          ? await run(agent, 'start', { ...options, stream: true })
+          : await run(agent, 'start', options);
+        if ('completed' in result) await result.completed;
+        expect(result.finalOutput).toBe('updated');
+        const frames = TestWebSocket.instances.flatMap((socket) => socket.sent);
+        expect(frames).toHaveLength(1);
+        expect(frames[0]).toContain('correction');
       } finally {
         await model.close();
       }
@@ -561,6 +617,60 @@ describe('OpenAIResponsesWSModel', () => {
     } finally {
       await model.close();
       vi.useRealTimers();
+    }
+  });
+
+  it('keeps sampling defaults when extra_body repeats Luna on the socket', async () => {
+    const client = createFakeClient();
+    client.baseURL = 'https://api.openai.com/v1';
+    const modelProvider = new OpenAIProvider({
+      openAIClient: client,
+      useResponsesWebSocket: true,
+    });
+    // Capture the serialized frame after the transport applies body overrides.
+    const frames: unknown[] = [];
+    TestWebSocket.onCreate = (socket) =>
+      socket.onSend((raw) => {
+        frames.push(JSON.parse(raw));
+        socket.queueJSON({
+          type: 'response.completed',
+          sequence_number: 0,
+          response: {
+            id: 'resp_luna',
+            output: [
+              {
+                type: 'message',
+                id: 'msg_1',
+                role: 'assistant',
+                status: 'completed',
+                content: [{ type: 'output_text', text: 'hello' }],
+              },
+            ],
+          },
+        });
+      });
+    vi.stubEnv('OPENAI_DEFAULT_MODEL', undefined);
+    try {
+      const runner = new Runner({ modelProvider, tracingDisabled: true });
+      const agent = new Agent({
+        name: 'Worker',
+        modelSettings: {
+          temperature: 0,
+          providerData: { extra_body: { model: 'gpt-6-luna' } },
+        },
+      });
+      await runner.run(agent, 'Hi');
+      expect(frames).toMatchObject([
+        {
+          type: 'response.create',
+          model: 'gpt-6-luna',
+          temperature: 0,
+          reasoning: { effort: 'none' },
+        },
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+      await modelProvider.close();
     }
   });
 
