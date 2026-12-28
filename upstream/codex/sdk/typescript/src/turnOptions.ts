@@ -2,7 +2,17 @@ import type { ServerNotification } from "../../../codex-rs/app-server-protocol/s
 import type { ThreadItem as ServerItem } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/ThreadItem";
 import type { ToolConfirmationOptions } from "./toolConfirmation";
 import type { FunctionTool } from "./functionTools";
+import type { McpElicitationHandler } from "./mcpElicitation";
 import type { UserInputHandler } from "./userInput";
+import type { Input } from "./thread";
+
+/** A handle to one running turn on the connection that started it. */
+export type ActiveTurn = {
+  readonly threadId: string;
+  readonly turnId: string;
+  /** Resolves when App Server accepts the input. Rejects if this turn has ended. */
+  steer(input: Input): Promise<void>;
+};
 
 export type CyberAccessProgram = "standard" | "daybreak_blue" | "daybreak_red";
 
@@ -70,6 +80,8 @@ export function cloneTurnNotification(message: TurnNotification): TurnNotificati
 }
 
 export type TurnOptions = {
+  /** Receives a fresh handle when the turn or an automatic goal continuation starts. */
+  onTurnStarted?: (turn: ActiveTurn) => void;
   /**
    * Receive typed App Server notifications for this turn in order. These can
    * include sensitive command and hook output, file contents and tool arguments.
@@ -85,12 +97,19 @@ export type TurnOptions = {
   /** JSON schema describing the expected agent output. */
   outputSchema?: unknown;
   /**
+   * Send the prompt and each correction in array order, keeping text entries separate.
+   * By default, images come first and text entries are joined with a blank line.
+   */
+  preserveInputOrder?: boolean;
+  /**
    * Experimental host functions for this turn. The first turn defines the thread's
    * tool schemas. Pass callbacks again on each turn that may run them.
    */
   tools?: readonly FunctionTool[];
   /** Experimental. Answer agent questions during this run, including on resumed threads. */
   onUserInput?: UserInputHandler;
+  /** Answer standard MCP forms and URL prompts for this turn. Omit to cancel them. */
+  onMcpElicitation?: McpElicitationHandler;
   /**
    * Experimental Linux-only confirmation for a new read-only thread with a trusted PreToolUse hook.
    * Incompatible with tools and isolatedDynamicTools.
@@ -98,4 +117,13 @@ export type TurnOptions = {
   toolConfirmation?: ToolConfirmationOptions;
   /** AbortSignal to cancel the turn. */
   signal?: AbortSignal;
+};
+
+/** Options for validating the final JSON response of a buffered turn. */
+export type StructuredRunOptions<T> = TurnOptions & {
+  outputSchema: object;
+  /** Validate the decoded JSON and return the typed value. Throw or reject on invalid input. */
+  parseOutput: (value: unknown) => T | Promise<T>;
+  /** Optionally return replacement JSON once. The SDK validates it without rerunning the turn. */
+  repairOutput?: (finalResponse: string, error: unknown) => string | Promise<string>;
 };

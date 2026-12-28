@@ -11,7 +11,7 @@ import type { TurnStartParams } from "../../../codex-rs/app-server-protocol/sche
 import type { CodexConfigObject } from "./codexOptions";
 import { envKey } from "./env";
 import type { Input } from "./thread";
-import type { StartThreadOptions, ThreadOptions } from "./threadOptions";
+import type { StartThreadOptions, ThreadInstructions, ThreadOptions } from "./threadOptions";
 import type { TurnOptions } from "./turnOptions";
 
 const cyberPrograms = {
@@ -38,6 +38,7 @@ export async function appServerOptions(
   turn: TurnOptions,
   env?: NodeJS.ProcessEnv,
   isolation?: StartThreadOptions["isolatedDynamicTools"],
+  instructions?: ThreadInstructions,
 ) {
   const { outputSchema, cyberAccessProgram, onNotification } = turn;
   let schema: TurnStartParams["outputSchema"];
@@ -52,19 +53,7 @@ export async function appServerOptions(
 
   // Capture the caller and prompt before filesystem checks yield to other runs.
   const serverCwd = process.cwd();
-  // As in exec, images precede one message containing all text segments.
-  const items: TurnStartParams["input"] = [];
-  const parts: string[] = [];
-  if (typeof input === "string") {
-    parts.push(input);
-  } else {
-    for (const item of input) {
-      if (item.type === "text") parts.push(item.text);
-      else if (isolation) throw new Error("isolatedDynamicTools requires text input");
-      else if (item.type === "local_image") items.push({ type: "localImage", path: item.path });
-      else throw new Error("Unsupported input type");
-    }
-  }
+  const items = appServerInput(input, turn.preserveInputOrder, isolation);
 
   // exec validates the supplied path, then resolves ".." before following symlinks.
   // Keep the logical directory for relative --add-dir paths even when cwd is a link.
@@ -139,7 +128,11 @@ export async function appServerOptions(
   }
   if (thread.approvalPolicy) config.approval_policy = thread.approvalPolicy;
 
-  const common: Pick<ThreadStartParams, "model" | "sandbox"> = {};
+  // When a later turn needs a fresh server, reapply this handle's startup instructions
+  // on thread/resume so client configuration cannot override them.
+  const common: Pick<ThreadStartParams, "model" | "sandbox" | keyof ThreadInstructions> = {
+    ...instructions,
+  };
   if (thread.model) common.model = thread.model;
   if (sandboxMode) common.sandbox = sandboxMode;
   const startParams: ThreadStartParams & { isolatedDynamicTools?: true; environments?: [] } = {
@@ -196,11 +189,7 @@ export async function appServerOptions(
     }
   }
 
-  // exec decodes the complete stdin prompt and strips one leading UTF-8 BOM.
-  const text = toUSVString(parts.join("\n\n")).replace(/^\uFEFF/, "");
-  // Match Rust's str::trim. NEXT LINE is whitespace and a second BOM is content.
-  if (/\P{White_Space}/u.test(text)) items.push({ type: "text", text, text_elements: [] });
-  else if (!items.length) throw new Error("No prompt provided via stdin.");
+  if (!items.length) throw new Error("No prompt provided via stdin.");
 
   const directories = additionalDirectories?.map((dir) => {
     if (dir !== "~" && !dir.startsWith("~/") && !dir.startsWith(`~${path.sep}`)) {
@@ -263,9 +252,49 @@ export async function appServerOptions(
     modelReasoningEffort,
     onNotification,
     turnParams,
+    steerInput(input: Input) {
+      const items = appServerInput(input, turn.preserveInputOrder, isolation);
+      if (!items.length) throw new Error("No prompt provided via stdin.");
+      return items;
+    },
     preserveTrust,
     directories,
   };
+}
+
+function appServerInput(
+  input: Input,
+  preserveInputOrder = false,
+  isolation?: StartThreadOptions["isolatedDynamicTools"],
+): TurnStartParams["input"] {
+  const items: TurnStartParams["input"] = [];
+  const parts: string[] = [];
+  function addText(value: string) {
+    // Like exec's stdin decoder, strip one BOM at the start of the whole prompt.
+    let text = toUSVString(value);
+    if (!parts.length) text = text.replace(/^\uFEFF/, "");
+    parts.push(text);
+    if (preserveInputOrder) items.push({ type: "text", text, text_elements: [] });
+  }
+
+  if (typeof input === "string") {
+    addText(input);
+  } else {
+    for (const item of input) {
+      if (item.type === "text") addText(item.text);
+      else if (isolation) throw new Error("isolatedDynamicTools requires text input");
+      else if (item.type === "local_image") items.push({ type: "localImage", path: item.path });
+      else throw new Error("Unsupported input type");
+    }
+  }
+
+  // Match Rust's str::trim. NEXT LINE is whitespace and a second BOM is content.
+  const hasText = parts.some((text) => /\P{White_Space}/u.test(text));
+  if (!hasText && !items.some((item) => item.type === "localImage")) return [];
+  if (!preserveInputOrder && hasText) {
+    items.push({ type: "text", text: parts.join("\n\n"), text_elements: [] });
+  }
+  return items;
 }
 
 function trustKey(dir: string) {

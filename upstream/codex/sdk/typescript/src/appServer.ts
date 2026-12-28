@@ -1,33 +1,40 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { access, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { isDeepStrictEqual, promisify, types } from "node:util";
+import { isDeepStrictEqual, types } from "node:util";
 
+import type { ClientRequest } from "../../../codex-rs/app-server-protocol/schema/typescript/ClientRequest";
 import type { InitializeResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/InitializeResponse";
 import type { ServerNotification } from "../../../codex-rs/app-server-protocol/schema/typescript/ServerNotification";
 import type { ServerRequest } from "../../../codex-rs/app-server-protocol/schema/typescript/ServerRequest";
 import type { ConfigReadResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/ConfigReadResponse";
+import type { HooksListParams } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/HooksListParams";
+import type { HooksListResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/HooksListResponse";
 import type { ThreadReadResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/ThreadReadResponse";
 import type { ThreadStartResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/ThreadStartResponse";
+import type { TurnSteerParams } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/TurnSteerParams";
+import type { TurnSteerResponse } from "../../../codex-rs/app-server-protocol/schema/typescript/v2/TurnSteerResponse";
 import {
   appServerApiKey,
   authenticateAppServer,
   checkCredentialStore,
   configuredProvider,
   isObject,
+  pluginCwdArgs,
   providerKeyConfig,
   providerOverrides,
   requireEphemeralStore,
   needsEnvironmentLogin,
   providerNeedsEnvironmentKey,
+  providerUsesAccountAuth,
   workspaceLoginError,
 } from "./appServerAuth";
 import { AppServerCells } from "./appServerCells";
 import {
   AppServerConnection,
+  isSteerId,
   type AppServerSession,
   type Message,
   type ThreadResponse,
@@ -36,23 +43,30 @@ import { AppServerEvents } from "./appServerEvents";
 import { AppServerGoals } from "./appServerGoals";
 import { appServerOptions, resumeOverrides, sessionFlags } from "./appServerOptions";
 import { canonicalThreadId, resolveThreadId } from "./appServerResume";
-import { abortError, appServerOverrides, type CodexCli } from "./cli";
+import { abortError, appServerOverrides, type CodexCli, readCliOutput } from "./cli";
 import { envKey } from "./env";
 import { type ThreadEvent, TurnFailedError } from "./events";
 import type { TurnTools } from "./functionTools";
+import { answerElicitation, cancelElicitation, parseElicitation } from "./mcpElicitation";
+import { checkPreToolUseHook } from "./preToolUse";
 import type { Input } from "./thread";
-import type { StartThreadOptions, ThreadOptions } from "./threadOptions";
+import type { StartThreadOptions, ThreadInstructions, ThreadOptions } from "./threadOptions";
 import { ToolConfirmation } from "./toolConfirmation";
 import {
   cloneTurnNotification,
   isTurnNotification,
+  type ActiveTurn,
   type ServerTurnNotification,
   type TurnOptions,
 } from "./turnOptions";
-import { answerUserInput, type UserInputHandler } from "./userInput";
+import { answerUserInput } from "./userInput";
 
 // Replaced by the npm release build. Source checkouts have no published version.
 declare const __CODEX_SDK_VERSION__: string;
+export const appServerClientInfo = () => ({
+  name: "codex_sdk_ts",
+  version: typeof __CODEX_SDK_VERSION__ === "string" ? __CODEX_SDK_VERSION__ : "0.0.0",
+});
 const invalidConfig = "Invalid configuration. Check config.toml and CLI overrides.";
 
 // Only path settings can change spelling. Compare instructions and other strings literally.
@@ -96,11 +110,13 @@ async function sameProjectConfig(logical: ConfigReadResponse, physical: ConfigRe
     if ((await realpath(folder)) !== (await realpath(target.folder))) return false;
     if (isDeepStrictEqual(config, target.config)) continue;
 
-    // A link above the project can also name shared files beside it. Extend
-    // the prefix only while both paths still point to the same parent.
+    // Nested links can rename each directory separately. Match the deepest
+    // verified prefix first and stop where the parents diverge.
+    const prefixes = new Map<string, string>();
     let root = path.dirname(folder);
     let resolved = await realpath(root);
-    while (root !== resolved && path.basename(root) === path.basename(resolved)) {
+    while (root !== resolved) {
+      prefixes.set(root, resolved);
       const parent = path.dirname(root);
       if (parent === root || (await realpath(parent)) !== path.dirname(resolved)) break;
       root = parent;
@@ -119,10 +135,12 @@ async function sameProjectConfig(logical: ConfigReadResponse, physical: ConfigRe
       }
       if (!projectPathSettings.has(field)) return value;
       if (typeof value !== "string" || path.normalize(value) !== value) return value;
-      if (value === root) return resolved;
-      return value.startsWith(root + path.sep)
-        ? path.join(resolved, value.slice(root.length))
-        : value;
+      for (const [prefix, target] of prefixes) {
+        if (value === prefix) return target;
+        if (value.startsWith(prefix + path.sep))
+          return path.join(target, value.slice(prefix.length));
+      }
+      return value;
     };
     if (!isDeepStrictEqual(normalize(config), normalize(target.config))) return false;
   }
@@ -130,7 +148,7 @@ async function sameProjectConfig(logical: ConfigReadResponse, physical: ConfigRe
 }
 
 // serde_json drops a whole line without replying on invalid Unicode or excessive nesting.
-function serializeRequest(message: unknown) {
+export function serializeRequest(message: unknown) {
   const depths = new WeakMap<object, number>();
   const unpaired = /[\uD800-\uDFFF]/u;
   return JSON.stringify(message, function (this: object, key: string, value: unknown) {
@@ -170,6 +188,140 @@ function startupHint(stderr: string): string | undefined {
   return undefined;
 }
 
+function appServerRequests(
+  connection: AppServerConnection,
+  finished: () => boolean,
+  fail: (error: unknown) => void,
+) {
+  // Startup requests are sequential. The server can interleave its own requests at any time.
+  let pending:
+    | { id: string; resolve: (value: unknown) => void; reject: (err: Error) => void }
+    | undefined;
+
+  function encode(message: unknown) {
+    try {
+      return serializeRequest(message) + "\n";
+    } catch (error) {
+      // Keep outgoing serialization errors distinct from malformed incoming messages.
+      fail(error);
+    }
+  }
+
+  function send(message: unknown) {
+    if (finished()) return;
+    const line = encode(message);
+    if (line) connection.child.stdin.write(line);
+  }
+
+  function request(id: string, params: unknown): Promise<unknown> {
+    return new Promise((resolve, reject) => {
+      if (finished()) throw new Error("App Server closed during initialization");
+      pending = { id, resolve, reject };
+      send({ method: id, id, params });
+    });
+  }
+
+  function resolve(message: Extract<Message, { result: unknown }>) {
+    if (!pending || message.id !== pending.id) return false;
+    pending.resolve(message.result);
+    pending = undefined;
+    return true;
+  }
+
+  function reject(error?: Error) {
+    // Use the local request ID. Server diagnostics can include sensitive config.
+    pending?.reject(error ?? new Error(`App Server request failed: ${pending.id}`));
+    pending = undefined;
+  }
+
+  async function initialize() {
+    const result = (await request("initialize", {
+      clientInfo: appServerClientInfo(),
+      capabilities: { experimentalApi: true },
+    })) as InitializeResponse;
+    connection.stderr = "";
+    send({ method: "initialized" });
+    return result;
+  }
+
+  return { encode, send, request, initialize, resolve, reject };
+}
+
+function isInvalidConfigWarning(message: ServerNotification) {
+  return (
+    message.method === "configWarning" &&
+    message.params.summary === "Invalid configuration; using defaults."
+  );
+}
+
+export function launchError(error: unknown) {
+  // Spawn errors can include credentials from the command line.
+  const reason = (error as NodeJS.ErrnoException)?.code;
+  const failure = new Error(`Failed to start App Server${reason ? ` (${reason})` : ""}`);
+  return reason ? Object.assign(failure, { code: reason }) : failure;
+}
+
+/** Issue one saved-thread request without starting a turn or taking over a live writer. */
+export async function appServerRequest<T>(
+  cli: CodexCli,
+  method: ClientRequest["method"],
+  params: { threadId: string },
+): Promise<T> {
+  // Local storage operations need no provider login. Only an explicit key
+  // should override the saved account, just as on the first launch for a turn.
+  const apiKey = cli.options.apiKey ? appServerApiKey(cli.options) : undefined;
+  let connection: AppServerConnection;
+  try {
+    const launch = cli.prepareAppServer(process.cwd(), {});
+    connection = new AppServerConnection(cli.startAppServer(launch, apiKey), "");
+  } catch (error) {
+    throw launchError(error);
+  }
+
+  const { send, request, initialize, resolve, reject } = appServerRequests(
+    connection,
+    () => !connection.open,
+    fail,
+  );
+  let initialized = false;
+  function fail(error: unknown) {
+    reject(initialized ? undefined : launchError(error));
+    void connection.close();
+  }
+
+  try {
+    let configError: Error | undefined;
+    connection.attach((message) => {
+      if ("error" in message) {
+        reject(configError);
+      } else if ("result" in message) {
+        resolve(message);
+      } else if ("id" in message) {
+        send({ id: message.id, error: { code: -32601, message: "Unsupported request" } });
+      } else if (isInvalidConfigWarning(message)) {
+        configError = new Error(invalidConfig);
+      }
+    }, fail);
+    await initialize();
+    initialized = true;
+    // Startup warnings follow the initialize reply. Wait for them before login
+    // or changing a saved thread with fallback storage settings.
+    const settings = (await request("config/read", {
+      includeLayers: false,
+      excludeOrigins: true,
+    })) as ConfigReadResponse;
+    if (configError) throw configError;
+    if (apiKey) await authenticateAppServer(apiKey, request, settings);
+    await cli.closingWriters.get(params.threadId);
+    if (cli.idleServers.has(params.threadId)) {
+      throw new Error("Call close() on the last thread handle before changing its archive state.");
+    }
+    return (await request(method, params)) as T;
+  } finally {
+    await connection.close();
+  }
+}
+
 /** A command and its unread output belong to the server that started it. */
 export async function* runAppServerTurn(
   cli: CodexCli,
@@ -181,6 +333,7 @@ export async function* runAppServerTurn(
   tools: TurnTools,
   isolation?: StartThreadOptions["isolatedDynamicTools"],
   streamClosed?: AbortSignal,
+  instructions?: ThreadInstructions,
 ): AsyncGenerator<ThreadEvent> {
   const { signal, toolConfirmation, onUserInput } = turn;
   if (signal?.aborted) throw abortError(signal);
@@ -197,8 +350,28 @@ export async function* runAppServerTurn(
   if (onUserInput !== undefined && typeof onUserInput !== "function") {
     throw new TypeError("onUserInput must be a function");
   }
+  const requiredHook = cli.options.requiredPreToolUseHook;
+  if (toolConfirmation !== undefined && requiredHook) {
+    throw new Error(
+      "Cannot use requiredPreToolUseHook with toolConfirmation. Tool confirmation requires its own hook exclusively.",
+    );
+  }
+  if (isolation && requiredHook) {
+    throw new Error(
+      "Cannot use requiredPreToolUseHook with isolatedDynamicTools. Isolated jobs only load managed hooks.",
+    );
+  }
+  // Inspection must not look up a saved thread or claim an idle server.
+  if (requiredHook && !requiredHook.pin) requestedThread = null;
   const generation = session.generation;
-  const options = await appServerOptions(input, thread, turn, cli.options.env, isolation);
+  const options = await appServerOptions(
+    input,
+    thread,
+    turn,
+    cli.options.env,
+    isolation,
+    instructions,
+  );
   const launch = cli.prepareAppServer(options.cwd, options.config, options.serverCwd);
   const explicitKey = cli.options.apiKey;
   const apiKey = appServerApiKey({ apiKey: explicitKey, env: launch.env });
@@ -228,6 +401,7 @@ export async function* runAppServerTurn(
     options,
     launch,
     connect,
+    requiredHook,
     streamClosed,
   };
   const idle = session.find(
@@ -245,21 +419,32 @@ export async function* runAppServerTurn(
   }
 
   // Verify each child from its first message, including lookups and login restarts.
-  function connect(input: typeof launch, key?: string, source?: "environment") {
+  function connect(
+    input: typeof launch,
+    key?: string,
+    source?: "environment",
+    pluginArgs?: string[],
+  ) {
     const confirmation =
       toolConfirmation === undefined
         ? undefined
         : new ToolConfirmation(toolConfirmation, options.cwd);
-    const child = cli.startAppServer(input, key, source, confirmation?.checkEnvironment);
+    const child = cli.startAppServer(
+      input,
+      key,
+      source,
+      confirmation?.checkEnvironment,
+      pluginArgs,
+    );
     return new AppServerConnection(child, settings, confirmation);
   }
 
   let restart: Restart | undefined;
-  // Before sending a prompt we can restore shared projects, check the saved
-  // provider's login, then start a server with the environment key.
+  // Restore shared projects before checking the saved provider's login or pinning plugin paths.
   for (;;) {
     if (signal?.aborted) throw abortError(signal);
     const useEnvironment = restart && "deferLogin" in restart;
+    const pluginArgs = restart && "pluginArgs" in restart ? restart.pluginArgs : undefined;
     const key = explicitKey || useEnvironment ? apiKey : undefined;
     const provider = restart && "checkProvider" in restart ? restart.checkProvider : undefined;
     const effectiveLaunch = {
@@ -268,10 +453,10 @@ export async function* runAppServerTurn(
     };
     const next: Restart | AppServerConnection | undefined = yield* runConnection(
       context,
-      connect(effectiveLaunch, key, useEnvironment ? "environment" : undefined),
+      connect(effectiveLaunch, key, useEnvironment ? "environment" : undefined, pluginArgs),
       {
         apiKey: key,
-        checkEnvironment: !useEnvironment && apiKey ? launch.env : undefined,
+        checkEnvironment: !useEnvironment && !pluginArgs && apiKey ? launch.env : undefined,
         restart,
       },
     );
@@ -355,17 +540,17 @@ async function bundledCatalog(
   const cached = bundled.get(cli);
   if (cached?.settings === settings) return cached.modes;
   try {
-    const task = promisify(execFile)(executable, ["debug", "models", "--bundled"], {
+    const catalogEnv: Record<string, string> = { CODEX_HOME: codexHome };
+    const searchPath = env[envKey(env, "PATH")];
+    if (searchPath !== undefined) catalogEnv.PATH = searchPath;
+    const stdout = await readCliOutput(executable, ["debug", "models", "--bundled"], {
       cwd,
-      env: { CODEX_HOME: codexHome, PATH: env[envKey(env, "PATH")] },
-      windowsHide: true,
+      env: catalogEnv,
       signal,
       timeout: 2000,
-      killSignal: "SIGKILL",
       maxBuffer: 8 * 1024 * 1024,
     });
-    task.child.stdin?.end();
-    const modes = catalogModes(JSON.parse((await task).stdout));
+    const modes = catalogModes(JSON.parse(stdout));
     bundled.set(cli, { settings, modes });
     return modes;
   } catch {
@@ -385,12 +570,14 @@ type TurnContext = {
   turn: TurnOptions;
   tools: TurnTools;
   options: Awaited<ReturnType<typeof appServerOptions>>;
+  requiredHook: CodexCli["options"]["requiredPreToolUseHook"];
 };
 
 type Restart = { resumeId: string | null; directory: string } & (
   | { sharedProjects: string[] }
   | { checkProvider: string }
-  | { deferLogin: boolean }
+  | { deferLogin: boolean; pluginArgs?: string[] }
+  | { pluginArgs: string[] }
 );
 
 async function* runConnection(
@@ -418,9 +605,15 @@ async function* runConnection(
     tools,
     options,
     launch,
+    requiredHook,
     streamClosed,
   } = context;
-  const { signal, onUserInput } = turn;
+  const { signal, onTurnStarted, onUserInput, onMcpElicitation } = turn;
+  // Closing the stream or losing the turn server must also stop its lookups.
+  const lookupController =
+    streamClosed || options.linkedCheckout ? new AbortController() : undefined;
+  const lookupSignal = lookupController?.signal ?? signal;
+  let lookupClosed: Promise<void> | undefined;
   const { cwd, startParams, resumeParams, turnParams, onNotification } = options;
   let retry: Restart | AppServerConnection | undefined;
   const { child, lines, closed, confirmation } = connection;
@@ -437,22 +630,23 @@ async function* runConnection(
     },
   });
   function enqueue(event: ThreadEvent | ServerTurnNotification) {
-    if (!events.push(event) && !goals?.waiting) lines.pause();
+    // A reader or notification handler may itself be awaiting a steering reply.
+    if (!events.push(event) && !goals?.waiting && !pendingSteers.size) lines.pause();
   }
   const startupWarnings: ThreadEvent[] = [];
   let brokenRules: string | undefined;
   const rulesError = "Error loading rules. Fix the custom command rules before running a turn.";
   const adapter = new AppServerEvents();
-  const cells = new AppServerCells(
-    connection.cells,
-    tools.definitions.map((tool) => tool.name),
-  );
+  const cells = new AppServerCells(connection.cells, tools.keys());
   const callbacks = new Map<string, { turnId: string; controller: AbortController }>();
   type ToolCall = Extract<ServerRequest, { method: "item/tool/call" }>;
   const beforeWait: ToolCall[] = [];
-  type InputRequest = Extract<ServerRequest, { method: "item/tool/requestUserInput" }>;
+  type Prompt = Extract<
+    ServerRequest,
+    { method: "item/tool/requestUserInput" | "mcpServer/elicitation/request" }
+  >;
   const pendingRequests = new Map<ServerRequest["id"], AbortController>();
-  const beforeTurnReply: (ServerNotification | ToolCall | InputRequest)[] = [];
+  const beforeTurnReply: (ServerNotification | ToolCall | Prompt)[] = [];
   let threadId: string | null = null;
   let writableRoots: string[] | undefined;
   let turnId: string | undefined;
@@ -473,32 +667,62 @@ async function* runConnection(
   let registrationTimeout: NodeJS.Timeout | undefined;
   let finalEvent: ThreadEvent | ServerTurnNotification | undefined;
   let interruption: Promise<void> | undefined;
-  // Startup requests are sequential. The server can interleave its own requests at any time.
-  let pending:
-    | { id: string; resolve: (value: unknown) => void; reject: (err: Error) => void }
-    | undefined;
+  const { encode, send, request, initialize, resolve, reject } = appServerRequests(
+    connection,
+    () => finished,
+    fail,
+  );
 
-  function encode(message: unknown) {
-    try {
-      return serializeRequest(message) + "\n";
-    } catch (error) {
-      // Keep outgoing serialization errors distinct from malformed incoming messages.
-      fail(error);
+  let activeTurn: ActiveTurn | undefined;
+  const pendingSteers = new Map<
+    string,
+    { resolve: (value: TurnSteerResponse) => void; reject: (err: Error) => void }
+  >();
+
+  function activate(threadId: string, turnId: string) {
+    if (!onTurnStarted || activeTurn) return;
+    function checkActive() {
+      if (activeTurn !== handle || signal?.aborted || streamClosed?.aborted)
+        throw new Error("Turn is no longer active");
     }
+    const handle: ActiveTurn = {
+      threadId,
+      turnId,
+      async steer(input) {
+        // Abort listeners can run before the SDK, and input accessors can cancel the turn.
+        checkActive();
+        const params: TurnSteerParams = {
+          threadId,
+          expectedTurnId: turnId,
+          input: options.steerInput(input),
+        };
+        const id = `turn/steer/${connection.nextSteerId++}`;
+        // A malformed correction must not end the turn.
+        const line = serializeRequest({ method: "turn/steer", id, params }) + "\n";
+        checkActive();
+        const result = await new Promise<TurnSteerResponse>((resolve, reject) => {
+          pendingSteers.set(id, { resolve, reject });
+          child.stdin.write(line);
+          lines.resume();
+        });
+        if (result?.turnId !== turnId) throw new Error("turn/steer returned an unexpected turn ID");
+      },
+    };
+    activeTurn = handle;
+    // Report every accepted start, even if the same batch also ends the turn.
+    void Promise.resolve()
+      .then(() => onTurnStarted(handle))
+      .catch((error) => {
+        if (activeTurn === handle)
+          finish(error instanceof Error ? error : new Error("Turn start handler failed"), true);
+      });
   }
 
-  function send(message: unknown) {
-    if (finished) return;
-    const line = encode(message);
-    if (line) child.stdin.write(line);
-  }
-
-  function request(id: string, params: unknown): Promise<unknown> {
-    return new Promise((resolve, reject) => {
-      if (finished) throw new Error("App Server closed during initialization");
-      pending = { id, resolve, reject };
-      send({ method: id, id, params });
-    });
+  function endTurn(error?: Error) {
+    activeTurn = undefined;
+    for (const rpc of pendingSteers.values())
+      rpc.reject(error ?? new Error("Turn is no longer active"));
+    pendingSteers.clear();
   }
 
   function finishCancellation() {
@@ -548,6 +772,8 @@ async function* runConnection(
     clearTimeout(registrationTimeout);
     signal?.removeEventListener("abort", cancel);
     streamClosed?.removeEventListener("abort", cancel);
+    // Revoking confirmation can synchronously invoke the caller's abort listeners.
+    endTurn(error);
     confirmation?.stop();
     if (interrupt && started && !goals?.waiting && child.stdin.writable) {
       // An interrupt can be sent after this consumer has stopped reading.
@@ -559,10 +785,14 @@ async function* runConnection(
         });
         if (line) child.stdin.write(line);
       };
-      // A slow reader can leave a stateful tool call queued behind other events.
+      // A steer can resume a paused reader before buffered tool calls reach the handler.
       if (
         !confirmation &&
-        (retain || commands.size || lines.isPaused() || beforeTurnReply.length)
+        (retain ||
+          commands.size ||
+          lines.isPaused() ||
+          lines.readableLength > 0 ||
+          beforeTurnReply.length)
       ) {
         interruption = connection
           .waitForInterrupt(
@@ -582,8 +812,9 @@ async function* runConnection(
     }
     cancelCallbacks();
     finished = true;
+    lookupController?.abort();
     goals?.close();
-    pending?.reject(error ?? new Error("App Server closed"));
+    reject(error ?? new Error("App Server closed"));
     // Destroying a Readable drops unread items. Only the caller can discard
     // accepted events. Server errors follow the last event in the queue.
     if (interrupt && error) events.destroy(error);
@@ -597,7 +828,13 @@ async function* runConnection(
 
   function fail(error: unknown) {
     if (registrationTimeout) return finishCancellation();
-    finish(error instanceof Error ? error : new Error("App Server failed"));
+    // A launcher's native spawn errors can come from a different JavaScript realm.
+    finish(types.isNativeError(error) ? error : new Error("App Server failed"));
+  }
+
+  async function checkHook(params: HooksListParams) {
+    const result = (await request("hooks/list", params)) as HooksListResponse;
+    checkPreToolUseHook(requiredHook!, result);
   }
 
   function rejectRegistration(error?: Error) {
@@ -632,21 +869,13 @@ async function* runConnection(
       threadId,
       excludeTurns: true,
       // Even an empty list lets us tell whether a retained server requires later claims.
-      dynamicToolRegistrations: tools.definitions.map(({ name }) => ({ name })),
+      dynamicToolRegistrations: tools.registrations,
     };
   }
 
   async function start() {
-    const { codexHome, userAgent } = (await request("initialize", {
-      clientInfo: {
-        name: "codex_sdk_ts",
-        version: typeof __CODEX_SDK_VERSION__ === "string" ? __CODEX_SDK_VERSION__ : "0.0.0",
-      },
-      capabilities: { experimentalApi: true },
-    })) as InitializeResponse;
+    const { codexHome, userAgent } = await initialize();
     initialized = true;
-    connection.stderr = "";
-    send({ method: "initialized" });
     if (confirmation) await confirmation.isolate(request);
     if (lookup) {
       if (!codexHome || codexHome !== lookup.codexHome) throw new Error(invalidConfig);
@@ -741,11 +970,13 @@ async function* runConnection(
           const startup = sessionFlags((await readConfig(launch.cwd)).layers);
           flags = { ...flags, sqlite_home: startup?.sqlite_home, log_dir: startup?.log_dir };
         }
-        const lookup = await cli.worktreeLookup(launch, flags, signal);
+        const lookup = await cli.worktreeLookup(launch, flags, lookupSignal);
         if (signal?.aborted) throw abortError(signal);
         if (finished || streamClosed?.aborted) return;
         worktree = new Map();
-        await runConnection(context, context.connect(lookup, apiKey), {
+        const reader = context.connect(lookup, apiKey);
+        lookupClosed = reader.closed;
+        await runConnection({ ...context, streamClosed: lookupSignal }, reader, {
           lookup: { codexHome, configs: worktree },
         }).next();
         if (finished) return;
@@ -788,7 +1019,8 @@ async function* runConnection(
           writableRoots = resolved.writableRoots;
         } else if (resolved.writableRoots) {
           // Correct a symlink-relative root before the server grants the physical sibling.
-          startParams.config = { "sandbox_workspace_write.writable_roots": resolved.writableRoots };
+          (startParams.config ??= {})["sandbox_workspace_write.writable_roots"] =
+            resolved.writableRoots;
         }
       }
       // Saving the link on turn/start would restart local stdio servers under that link.
@@ -817,6 +1049,12 @@ async function* runConnection(
           ? (sessionFlags(settings.layers)?.projects ?? {})
           : {};
       }
+      // Plugin servers take their launch cwd from the process, not thread/start.
+      // Pin only the transport so turn/start can save the link for a fresh resume.
+      const pluginArgs =
+        (!restart || "sharedProjects" in restart) && !resumeId && linkedDirectory && !confirmation
+          ? await pluginCwdArgs(physical.config, codexHome, cwd)
+          : undefined;
       if (checkTrust) await options.preserveTrust(physical);
       if (checkEnvironment) {
         // App Server rejects provider changes on resume. Avoid sending the key
@@ -839,14 +1077,10 @@ async function* runConnection(
             options.serverCwd,
             {
               codexHome,
-              read: cli.mcpServerLookup(launch, apiKey, directory, signal),
+              read: cli.mcpServerLookup(launch, apiKey, directory, lookupSignal),
             },
           );
-        } else if (
-          provider?.requires_openai_auth !== false &&
-          typeof provider?.env_key !== "string" &&
-          typeof provider?.experimental_bearer_token !== "string"
-        ) {
+        } else if (providerUsesAccountAuth(provider)) {
           needsKey = await needsEnvironmentLogin(request, codexHome, cwd, directory, worktree);
           if (
             !needsKey &&
@@ -873,7 +1107,7 @@ async function* runConnection(
             resumeId !== null &&
             !logicalCwd &&
             checkCredentialStore(settings, "sessionFlags") === undefined;
-          retry = { resumeId, directory, deferLogin };
+          retry = { resumeId, directory, deferLogin, pluginArgs };
           finish();
           return;
         }
@@ -882,6 +1116,12 @@ async function* runConnection(
           const params = resumeId ? overrides : startParams;
           (params.config ??= {}).model_providers = providers;
         }
+      }
+      // Pinning a plugin alone must not expose a login key to the child.
+      if (pluginArgs?.length) {
+        retry = { resumeId, directory, pluginArgs };
+        finish();
+        return;
       }
       if (apiKey && !deferredKey) await authenticateAppServer(apiKey, request, current);
       // Default mode can only be configured at startup or on a fresh resume.
@@ -897,6 +1137,11 @@ async function* runConnection(
           ...(await confirmation.prepare(request, physical)),
         };
       }
+    }
+    // Inspection must never create or resume a thread, even for a trusted hook.
+    if (requiredHook && !requiredHook.pin) {
+      await checkHook({ cwds: [cwd] });
+      return;
     }
     if (resumeId !== null) {
       connection.cells.resumedTurns = new Map();
@@ -925,7 +1170,7 @@ async function* runConnection(
         if (!result.activePermissionProfile && writableRoots?.length) {
           writableRoots = resumeOverrides(restored, thread.sandboxMode).writableRoots;
         }
-        startTurn(result);
+        await startTurn(result);
       } else {
         send({ id: "thread/resume", method: "thread/resume", params });
       }
@@ -970,42 +1215,17 @@ async function* runConnection(
     }
   }
 
-  // Keep normal startup synchronous. The next line in the same stdout chunk
-  // can already contain a notification belonging to the new thread.
-  function startTurn(result: ThreadResponse) {
-    // Older servers can ignore experimental fields. Never send the prompt without confirmation.
-    if (
-      startParams.isolatedDynamicTools &&
-      (result.isolatedDynamicTools !== true ||
-        result.thread.ephemeral !== true ||
-        !Array.isArray(result.thread.environments) ||
-        result.thread.environments.length !== 0 ||
-        !Array.isArray(result.instructionSources) ||
-        result.instructionSources.length !== 0)
-    ) {
-      throw new Error(
-        "App Server did not confirm isolatedDynamicTools. Check your Codex CLI version.",
-      );
-    }
-    if (brokenRules || (result.model && (catalogHome || catalogFile))) {
-      void checkTurnSettings(result)
-        .then(() => sendTurn(result))
-        .catch(fail);
-    } else {
-      sendTurn(result);
-    }
-  }
-
   async function checkTurnSettings({ cwd, model }: ThreadResponse) {
     if (brokenRules) await checkRuleSource(brokenRules, cwd);
     if (!model || finished) return;
     if (catalogFile) {
       // An explicit model mode takes precedence over both feature flags.
-      resumedCodeMode = codeMode(await fileCatalog(catalogFile, signal), model) ?? resumedCodeMode;
+      resumedCodeMode =
+        codeMode(await fileCatalog(catalogFile, lookupSignal), model) ?? resumedCodeMode;
     } else if (catalogHome) {
       const remote = await fileCatalog(
         path.join(catalogHome, "models_cache.json"),
-        signal,
+        lookupSignal,
         startedAt,
         remoteCatalog,
       );
@@ -1017,7 +1237,13 @@ async function* runConnection(
         resumedCodeMode = true;
         return;
       }
-      const bundled = await bundledCatalog(cli, connection.settings, launch, catalogHome, signal);
+      const bundled = await bundledCatalog(
+        cli,
+        connection.settings,
+        launch,
+        catalogHome,
+        lookupSignal,
+      );
       resumedCodeMode = !bundled || codeMode(bundled, model) === true;
     }
   }
@@ -1037,25 +1263,51 @@ async function* runConnection(
     };
   }
 
-  function sendTurn(result: ThreadResponse) {
+  // Keep normal startup synchronous. The next line in the same stdout chunk
+  // can already contain a notification belonging to the new thread.
+  async function startTurn(result: ThreadResponse) {
+    // Older servers can ignore experimental fields. Never send the prompt without confirmation.
+    if (
+      startParams.isolatedDynamicTools &&
+      (result.isolatedDynamicTools !== true ||
+        result.thread.ephemeral !== true ||
+        !Array.isArray(result.thread.environments) ||
+        result.thread.environments.length !== 0 ||
+        !Array.isArray(result.instructionSources) ||
+        result.instructionSources.length !== 0)
+    ) {
+      throw new Error(
+        "App Server did not confirm isolatedDynamicTools. Check your Codex CLI version.",
+      );
+    }
     threadId = result.thread.id;
-    if (!threadId) throw new Error("Missing App Server thread ID");
+    if (typeof threadId !== "string" || !threadId) throw new Error("Missing App Server thread ID");
+    const checkedRules = brokenRules;
+    if (brokenRules || (result.model && (catalogHome || catalogFile))) {
+      await checkTurnSettings(result);
+      if (finished) return;
+    }
     const cached = result === connection.thread;
     if (cached) checkResolvedTools(threadId);
     // thread/start grants the initial catalog. Older servers omit grants on resume.
     const grants = result.dynamicToolRegistrations;
     const missing =
       grants &&
-      tools.definitions.find(
-        ({ name }) =>
+      tools.registrations.find(
+        ({ name, namespace }) =>
           !grants.some(
-            (grant) => grant.name === name && grant.namespace == null && !grant.unavailableOnThread,
+            (grant) =>
+              grant.name === name &&
+              (grant.namespace ?? undefined) === namespace &&
+              !grant.unavailableOnThread,
           ),
       );
-    if (missing && !cached)
+    if (missing && !cached) {
+      const label = missing.namespace ? `${missing.namespace}.${missing.name}` : missing.name;
       return rejectRegistration(
-        new Error(`App Server did not grant tool "${missing.name}" on this thread.`),
+        new Error(`App Server did not grant tool "${label}" on this thread.`),
       );
+    }
     // Named profiles ignore legacy writable_roots, including on a fresh resume.
     const replacementRoots =
       writableRoots && !result.activePermissionProfile ? [result.cwd, ...writableRoots] : undefined;
@@ -1085,11 +1337,31 @@ async function* runConnection(
       child.stdin.write(registration);
       return;
     }
+    // A registration may have refreshed both the tool grants and the loaded hooks.
+    // Check the resulting thread once, before sending the prompt.
+    const restoreOwner = requiredHook && cached ? session.captureIdleOwner(threadId) : restoreIdle;
     if (cached) attach();
-    else if (restoreIdle) {
-      retain = true;
-      restoreIdle = undefined;
+    restoreIdle = undefined;
+    if (requiredHook) {
+      // Never put a writer with a pending hook reply or a rules failure back into service.
+      retain = false;
+      try {
+        await checkHook({ threadId });
+      } catch (error) {
+        if (!finished && !brokenRules && restoreOwner) {
+          released = restoreOwner();
+          retain = released;
+        }
+        return fail(error);
+      }
+      if (finished) return;
     }
+    // A rules warning may arrive while reading the model catalog or checking the hook.
+    if (brokenRules && !checkedRules) {
+      await checkRuleSource(brokenRules, result.cwd);
+      if (finished) return;
+    }
+    retain = reusing;
     rememberThread(result, params.runtimeWorkspaceRoots);
     goals = new AppServerGoals(
       (error) => {
@@ -1140,23 +1412,48 @@ async function* runConnection(
       .catch(fail);
   }
 
-  function dispatchUserInput({ id, params }: InputRequest, handler: UserInputHandler) {
+  function unsupportedRequest(id: ServerRequest["id"]) {
+    send({ id, error: { code: -32601, message: "Unsupported request" } });
+  }
+
+  function dispatchPrompt(message: Prompt) {
+    const { id, params } = message;
     if ((typeof id !== "string" && !Number.isSafeInteger(id)) || pendingRequests.has(id)) return;
-    if (
-      !started ||
-      !turnId ||
-      goals?.waiting ||
-      params?.threadId !== threadId ||
-      params.turnId !== turnId
-    ) {
-      send({ id, result: { answers: {} } });
+    // Both methods share request IDs. Replay even unhandled prompts in order
+    // so a default reply cannot answer another prompt that is still pending.
+    if (started && !turnId && (onUserInput || onMcpElicitation)) {
+      beforeTurnReply.push(message);
       return;
     }
+
+    const active =
+      started &&
+      turnId &&
+      !goals?.waiting &&
+      params?.threadId === threadId &&
+      params.turnId === turnId;
+    let answer: (signal: AbortSignal) => Promise<unknown>;
+    if (message.method === "mcpServer/elicitation/request") {
+      const request = active && onMcpElicitation && parseElicitation(message.params);
+      if (!request || !onMcpElicitation) {
+        send({ id, result: cancelElicitation(message.params) });
+        return;
+      }
+      answer = (signal) => answerElicitation(request, onMcpElicitation, signal);
+    } else {
+      if (!onUserInput) return unsupportedRequest(id);
+      if (!active) {
+        send({ id, result: { answers: {} } });
+        return;
+      }
+      answer = (signal) => answerUserInput(message.params, onUserInput, signal);
+    }
+
     const callback = new AbortController();
     pendingRequests.set(id, callback);
     // A resolution notification can follow the request in the same batch.
     void Promise.resolve()
-      .then(() => answerUserInput(params, handler, callback.signal))
+      .then(() => answer(callback.signal))
       .then((result) => {
         if (pendingRequests.get(id) !== callback) return;
         pendingRequests.delete(id);
@@ -1166,6 +1463,21 @@ async function* runConnection(
   }
 
   function handle(message: Message) {
+    if (("result" in message || "error" in message) && isSteerId(message.id)) {
+      const rpc = pendingSteers.get(message.id);
+      // Ignore late replies before inspecting their payloads.
+      if (!rpc) return;
+      if ("error" in message) rpc.reject(new Error(`${message.id}: ${message.error.message}`));
+      else rpc.resolve(message.result as TurnSteerResponse);
+      pendingSteers.delete(message.id);
+      if (
+        !pendingSteers.size &&
+        !goals?.waiting &&
+        events.readableLength >= events.readableHighWaterMark
+      )
+        lines.pause();
+      return;
+    }
     if ("error" in message) {
       const error =
         (message.id === "config/read" ||
@@ -1184,10 +1496,8 @@ async function* runConnection(
       throw error;
     }
     if ("result" in message) {
-      if (pending && message.id === pending.id) {
-        pending.resolve(message.result);
-        pending = undefined;
-      } else if (
+      if (resolve(message)) return;
+      if (
         !lookup &&
         !started &&
         message.id === (threadId !== null ? "thread/resume" : "thread/start")
@@ -1222,10 +1532,10 @@ async function* runConnection(
           rememberThread(result);
           if (signal?.aborted || streamClosed?.aborted) return rejectRegistration();
         }
-        startTurn(result);
+        void startTurn(result).catch(fail);
       } else if (message.id === "turn/start" && !turnId) {
         turnId = (message.result as { turn: { id: string } }).turn.id;
-        if (!turnId) throw new Error("Missing App Server turn ID");
+        if (typeof turnId !== "string" || !turnId) throw new Error("Missing App Server turn ID");
         for (const early of beforeTurnReply) {
           if (!finished) handle(early);
         }
@@ -1239,30 +1549,13 @@ async function* runConnection(
         if (started && !turnId && message.params.threadId === threadId)
           beforeTurnReply.push(message);
         else dispatchTool(message);
-      } else if (message.method === "item/tool/requestUserInput" && onUserInput) {
-        if (started && !turnId && message.params?.threadId === threadId)
-          beforeTurnReply.push(message);
-        else dispatchUserInput(message, onUserInput);
-      } else if (message.method === "mcpServer/elicitation/request") {
-        // Preserve exec's distinction between unavailable approval and a user's cancellation.
-        const { mode, _meta } = message.params;
-        const toolApproval =
-          mode === "form" &&
-          _meta !== null &&
-          typeof _meta === "object" &&
-          !Array.isArray(_meta) &&
-          _meta.codex_approval_kind === "mcp_tool_call";
-        send({
-          id: message.id,
-          result: {
-            action: "cancel",
-            content: null,
-            _meta: toolApproval ? { codex_approval_cancellation_reason: "non_interactive" } : null,
-          },
-        });
+      } else if (
+        message.method === "item/tool/requestUserInput" ||
+        message.method === "mcpServer/elicitation/request"
+      ) {
+        dispatchPrompt(message);
       } else {
-        // Preserve the non-interactive default for unhandled requests.
-        send({ id: message.id, error: { code: -32601, message: "Unsupported request" } });
+        unsupportedRequest(message.id);
       }
       return;
     }
@@ -1293,12 +1586,7 @@ async function* runConnection(
           return;
       }
       // Don't run with fallback policies or expose TOML lines in diagnostics.
-      if (
-        message.method === "configWarning" &&
-        message.params.summary === "Invalid configuration; using defaults."
-      ) {
-        throw new Error(invalidConfig);
-      }
+      if (isInvalidConfigWarning(message)) throw new Error(invalidConfig);
       // Match exec's refusal to run without the user's command rules. App Server
       // reports this as a startup warning and provides no structured error code.
       if (
@@ -1346,6 +1634,13 @@ async function* runConnection(
         callbacks.delete(callId);
       }
     }
+    if (
+      (message.method === "turn/started" || message.method === "turn/completed") &&
+      (message.params.threadId !== threadId ||
+        typeof message.params.turn.id !== "string" ||
+        !message.params.turn.id)
+    )
+      return;
     if (!goals?.accept(message, turnId)) return;
     if (message.method === "serverRequest/resolved" && message.params.threadId === threadId) {
       const { requestId } = message.params;
@@ -1357,7 +1652,9 @@ async function* runConnection(
     if (message.method === "turn/started") {
       turnId = message.params.turn.id;
       turnAnnounced = true;
+      if (message.params.turn.status === "inProgress") activate(message.params.threadId, turnId);
     }
+    if (message.method === "turn/completed") endTurn();
     if (trackTools(message, turnId)) {
       for (const call of beforeWait.splice(0)) dispatchTool(call);
     }
@@ -1379,10 +1676,10 @@ async function* runConnection(
       enqueue(event);
       // Like exec's nonzero exit, reject only after the reader receives turn.failed.
       if (event.type === "turn.failed") {
-        // The server ended this turn. A provider error leaves earlier commands available.
+        // A completion handler can retry before the stream yields turn.failed.
         if (retain) {
           started = false;
-          finalEvent = event;
+          finalEvent = onNotification && message.method === "turn/completed" ? message : event;
         }
         return finish(new TurnFailedError(event.error));
       }
@@ -1481,10 +1778,12 @@ async function* runConnection(
   }
 
   try {
-    if (connection.thread) startTurn(connection.thread);
+    if (connection.thread) void startTurn(connection.thread).catch(fail);
     else {
       attach();
-      void start().catch(fail);
+      // A launcher can abort synchronously before we attach the listener.
+      if (signal?.aborted || streamClosed?.aborted) cancel();
+      else void start().catch(fail);
     }
     for await (const event of events) {
       if (streamClosed?.aborted) return;
@@ -1502,7 +1801,7 @@ async function* runConnection(
     // Closing a pending read ends the stream before the server confirms the interrupt.
     if (!released && !interruption) release();
   } catch (error) {
-    if (!initialized && !signal?.aborted && error instanceof Error) {
+    if (!initialized && !signal?.aborted && types.isNativeError(error)) {
       // stderr can finish after stdout. Wait for both before classifying the failure.
       await closed;
       const hint = startupHint(connection.stderr);
@@ -1515,6 +1814,7 @@ async function* runConnection(
     // The server may have finished while the reader was still on turn.started.
     if (!released && (!started || finalEvent)) release();
     if (!released) await connection.close();
+    if (lookupClosed) await lookupClosed;
   }
   return retry;
 }
@@ -1528,6 +1828,7 @@ async function waitForNotification(
   if (!signal && !streamClosed) return handler;
   let onAbort: () => void;
   const aborted = new Promise<void>((resolve, reject) => {
+    // Returning the stream ends a pending read normally. A caller abort rejects it.
     onAbort = () => (signal?.aborted ? reject(abortError(signal)) : resolve());
     if (signal?.aborted || streamClosed?.aborted) onAbort();
     else {
