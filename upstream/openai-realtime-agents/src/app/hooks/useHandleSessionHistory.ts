@@ -6,14 +6,15 @@ import { useEvent } from '@/app/contexts/EventContext';
 import { useTranscript } from '@/app/contexts/TranscriptContext';
 import type { SpeechDecision } from '@/app/lib/addressedSpeech';
 import { extractMessageText } from '@/app/lib/realtime';
-import type { TranscriptItem } from '@/app/types';
+import type { GuardrailOutput, TranscriptItem } from '@/app/types';
 
 export function useHandleSessionHistory() {
   const {
     addTranscriptBreadcrumb,
     citeTranscriptMessage,
     addTranscriptMessage,
-    updateTranscriptMessage,
+    syncTranscriptHistory,
+    appendTranscriptDelta,
     updateTranscriptItem,
   } = useTranscript();
 
@@ -90,25 +91,11 @@ export function useHandleSessionHistory() {
     }
   }
 
-  function handleHistoryUpdated(items: any[]) {
-    items.forEach((item: any) => {
-      if (item?.type !== 'message') return;
-
-      const { itemId, content = [] } = item;
-
-      const text = extractMessageText(content);
-
-      if (text) {
-        updateTranscriptMessage(itemId, text, false);
-      }
-    });
-  }
-
   function handleTranscriptionDelta(item: any) {
     const itemId = item.item_id;
     const deltaText = item.delta || '';
     if (itemId) {
-      updateTranscriptMessage(itemId, deltaText, true);
+      appendTranscriptDelta(itemId, deltaText);
     }
   }
 
@@ -119,7 +106,7 @@ export function useHandleSessionHistory() {
     if (itemId) {
       const failed = item.type === 'conversation.item.input_audio_transcription.failed';
       const title = failed ? '[Transcription failed]' : item.transcript?.trim() || '[inaudible]';
-      updateTranscriptItem(itemId, { title, status: 'DONE' });
+      updateTranscriptItem(itemId, { title });
     }
   }
 
@@ -135,22 +122,9 @@ export function useHandleSessionHistory() {
     );
   }
 
-  function handleGuardrailTripped(
-    _context: unknown,
-    _agent: unknown,
-    guardrail: any,
-    { itemId }: { itemId: string },
-  ) {
-    const moderation = guardrail.result.output.outputInfo;
+  function handleGuardrailTripped(itemId: string, moderation: GuardrailOutput) {
     logServerEvent({ type: 'guardrail_tripped', payload: moderation });
-    updateTranscriptItem(itemId, {
-      guardrailResult: {
-        status: 'DONE',
-        category: moderation.moderationCategory,
-        rationale: moderation.moderationRationale,
-        testText: moderation.testText,
-      },
-    });
+    updateTranscriptItem(itemId, { guardrailResult: moderation });
   }
 
   const handlersRef = useRef({
@@ -158,7 +132,7 @@ export function useHandleSessionHistory() {
     citeTranscriptMessage,
     handleAgentToolStart,
     handleAgentToolEnd,
-    handleHistoryUpdated,
+    handleHistoryUpdated: syncTranscriptHistory,
     handleHistoryAdded,
     handleTranscriptionDelta,
     handleTranscriptionCompleted,

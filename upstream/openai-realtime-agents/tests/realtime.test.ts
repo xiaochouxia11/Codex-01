@@ -18,6 +18,7 @@ import { POST as sessionRoute } from '@/app/api/session/route';
 import { AddressedSpeechTransport, isAddressed } from '@/app/lib/addressedSpeech';
 import { getModels } from '@/app/lib/models';
 import {
+  connectRealtime,
   extractMessageText,
   fetchEphemeralKey,
   getToolHistory,
@@ -161,7 +162,7 @@ test('mint and connect agree, transcribe a turn and route an SDK handoff', async
     ...realtimeOptions(models, 'pushToTalk'),
   });
   t.after(() => session.close());
-  const connecting = session.connect({ apiKey: () => fetchEphemeralKey(models) });
+  const connecting = connectRealtime(session, models);
   await channel.firstUpdate.promise;
   const initial = channel.sent[0].session;
   assert.deepEqual(minted, {
@@ -242,6 +243,53 @@ test('mint and connect agree, transcribe a turn and route an SDK handoff', async
   assert.equal(channel.readyState, 'closed');
   assert.equal(stop.mock.callCount(), 1);
 });
+
+test('the browser can resume connect between listeners for the same acknowledgement', async (t) => {
+  mockBrowser(t);
+  const transport = new OpenAIRealtimeWebRTC({ audioElement: {} as HTMLAudioElement });
+  const session = new RealtimeSession(greeterAgent, { transport });
+  t.mock.getter(transport, 'status', () => 'connected');
+  t.mock.method(session, 'connect', async () => {
+    // The first data-channel listener resolves connect. The second emits the event.
+    queueMicrotask(() =>
+      queueMicrotask(() => transport.emit('session.updated', { type: 'session.updated' })),
+    );
+  });
+  await connectRealtime(session, getModels());
+});
+
+for (const failure of ['missing acknowledgement', 'disconnect after acknowledgement']) {
+  test(`setup fails before the greeting on ${failure}`, async (t) => {
+    const { channel } = mockBrowser(t);
+    const models = getModels();
+    t.mock.method(globalThis, 'fetch', async (url: string) =>
+      url === '/api/session'
+        ? Response.json({ value: 'ek_fixture', models })
+        : new Response('fixture answer'),
+    );
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const session = new RealtimeSession(greeterAgent, {
+      transport: new OpenAIRealtimeWebRTC({ audioElement: {} as HTMLAudioElement }),
+      ...realtimeOptions(models, 'automatic'),
+    });
+    t.after(() => session.close());
+    const connecting = connectRealtime(session, models);
+    await channel.firstUpdate.promise;
+    channel.receive({ type: 'session.created', session: channel.sent[0].session });
+    if (failure === 'missing acknowledgement') {
+      // The SDK resolves connect() on timeout even without session.updated.
+      t.mock.timers.tick(5_000);
+    } else {
+      channel.receive({ type: 'session.updated', session: channel.sent[0].session });
+      channel.close();
+      channel.dispatchEvent(new Event('close'));
+    }
+    const rejected = assert.rejects(connecting, SessionSetupError);
+    await nextTick();
+    t.mock.timers.tick(0);
+    await rejected;
+  });
+}
 
 test('late or duplicate Realtime calls cannot start another paid lookup or reply', async (t) => {
   const { channel } = mockBrowser(t);
@@ -449,6 +497,17 @@ test('insecure pages explain microphone access before requesting a session', asy
   assert.equal(request.mock.callCount(), 1);
 });
 
+test('each retail agent exposes one transfer tool per other agent', async () => {
+  for (const source of customerServiceRetailScenario) {
+    const { tools } = await RealtimeSession.computeInitialSessionConfig(source);
+    for (const target of customerServiceRetailScenario) {
+      const name = `transfer_to_${target.name}`;
+      const count = tools?.filter((tool) => tool.type === 'function' && tool.name === name).length;
+      assert.equal(count, source === target ? 0 : 1, `${source.name} → ${target.name}`);
+    }
+  }
+});
+
 test('retail prompt transitions refer to existing states or SDK handoffs', async () => {
   const [authentication] = customerServiceRetailScenario;
   const { instructions, tools } = await RealtimeSession.computeInitialSessionConfig(authentication);
@@ -481,6 +540,21 @@ test('rejects unsuccessful or malformed token responses before dialing', async (
   await assert.rejects(fetchEphemeralKey(models), /Missing Realtime/);
   await assert.rejects(fetchEphemeralKey(models), /Reload/);
 });
+
+for (const [label, body] of [
+  ['an empty body', ''],
+  ['HTML', '<html>Proxy error</html>'],
+  ['JSON null', 'null'],
+]) {
+  test(`reports a missing secret for HTTP 200 with ${label}`, async (t) => {
+    t.mock.method(globalThis, 'fetch', async () => new Response(body));
+    await assert.rejects(
+      fetchEphemeralKey(getModels()),
+      (error) =>
+        error instanceof SessionSetupError && error.message === 'Missing Realtime client secret.',
+    );
+  });
+}
 
 test('session mint rejects cross-origin and unverifiable POSTs before contacting OpenAI', async (t) => {
   const upstream = t.mock.method(
@@ -684,7 +758,11 @@ test('guardrail classifies the transcript using a strict schema through the prox
   const result = await guardrail.execute({ agentOutput: 'A competitor is terrible.' });
   assert.deepEqual(schema.required, ['moderationRationale', 'moderationCategory']);
   assert.equal(result.tripwireTriggered, true);
-  assert.equal(result.outputInfo.testText, 'A competitor is terrible.');
+  assert.deepEqual(result.outputInfo, {
+    moderationCategory: 'OFF_BRAND',
+    moderationRationale: 'Disparagement',
+    testText: 'A competitor is terrible.',
+  });
 });
 
 test('supervisor carries reasoning and tool outputs forward, returns gets the final decision', async (t) => {
@@ -703,10 +781,15 @@ test('supervisor carries reasoning and tool outputs forward, returns gets the fi
   });
   const outputs = [
     [reasoning, call],
-    [answer('Policy found')],
+    [
+      { ...answer('Checking'), phase: 'commentary' },
+      answer('Policy ', 'found'),
+      { ...answer('Next steps'), phase: 'final_answer' },
+    ],
     [
       { ...answer('Checking'), phase: 'commentary' },
       { ...answer('In policy.\n', 'Is Eligible: true'), phase: 'final_answer' },
+      { ...answer('Return by mail.'), phase: 'final_answer' },
     ],
   ];
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
@@ -720,8 +803,12 @@ test('supervisor carries reasoning and tool outputs forward, returns gets the fi
     context,
     JSON.stringify({ relevantContextFromLastUserMessage: 'Return policy?' }),
   );
-  assert.deepEqual(supervisor, { nextResponse: 'Policy found' });
+  assert.deepEqual(supervisor, { nextResponse: 'Policy found\nNext steps' });
   assert.equal(requests[0].model, 'gpt-6-luna');
+  for (const tool of requests[0].tools) {
+    assert.ok(!('result' in tool), 'sample data belongs only in the matching tool output');
+    assert.deepEqual(tool.parameters.required, Object.keys(tool.parameters.properties));
+  }
   assert.equal(requests[1].parallel_tool_calls, false);
   assert.deepEqual(requests[1].input.slice(-3, -1), [reasoning, call]);
   assert.equal(requests[1].input.at(-1).call_id, 'c');
@@ -760,8 +847,50 @@ test('supervisor carries reasoning and tool outputs forward, returns gets the fi
   assert.doesNotMatch(assessment, /superseded order|irrelevant details/);
   assert.equal(requests[2].model, 'gpt-6.2-sol');
   assert.notEqual(requests[2].reasoning?.effort, 'none');
-  assert.deepEqual(decision, { result: 'In policy.\nIs Eligible: true' });
+  assert.deepEqual(decision, { result: 'In policy.\nIs Eligible: true\nReturn by mail.' });
 });
+
+for (const tail of [
+  { status: 'incomplete', content: [{ type: 'output_text', text: 'only if' }] },
+  { status: 'completed', content: [{ type: 'refusal', refusal: 'Cannot decide' }] },
+]) {
+  test(`both tools reject a partial answer ending in ${tail.content[0].type} (${tail.status})`, async (t) => {
+    const message = {
+      type: 'message',
+      role: 'assistant',
+      phase: 'final_answer',
+      content: [{ type: 'output_text', text: 'Eligible' }],
+    };
+    t.mock.method(globalThis, 'fetch', async () =>
+      Response.json({
+        status: 'completed',
+        output: [
+          { ...message, status: 'completed' },
+          { ...message, ...tail },
+        ],
+      }),
+    );
+    const context = new RunContext({ history: [] });
+    const eligibility = returnsAgent.tools.find(
+      (tool) => tool.name === 'checkEligibilityAndPossiblyInitiateReturn',
+    );
+    assert.ok(eligibility?.type === 'function');
+    assert.deepEqual(
+      await eligibility.invoke(
+        context,
+        JSON.stringify({ userDesiredAction: 'Return board', question: 'Eligible?' }),
+      ),
+      { error: 'No eligibility decision was available.' },
+    );
+    assert.deepEqual(
+      await getNextResponseFromSupervisor.invoke(
+        context,
+        JSON.stringify({ relevantContextFromLastUserMessage: 'Eligible?' }),
+      ),
+      { error: 'No final supervisor answer was available.' },
+    );
+  });
+}
 
 test('denied supervisor follow-ups and returns checks report which model needs access', async (t) => {
   const tasks: string[] = [];
