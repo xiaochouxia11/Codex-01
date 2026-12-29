@@ -1,8 +1,8 @@
 # openai/openai-guardrails-python 同步记录
 
 - 上游：https://github.com/openai/openai-guardrails-python
-- 上游提交：d4813cc3a243ee01be3f751a762e5e055555ef5b
-- 上游 tree：2d46b81d47df1ebd26bf55329494266ad66a5628
+- 上游提交：a8220bc4af7439f55cf77a271ad4b1151f0374c3
+- 上游 tree：257a468e8ed8a73c6f0f52623d0fb881f113bf26
 - 目录：upstream/openai-guardrails-python/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
