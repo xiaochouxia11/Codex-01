@@ -62,6 +62,7 @@ import {
   applyOwnershipRecursive,
   assertLocalWorkspaceManifestMetadataSupported,
   materializeLocalWorkspaceManifest,
+  withNewWorkspace,
   materializeLocalWorkspaceManifestEntry,
   materializeLocalWorkspaceManifestMounts,
   restoreLocalWorkspaceManifestStickyPermissions,
@@ -99,6 +100,7 @@ import {
 } from './shared/unixLocalFiles';
 export type { LocalFileIOProtection } from './shared/unixLocalFiles';
 import {
+  appendBoundedOutput,
   elapsedSeconds,
   formatExecResponse,
   truncateOutput,
@@ -126,7 +128,6 @@ import {
 
 const DEFAULT_EXEC_YIELD_TIME_MS = 10_000;
 const DEFAULT_WRITE_STDIN_YIELD_TIME_MS = 250;
-const MAX_ACTIVE_PROCESS_OUTPUT_CHARS = 1024 * 1024;
 const RUN_AS_LOOKUP_TIMEOUT_MS = 10_000;
 const DEFAULT_SANDBOX_COMMAND_PATH =
   '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin';
@@ -1229,35 +1230,36 @@ export class UnixLocalSandboxClient implements SandboxClient<
       manifest,
     );
     const files = new UnixLocalFiles(resolvedOptions.fileIOProtection);
-    const workspaceRootPath = await mkdtemp(
+    return withNewWorkspace(
       join(
         resolvedOptions.workspaceBaseDir ?? tmpdir(),
         'openai-agents-sandbox-',
       ),
-    );
+      async (workspaceRootPath) => {
+        await materializeLocalWorkspaceManifest(manifest, workspaceRootPath, {
+          concurrencyLimits: resolvedOptions.concurrencyLimits,
+        });
+        const environment = await manifest.resolveEnvironment();
+        const configuredExposedPorts = normalizeExposedPorts(
+          resolvedOptions.exposedPorts,
+        );
 
-    await materializeLocalWorkspaceManifest(manifest, workspaceRootPath, {
-      concurrencyLimits: resolvedOptions.concurrencyLimits,
-    });
-    const environment = await manifest.resolveEnvironment();
-    const configuredExposedPorts = normalizeExposedPorts(
-      resolvedOptions.exposedPorts,
-    );
-
-    return new UnixLocalSandboxSession({
-      [preparedFileIO]: files,
-      state: {
-        manifest,
-        workspaceRootPath,
-        workspaceRootOwned: true,
-        environment,
-        snapshotSpec: resolvedOptions.snapshot ?? null,
-        snapshot: null,
-        configuredExposedPorts,
+        return new UnixLocalSandboxSession({
+          [preparedFileIO]: files,
+          state: {
+            manifest,
+            workspaceRootPath,
+            workspaceRootOwned: true,
+            environment,
+            snapshotSpec: resolvedOptions.snapshot ?? null,
+            snapshot: null,
+            configuredExposedPorts,
+          },
+          defaultShell: resolvedOptions.defaultShell,
+          archiveLimits: resolvedOptions.archiveLimits,
+        });
       },
-      defaultShell: resolvedOptions.defaultShell,
-      archiveLimits: resolvedOptions.archiveLimits,
-    });
+    );
   }
 
   async resume(
@@ -1693,35 +1695,6 @@ function appendActiveProcessOutput(
   );
   activeProcess.stderr = stderr.output;
   activeProcess.droppedStderrChars = stderr.droppedChars;
-}
-
-function appendBoundedOutput(
-  output: string,
-  droppedChars: number,
-  chunk: string,
-): { output: string; droppedChars: number } {
-  const nextLength = output.length + chunk.length;
-  if (nextLength <= MAX_ACTIVE_PROCESS_OUTPUT_CHARS) {
-    return {
-      output: output + chunk,
-      droppedChars,
-    };
-  }
-
-  const nextDroppedChars =
-    droppedChars + nextLength - MAX_ACTIVE_PROCESS_OUTPUT_CHARS;
-  if (chunk.length >= MAX_ACTIVE_PROCESS_OUTPUT_CHARS) {
-    return {
-      output: chunk.slice(-MAX_ACTIVE_PROCESS_OUTPUT_CHARS),
-      droppedChars: nextDroppedChars,
-    };
-  }
-
-  const existingCharsToKeep = MAX_ACTIVE_PROCESS_OUTPUT_CHARS - chunk.length;
-  return {
-    output: output.slice(-existingCharsToKeep) + chunk,
-    droppedChars: nextDroppedChars,
-  };
 }
 
 function consumeActiveProcessOutput(

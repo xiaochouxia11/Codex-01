@@ -55,6 +55,7 @@ import {
 import logger, { logModelAndToolActionWarning } from '../logger';
 import {
   consumeModelFailureUsage,
+  createModelFailureUsageScope,
   getRunStateUsageRecorder,
 } from './usageTracking';
 import {
@@ -89,6 +90,8 @@ type SessionInputSnapshot = {
 };
 
 export type SessionPersistenceOptions = {
+  /** Keep the stopped run's saved range for recovery if acknowledgement fails. */
+  recoverStoppedWrite?: boolean;
   inputReceipt?: Set<string | number>;
   /** @internal Recover an unconfirmed live admission with the original state. */
   liveAdmission?: {
@@ -843,6 +846,39 @@ function comparableStoredItems(
   return currentItems;
 }
 
+export function shouldPersistStoppedToolTurn(
+  result: RunResult<any, any>,
+  tracker: SessionPersistenceTracker | undefined,
+): boolean {
+  const state = result.state;
+  if (
+    state._currentStep?.type !== 'next_step_run_again' ||
+    state.checkpointReason ||
+    tracker?.tracksLiveInput
+  ) {
+    return false;
+  }
+  return result.newItems.some((item, index) => {
+    if (
+      index < state._currentTurnPersistedItemCount ||
+      item.type !== 'tool_call_output_item'
+    )
+      return false;
+    if (item.executionStatus === 'executed') return true;
+    // A handoff can rebuild an output without copying execution metadata.
+    // Consult the original invocation, but persist only the filtered history.
+    if (!item.callId) return false;
+    const original = state._completedToolInvocationEvidence
+      .get(item.agent)
+      ?.get(item.callId)?.items[1];
+    return (
+      original?.type === 'tool_call_output_item' &&
+      original.rawItem.type === item.rawItem.type &&
+      original.executionStatus === 'executed'
+    );
+  });
+}
+
 export function hasPendingStreamInput(state: RunState<any, any>): boolean {
   return pendingStreamInputs.has(state);
 }
@@ -890,7 +926,7 @@ async function reconcileStreamInput(
   if (pending === undefined) return;
   if (pending === null) {
     throw new UserError(
-      'Cannot verify Session history before the failed streamed input write.',
+      'Cannot verify Session history before the failed Session write.',
     );
   }
   if (
@@ -899,11 +935,28 @@ async function reconcileStreamInput(
     (await session.getSessionId()) !== pending.sessionId
   ) {
     throw new UserError(
-      'A pending streamed input requires the same local Session to resume safely.',
+      'A pending write requires the same local Session to resume safely.',
     );
   }
   assertPendingWriteSessionCapability(session, state);
   checkCancellation(state._context);
+  if (pending.operation === 'prepare') {
+    await persistSessionRunItemPlan({
+      session,
+      state,
+      persistencePlan: buildRunItemPersistencePlan(
+        state,
+        state._generatedItems,
+        false,
+        isSessionHistoryTransactionAwareSession(session),
+      ),
+      sessionInputItems: pending.items,
+      lastResponseId: undefined,
+      persistenceOptions: { runCompaction: false, recoverStoppedWrite: true },
+    });
+    pendingStreamInputs.delete(state);
+    return;
+  }
   const storedItems = await getSessionItems(
     session,
     state._context,
@@ -917,7 +970,7 @@ async function reconcileStreamInput(
     )
   ) {
     throw new UserError(
-      'Session persistence comparison changed while streamed input was pending.',
+      'Session persistence comparison changed while a write was pending.',
     );
   }
   const { operation, beforeItems, comparableItems } = pending;
@@ -952,7 +1005,7 @@ async function reconcileStreamInput(
         !sessionItemArraysMatch(currentItems, beforeItems)
       ) {
         throw new UserError(
-          'Session history changed or replacement support differs since the failed streamed input write.',
+          'Session history changed or replacement support differs since the failed Session write.',
         );
       }
       await replaceSessionItemsWithRecovery(
@@ -1487,7 +1540,9 @@ async function persistSessionRunItemPlan(options: {
     return;
   }
   const release =
-    session && state._isCheckpointWrite && !state._resumedSessionWriteInProgress
+    session &&
+    (state._isCheckpointWrite || persistenceOptions.recoverStoppedWrite) &&
+    !state._resumedSessionWriteInProgress
       ? acquireResumedSessionWriteOperation(state)
       : undefined;
   try {
@@ -1496,6 +1551,7 @@ async function persistSessionRunItemPlan(options: {
       state,
       inputReceipt: persistenceOptions.inputReceipt,
       liveAdmission: persistenceOptions.liveAdmission,
+      recoverStoppedWrite: persistenceOptions.recoverStoppedWrite,
       newRunItems: persistencePlan.runItemsToPersist,
       runItemsToReplace: persistencePlan.runItemsToReplace,
       processedRunItemCount: persistencePlan.processedRunItemCount,
@@ -1517,6 +1573,26 @@ async function persistSessionRunItemPlan(options: {
       deferResumedSessionWrite:
         persistenceOptions.deferResumedSessionWrite === true,
     });
+  } catch (error) {
+    // Preparation can fail before writeSessionInput records an attempted
+    // append. Keep the input on the live state until the whole turn is saved.
+    if (
+      session &&
+      persistenceOptions.recoverStoppedWrite &&
+      !persistencePlan.useHistoryTransaction &&
+      !hasPendingStreamInput(state)
+    ) {
+      try {
+        pendingStreamInputs.set(state, {
+          operation: 'prepare',
+          sessionId: await session.getSessionId(),
+          items: normalizeItemsForSessionPersistence(sessionInputItems ?? []),
+        });
+      } catch {
+        pendingStreamInputs.set(state, null);
+      }
+    }
+    throw error;
   } finally {
     release?.();
   }
@@ -2986,6 +3062,7 @@ function interleaveLiveInput(
 async function persistRunItemsToSession(options: {
   inputReceipt?: Set<string | number>;
   liveAdmission?: SessionPersistenceOptions['liveAdmission'];
+  recoverStoppedWrite?: boolean;
   session?: Session;
   state: RunState<any, any>;
   newRunItems: RunItem[];
@@ -3273,7 +3350,7 @@ async function persistRunItemsToSession(options: {
       replace ? compactedItems : sanitizedItems,
       newRunItems,
     );
-    if (options.liveAdmission) {
+    if (options.liveAdmission || options.recoverStoppedWrite) {
       await writeSessionInput(
         session,
         input,
@@ -3606,25 +3683,36 @@ async function runCompactionOnSession(
           ...(typeof store === 'undefined' ? {} : { store }),
           ...(typeof compactionMode === 'undefined' ? {} : { compactionMode }),
         };
+  const recordUsage = (usage: Usage) => {
+    state._context.usage.add(usage);
+    getRunStateUsageRecorder(state)?.(usage);
+  };
+  const binding = getSessionCompactionState(session, state);
+  // The runner and session can load separate copies of core.
+  const usageScope = binding?.modelExchange
+    ? createModelFailureUsageScope(
+        { ...binding.modelExchange, _internal: {} },
+        recordUsage,
+      )
+    : undefined;
   let compactionResult: OpenAIResponsesCompactionResult | null | void;
   try {
-    compactionResult = isOpenAIResponsesCompactionOwnershipAwareSession(session)
+    compactionResult = binding
       ? await session.runCompaction(
           compactionArgs,
           state._context,
-          getSessionCompactionState(session, state)?.ownership ?? null,
-          getSessionCompactionState(session, state)?.modelExchange,
+          binding.ownership,
+          usageScope?.request,
         )
       : isRunContextAwareSession(session)
         ? await session.runCompaction(compactionArgs, state._context)
         : await session.runCompaction(compactionArgs);
   } catch (error) {
     const usage = consumeModelFailureUsage(error);
-    if (usage) {
-      state._context.usage.add(usage);
-      getRunStateUsageRecorder(state)?.(usage);
-    }
+    if (usage) recordUsage(usage);
     throw error;
+  } finally {
+    usageScope?.close();
   }
   if (!compactionResult) {
     return;
@@ -3639,8 +3727,7 @@ async function runCompactionOnSession(
     outputTokensDetails: usage.outputTokensDetails,
     requestUsageEntries: [usage],
   });
-  state._context.usage.add(usageIncrement);
-  getRunStateUsageRecorder(state)?.(usageIncrement);
+  recordUsage(usageIncrement);
 }
 
 function buildItemFrequencyMap(

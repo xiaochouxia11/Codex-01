@@ -164,7 +164,6 @@ export class OpenAIRealtimeWebSocket
         undeliveredDeltas: number;
       })
     | undefined;
-  #defaultResponseId: string | undefined;
   #responseAudio = new Map<
     string,
     { format: RealtimeAudioFormat | undefined; interrupted: boolean }
@@ -185,6 +184,7 @@ export class OpenAIRealtimeWebSocket
     (event) => this.#sendEventNow(event),
     (error) => this._onError(error),
   );
+
   #resetAudioPlaybackState() {
     this.#currentPlayback = undefined;
     this._firstAudioTimestamp = undefined;
@@ -197,7 +197,6 @@ export class OpenAIRealtimeWebSocket
     }
 
     this.#responseCreateSequencer.releaseWaiters();
-    this.#defaultResponseId = undefined;
     this.#responseAudio.clear();
     this.#resetAudioPlaybackState();
 
@@ -491,12 +490,8 @@ export class OpenAIRealtimeWebSocket
       const { data: parsed } = parseRealtimeEvent(message);
       // Session listeners can interrupt synchronously from agent_start or agent_end.
       if (parsed?.type === 'response.created') {
-        this.#responseCreateSequencer.markResponseCreated();
         const { id, audio } = parsed.response;
-        // An untargeted response.cancel belongs to the default conversation.
-        if (parsed.response.conversation_id !== null) {
-          this.#defaultResponseId = id;
-        }
+        this.#responseCreateSequencer.markResponseCreated(parsed.response);
         if (id) {
           this.#responseAudio.set(id, {
             format:
@@ -506,13 +501,10 @@ export class OpenAIRealtimeWebSocket
           });
         }
       } else if (parsed?.type === 'response.done') {
-        this.#responseCreateSequencer.markResponseDone();
         const { id } = parsed.response;
+        this.#responseCreateSequencer.markResponseDone(id);
         if (id) {
           this.#responseAudio.delete(id);
-        }
-        if (this.#defaultResponseId === id) {
-          this.#defaultResponseId = undefined;
         }
       }
 
@@ -766,7 +758,7 @@ export class OpenAIRealtimeWebSocket
     }
 
     if (event.type === 'response.cancel') {
-      this.#responseCreateSequencer.beginCancelResponse();
+      this.#responseCreateSequencer.beginCancelResponse(event.response_id);
     }
 
     this.#sendEventNow(event);
@@ -894,7 +886,7 @@ export class OpenAIRealtimeWebSocket
     if (manual) {
       // The response being cancelled and the audio being truncated can differ.
       const active =
-        this.#defaultResponseId ??
+        this.#responseCreateSequencer.defaultResponseId ??
         (this.#responseAudio.size === 1
           ? this.#responseAudio.keys().next().value
           : undefined);

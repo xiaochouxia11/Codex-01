@@ -1,4 +1,9 @@
 import {
+  restoreSkills,
+  skillCheckpoint,
+  resolvedMcpServers,
+} from './skills/catalog';
+import {
   serializedNativeTool,
   selectNativeTool,
   bindNativeAction,
@@ -248,6 +253,7 @@ import {
  * - 1.27: Requires current policies for per-call local MCP approvals and opted-in handoff checks.
  * - 1.28: Binds durable local MCP tool approvals to the reviewed arguments.
  * - 1.29: Preserves provider records, turn decisions, local approval continuations, unpublished Session approvals and filter receipts.
+ *   Binds skill catalogs and script approvals to the original package and runtime.
  */
 export const CURRENT_SCHEMA_VERSION = '1.29' as const;
 export const SUPPORTED_SCHEMA_VERSIONS = [
@@ -513,7 +519,9 @@ export type PendingStreamInput = {
 
 export const pendingStreamInputs = new WeakMap<
   RunState<any, any>,
-  PendingStreamInput | null
+  | PendingStreamInput
+  | { operation: 'prepare'; sessionId: string; items: AgentInputItem[] }
+  | null
 >();
 
 type PendingSessionWriteTerminalProducer = {
@@ -2266,6 +2274,13 @@ const functionApprovalContextSchema = z.object({
 
 export const SerializedRunState = z.object({
   $schemaVersion,
+  skillCatalog: z
+    .object({
+      digest: z.string(),
+      selections: z.array(z.tuple([z.string(), z.string()])),
+      pending: z.array(z.tuple([z.string(), z.string()])),
+    })
+    .optional(),
   mcpApprovalAgents: z
     .array(
       z.object({
@@ -3984,8 +3999,8 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
 
   /**
    * Serializes a run using the checkpoint formats through 1.26. Use state.toString()
-   * or JSON.stringify(state) for provider checkpoints, local MCP approvals, handoff input guardrails or resumed Session approvals.
-   * An unconfirmed streamed input write prevents saving until live reconciliation succeeds.
+   * or JSON.stringify(state) for provider checkpoints, local MCP approvals, handoff input guardrails, skill catalogs or resumed Session approvals.
+   * An unconfirmed write of streamed input or a completed tool turn prevents saving until live reconciliation succeeds.
    * Omit tracing API keys unless you intend to transfer credentials to another worker.
    */
   toJSON(options?: { includeTracingApiKey?: boolean }): CompatibleRunStateJSON;
@@ -3999,7 +4014,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     const snapshot = this.#serialize(options);
     if (schemaVersionSupportsV127State(snapshot.$schemaVersion)) {
       throw new UserError(
-        'Use state.toString() or JSON.stringify(state) to save a run with local MCP approvals, handoff input guardrails or resumed Session approvals.',
+        'Use state.toString() or JSON.stringify(state) to save a run with provider checkpoints, local MCP approvals, handoff input guardrails, skill catalogs or resumed Session approvals.',
       );
     }
     return snapshot;
@@ -4021,7 +4036,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     this.#assertHandoffCheckSettled();
     if (pendingStreamInputs.has(this)) {
       throw new UserError(
-        'Cannot save RunState after an unconfirmed streamed input write. Resume with the original RunState and the same Session to attempt reconciliation.',
+        'Cannot save RunState after an unconfirmed write of streamed input or a completed tool turn. Resume with the original RunState and the same Session to attempt reconciliation.',
       );
     }
     assertSandboxStateUsesCurrentSessionEnvelope(this._sandbox);
@@ -4156,8 +4171,10 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       (this._currentTurnSessionHistoryTransactionSessionId !== undefined ||
         this._currentTurnSessionHistoryTransactionInputItems?.length) &&
       ownsSessionInput(this);
+    const skillCatalog = skillCheckpoint(this, agentIdentity.byIdentity);
     const output = {
       $schemaVersion: CURRENT_SCHEMA_VERSION,
+      ...(skillCatalog ? { skillCatalog } : {}),
       ...(mcpApprovalAgents.length ? { mcpApprovalAgents } : {}),
       currentTurn: this._currentTurn,
       currentAgent: serializeAgentReference(
@@ -4340,6 +4357,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     if (
       requiresProviderReader(state) ||
       state.sessionFilterReceipts !== undefined ||
+      state.skillCatalog ||
       state.sessionApprovalContinuation ||
       state.pendingSessionWrite?.unpublishedApprovals ||
       nestedVersions.has(CURRENT_SCHEMA_VERSION)
@@ -4405,7 +4423,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
    * Serializes the run state to a string.
    *
    * This method is used to serialize the run state to a string that can be used to
-   * resume the run later. An unconfirmed streamed input write prevents saving
+   * resume the run later. An unconfirmed write of streamed input or a completed tool turn prevents saving
    * until live reconciliation succeeds.
    *
    * @returns The serialized run state.
@@ -5968,6 +5986,7 @@ function selectSerializedRuntimeTools<TContext>(args: {
 async function getConfiguredAgentTools<TContext>(args: {
   agent: Agent<TContext, any>;
   context: RunContext<TContext>;
+  owner: object;
   configuredToolsByAgent: Map<Agent<TContext, any>, Tool<TContext>[]>;
 }): Promise<Tool<TContext>[]> {
   const { agent, context, configuredToolsByAgent } = args;
@@ -5978,6 +5997,8 @@ async function getConfiguredAgentTools<TContext>(args: {
 
   const configuredTools = (await agent.getAllTools(
     context,
+    undefined,
+    args.owner,
   )) as Tool<TContext>[];
   configuredToolsByAgent.set(agent, configuredTools);
   return configuredTools;
@@ -6527,6 +6548,7 @@ async function rehydrateToolSearchRuntimeTools<
       agent,
       context: state._context,
       configuredToolsByAgent,
+      owner: state,
     });
     const existingRuntimeTools = state.getToolSearchRuntimeTools(agent);
     const enabledRuntimeTools = await getEnabledToolSearchRuntimeTools(
@@ -7901,6 +7923,15 @@ function restoreRunContext<TContext>(
     }
   }
   const agentMap = identities?.byIdentity ?? buildAgentMap(initialAgent);
+  const currentCatalog = skillCheckpoint({}, agentMap);
+  if (
+    (schemaVersion !== CURRENT_SCHEMA_VERSION && stateJson.skillCatalog) ||
+    stateJson.skillCatalog?.digest !== currentCatalog?.digest
+  ) {
+    throw new UserError(
+      'Restore the original pinned skill catalog and runtime.',
+    );
+  }
   const hasReviewedArguments = invocations.some(
     (entry) => entry.approvedMcpArguments !== undefined,
   );
@@ -7914,6 +7945,7 @@ function restoreRunContext<TContext>(
   }
   const requiresNewReader =
     stateJson.sessionFilterReceipts !== undefined ||
+    stateJson.skillCatalog ||
     stateJson.sessionApprovalContinuation ||
     stateJson.pendingSessionWrite?.unpublishedApprovals ||
     Object.values(stateJson.pendingAgentToolRuns).some(
@@ -7923,7 +7955,7 @@ function restoreRunContext<TContext>(
   if (schemaVersion === CURRENT_SCHEMA_VERSION) {
     if (!requiresNewReader && !requiresProviderReader(stateJson))
       throw new UserError(
-        'RunState schema 1.29 requires provider records, turn decisions, resumed Session approvals or filter receipts in this run or a child.',
+        'RunState schema 1.29 requires provider records, turn decisions, a skill catalog, resumed Session approvals or filter receipts in this run or a child.',
       );
   } else if (requiresNewReader) {
     throw new UserError(
@@ -8170,6 +8202,8 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
     initialAgent,
     stateJson.maxTurns,
   );
+  if (stateJson.skillCatalog)
+    restoreSkills(state, agentMap, stateJson.skillCatalog);
   state._currentAgent = currentAgent as TAgent;
   state._currentTurn = stateJson.currentTurn;
   state._currentTurnInProgress = stateJson.currentTurnInProgress ?? false;
@@ -8345,34 +8379,108 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
         stateJson.sandbox as SerializedSandboxState,
       )
     : undefined;
+  // A completed transfer advances the run to the destination, but the saved
+  // plan still belongs to the source. Pending approvals keep their own step.
+  const saved = stateJson.lastProcessedResponse;
+  const runAgain = state._currentStep?.type === 'next_step_run_again';
+  const transfer =
+    runAgain && saved?.handoffs.length
+      ? saved.newItems.find((item) => item.type === 'handoff_call_item')
+      : undefined;
+  // A callback can transfer back to the same agent. Use the committed
+  // output, which also survives handoff filters, to distinguish a successful
+  // transfer from an error returned to the model.
+  const output =
+    transfer &&
+    state._completedToolInvocationEvidence
+      .get(resolveSerializedAgent(transfer.agent, agentMap))
+      ?.get(transfer.rawItem.callId)?.items[1];
+  const completedTransfer =
+    output instanceof RunHandoffOutputItem &&
+    output.targetAgent === currentAgent;
+  // Approval resume clears the source plan before a local Session append.
+  // The pending range keeps the original transfer even when a filter hides it.
+  const pending = state._pendingSessionWrite;
+  const transferInPendingWrite =
+    runAgain &&
+    !saved &&
+    pending &&
+    generatedItems
+      .slice(pending.alreadyPersistedCount, pending.persistedItemCount)
+      .some(
+        (item) =>
+          item instanceof RunHandoffOutputItem &&
+          item.targetAgent === currentAgent,
+      );
+  if (
+    (completedTransfer || transferInPendingWrite) &&
+    identities?.unresolvedApprovalIds.has(
+      stateJson.currentAgent.identity ?? stateJson.currentAgent.name,
+    )
+  ) {
+    throwCurrentResponseOwnershipError('ambiguous handoff destination');
+  }
+  const pendingResponse = completedTransfer ? undefined : saved;
   const capabilitySnapshotsByAgent = await rehydrateToolSearchRuntimeTools(
     state,
     {
       agentMap,
       schemaVersion,
-      serializedProcessedResponse: stateJson.lastProcessedResponse,
+      serializedProcessedResponse: pendingResponse,
       prepareCurrentAgentForLegacyApprovals:
         !schemaVersionSupportsV116State(schemaVersion) &&
         shouldRestoreSerializedContext &&
         Object.keys(stateJson.context.approvals).length > 0,
     },
   );
-  const currentCapabilitySnapshot = capabilitySnapshotsByAgent.get(
-    state._currentAgent as Agent<TContext, any>,
-  );
-  state._lastProcessedResponse = stateJson.lastProcessedResponse
-    ? await deserializeProcessedResponse(
-        agentMap,
-        state,
-        stateJson.lastProcessedResponse,
-        {
-          executionTools: currentCapabilitySnapshot!.availableTools,
-          executionHandoffs: currentCapabilitySnapshot!.handoffs,
-          executionFunctionToolsByCallId:
-            currentCapabilitySnapshot!.functionToolsByCallId,
-        },
-      )
-    : undefined;
+  if (pendingResponse) {
+    const snapshot = capabilitySnapshotsByAgent.get(currentAgent)!;
+    state._lastProcessedResponse = await deserializeProcessedResponse(
+      agentMap,
+      state,
+      pendingResponse,
+      {
+        executionTools: snapshot.availableTools,
+        executionHandoffs: snapshot.handoffs,
+        executionFunctionToolsByCallId: snapshot.functionToolsByCallId,
+      },
+    );
+  } else if (
+    completedTransfer &&
+    transfer &&
+    saved &&
+    saved.handoffs.length > 1 &&
+    getServerConversationOwner(state._conversationId, state._previousResponseId)
+  ) {
+    // Managed history still owes a result for each ignored call. These
+    // records supply call IDs only. An ignored target has no executed route
+    // to prove its ordinal among same-name agents on another worker.
+    const handoffs = saved.handoffs.map(({ toolCall, handoff }) => ({
+      toolCall,
+      handoff,
+    }));
+    const executionHandoffs = output.sourceAgent.handoffs
+      .map((entry) => getHandoff(entry))
+      .filter((entry) =>
+        handoffs.some(
+          ({ handoff }) =>
+            entry.toolName === handoff.toolName &&
+            entry.agentName === handoff.agentName,
+        ),
+      );
+    state._lastProcessedResponse = await deserializeProcessedResponse(
+      agentMap,
+      state,
+      {
+        newItems: [transfer],
+        handoffs,
+        functions: [],
+        toolsUsed: [],
+        computerActions: [],
+      },
+      { executionTools: [], executionHandoffs },
+    );
+  }
   restoreCurrentResponseProcessedOwnership(state, stateJson);
   restorePendingAgentToolRunAliases(
     state,
@@ -9641,7 +9749,7 @@ async function rebindInterruptionFunctionToolStateKeys<TContext>(
     // configuration. Use the enabled tool's current parser in either direction.
     const { serverIndex, serverName, approvalDefinitionHash } = recipient;
     const server =
-      serverIndex === null ? undefined : agent.mcpServers[serverIndex];
+      serverIndex === null ? undefined : resolvedMcpServers(agent)[serverIndex];
     const discover =
       state._context._mcpApprovalCalls(agent)?.has(call.callId) &&
       approvalDefinitionHash &&
@@ -10545,6 +10653,8 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
     : [
         ...((await currentAgent.getAllTools(
           state._context,
+          undefined,
+          state,
         )) as Tool<TContext>[]),
         ...(await getEnabledToolSearchRuntimeTools(state, currentAgent)),
       ];

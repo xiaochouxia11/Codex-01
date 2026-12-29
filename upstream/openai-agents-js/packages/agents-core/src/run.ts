@@ -1,3 +1,4 @@
+import { traceSkills } from './skills/catalog';
 import {
   sessionApi,
   nestedRunners,
@@ -26,6 +27,7 @@ import { Agent, AgentOutputType } from './agent';
 import { RunAgentUpdatedStreamEvent } from './events';
 import {
   AgentsError,
+  MaxTurnsExceededError,
   SystemError,
   ModelBehaviorError,
   ModelTimeoutError,
@@ -125,6 +127,7 @@ import {
   getSessionCompactionState,
   getMixedTurnSessionWrite,
   hasPendingStreamInput,
+  shouldPersistStoppedToolTurn,
   bindRunSessionState,
   bindCheckpointSession,
   prepareSessionCompactionExchange,
@@ -2490,7 +2493,14 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               continue;
             }
             prepareDispatch(preparedCall.model, modelRequest, state, () => {
+              if (!turnPendingModelRequest) return;
               turnPendingModelRequest = undefined;
+              traceSkills(
+                state,
+                state._currentAgent,
+                modelRequest,
+                currentTurnSpan?.span.spanData,
+              );
             });
             try {
               const pendingModelResponse = getResponseWithRetry(
@@ -2668,7 +2678,6 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               session: serverManagesConversation ? undefined : options.session,
               toolsUsed: state._lastProcessedResponse?.toolsUsed ?? [],
               resetTurnPersistence: !isResumedState && !options.inputQueue,
-              tracksLiveInput: sessionPersistence?.tracksLiveInput,
             });
             const mixedWrite = getMixedTurnSessionWrite(
               resumedSessionWritePreparation,
@@ -2789,6 +2798,15 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                 errorHandlers: options.errorHandlers,
                 responseAccepted: isAcceptedResponseCheckpoint(state),
                 attemptedErrors: attemptedRunErrorHandlers,
+              }).catch((handlerError: unknown) => {
+                // Rethrowing the original limit also declines the fallback.
+                if (
+                  handlerError === err &&
+                  err instanceof MaxTurnsExceededError
+                ) {
+                  return undefined;
+                }
+                throw handlerError;
               });
         if (errorHandled) {
           try {
@@ -2796,6 +2814,27 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           } catch (finalizationError) {
             recordNonStreamingError(finalizationError);
             throw finalizationError;
+          }
+        }
+        // Only the current run's limit proves that the previous turn finished.
+        if (
+          persistResult &&
+          err instanceof MaxTurnsExceededError &&
+          err.state === state
+        ) {
+          const result = new RunResult(state);
+          if (shouldPersistStoppedToolTurn(result, sessionPersistence)) {
+            try {
+              await persistNonStreamingResult(result, {
+                runCompaction: false,
+                recoverStoppedWrite: true,
+              });
+            } catch {
+              // Keep the limit error and its live state for write reconciliation.
+              logger.debug(
+                'Failed to persist completed tool turns at the turn limit.',
+              );
+            }
           }
         }
         recordNonStreamingError(err);
@@ -3833,7 +3872,14 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             modelRequest,
             result.state,
             () => {
+              if (!turnPendingModelRequest) return;
               turnPendingModelRequest = undefined;
+              traceSkills(
+                result.state,
+                result.state._currentAgent,
+                modelRequest,
+                currentTurnSpan?.span.spanData,
+              );
               result.currentTurn = result.state._currentTurn;
               if (sessionPersistence?.recordSentInput(result.state)) {
                 streamInputPersisted = false;
@@ -4126,7 +4172,6 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             session: serverManagesConversation ? undefined : options.session,
             toolsUsed: processedResponse.toolsUsed,
             resetTurnPersistence: !isResumedState && !options.inputQueue,
-            tracksLiveInput: sessionPersistence?.tracksLiveInput,
           });
           const mixedWrite = getMixedTurnSessionWrite(
             resumedSessionWritePreparation,
@@ -4256,20 +4301,33 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       if (guardrailTracker.pending) {
         await guardrailTracker.awaitCompletion({ suppressErrors: true });
       }
-      let inputFailure: { error: unknown } | undefined;
+      let sessionFailure: { error: unknown } | undefined;
       if (
         ensureStreamInputPersisted &&
         sentInputToModel &&
-        !streamInputPersisted &&
         !guardrailTracker.failed &&
         !suppressStreamInputPersistence
       ) {
         try {
-          await ensureStreamInputPersisted(result.state);
-          markSessionHistoryTransactionInputPersisted(result.state);
+          // Save finished tool work before the caller observes the stop.
+          if (
+            (runFailure
+              ? runFailure.error instanceof MaxTurnsExceededError &&
+                runFailure.error.state === result.state
+              : result.cancelled) &&
+            shouldPersistStoppedToolTurn(result, sessionPersistence)
+          ) {
+            await saveStreamResultWithCompactionOwnership({
+              runCompaction: false,
+              recoverStoppedWrite: true,
+            });
+          } else if (!streamInputPersisted) {
+            await ensureStreamInputPersisted(result.state);
+            markSessionHistoryTransactionInputPersisted(result.state);
+          }
         } catch (error) {
           // Defer rejection until cleanup without changing which cancellations can resume.
-          inputFailure = { error };
+          sessionFailure = { error };
         }
       }
       const preserveSandboxSessions =
@@ -4301,9 +4359,9 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               invocationSpanParent,
           });
         } catch (error) {
-          if (inputFailure) {
+          if (sessionFailure) {
             logger.warn(
-              'Both streamed input persistence and sandbox cleanup failed.',
+              'Both streamed session persistence and sandbox cleanup failed.',
             );
           } else {
             setRunnerSpanError(
@@ -4314,16 +4372,18 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             await Promise.reject(error);
           }
         }
-        if (inputFailure) {
+        if (sessionFailure) {
           if (!runFailure) {
             setRunnerSpanError(
               taskSpan,
-              inputFailure.error,
+              sessionFailure.error,
               this.config.traceIncludeSensitiveData,
             );
-            await Promise.reject(inputFailure.error);
+            await Promise.reject(sessionFailure.error);
           } else {
-            logger.debug('Failed to persist streamed input after a run error.');
+            logger.debug(
+              'Failed to persist streamed session items after a run error.',
+            );
           }
         }
       } finally {
