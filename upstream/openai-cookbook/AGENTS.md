@@ -57,9 +57,18 @@ Before a pull request is merged, run the repository's `docs-editor` skill on eve
 
 ## Metadata & Publication Workflow
 
+When you add a runnable example to an existing Cookbook article or guide, update that page with the implementation choices, a link to the code, an offline command and the expected result. Keep detailed setup, testing and maintenance instructions in the example README. Only register the README as a separate page in `registry.yaml` if it teaches a distinct task that readers can follow independently.
+
 For new or relocated content on the [Cookbook site](https://developers.openai.com/cookbook), point `path` in `registry.yaml` at the Markdown or MDX guide and check the date and tags. If the guide also appears in `.github/sample-catalog.json`, use the same guide path for `entry` and the runnable source file for `source`.
 
 Add new author profiles to `authors.yaml` and coordinate author slugs to avoid duplicates. Run `uv run --project ci --locked python .github/scripts/check_registry.py` to validate publication metadata before submitting.
+
+### Cookbook links
+
+- Check new and changed links. When you move or delete a file, check the pages that link to it. Follow redirects and fix 404s before publishing.
+- In current recipes, use relative paths for companion files or link to `openai/openai-cookbook` on `main`. Use an explicit full commit SHA when readers need a specific revision.
+- Check the HTML and Markdown on the developers site. Links to Cookbook files, directories, raw downloads, and Colab notebooks should use the full 40-character commit SHA the site imported from `main`. Preserve intentional historical pins.
+- For archived recipes, verify the exact path and capitalization at the archive snapshot's SHA. If the file was already gone, pin the last commit that contained it. Keep the snapshot intact and correct stale destinations in the site's Cookbook import policy.
 
 ## Review Guidelines
 
