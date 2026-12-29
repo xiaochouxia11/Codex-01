@@ -9,7 +9,7 @@ from contextlib import AbstractContextManager, nullcontext
 from contextvars import ContextVar as _ContextVar
 from functools import partial
 from itertools import count
-from typing import Any, cast
+from typing import Any, Literal, cast
 from weakref import ReferenceType
 
 from pydantic import BaseModel
@@ -50,12 +50,13 @@ from ..logger import (
 )
 from ..run_config import ToolErrorFormatterArgs
 from ..run_context import RunContextWrapper, TContext
+from ..skills._selection import SkillSelections, skill_selection_scope
 from ..tool import DEFAULT_APPROVAL_REJECTION_MESSAGE, FunctionTool, Tool, invoke_function_tool
 from ..tool_context import ToolContext
 from ..tool_guardrails import ToolInputGuardrailData, ToolOutputGuardrailData
 from ..util._approvals import evaluate_function_tool_approval
 from ..util._asyncio_tasks import gather_with_cancel
-from ._tool_filtering import filter_enabled_tools
+from ._tool_filtering import apply_settings_overrides, filter_enabled_tools
 from ._tool_validation import validate_realtime_tool_names
 from .agent import RealtimeAgent
 from .config import RealtimeRunConfig, RealtimeSessionModelSettings, RealtimeUserInput
@@ -111,6 +112,7 @@ from .model_inputs import (
     RealtimeModelSendSessionUpdate,
     RealtimeModelSendToolOutput,
     RealtimeModelSendUserInput,
+    _SkillToolOutput,
 )
 from .openai_realtime import OpenAIRealtimeWebSocketModel, _check_native_connection_available
 
@@ -197,6 +199,14 @@ class _PendingToolOutput:
     handoff: tuple[RealtimeAgent[Any], _AgentUpdate] | None = None
     handoff_order: int | None = None
     sending: bool = False
+    skill_owner: _RealtimeDispatchSnapshot | None = None
+
+
+@dataclasses.dataclass
+class _OutOfBandText:
+    agent: RealtimeAgent[Any]
+    transcripts: dict[str, str] = dataclasses.field(default_factory=dict)
+    run_counts: dict[str, int] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -213,6 +223,11 @@ class _RealtimeDispatchSnapshot:
     agent: RealtimeAgent[Any]
     tools: tuple[Tool, ...]
     handoffs: tuple[Handoff[Any, RealtimeAgent[Any]], ...]
+    settings: RealtimeSessionModelSettings | None = None
+    superseded: bool = False
+    selections: SkillSelections = dataclasses.field(
+        default_factory=SkillSelections, compare=False, repr=False
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -284,7 +299,7 @@ class RealtimeSession(RealtimeModelListener):
         self._pending_dispatch: asyncio.Future[_RealtimeDispatchSnapshot | None] | None = None
         self._response_admission = asyncio.Lock()
         self._waiting_tool_calls: dict[str, RealtimeModelToolCallEvent] = {}
-        self._deferred_handoffs: list[asyncio.Task[None]] | None = None
+        self._deferred_outputs: list[asyncio.Task[None]] | None = None
         self._context_wrapper = RunContextWrapper(context)
         self._event_info = RealtimeEventInfo(context=self._context_wrapper)
         self._history: list[RealtimeItem] = []
@@ -317,11 +332,13 @@ class RealtimeSession(RealtimeModelListener):
         self._interrupted_response_ids: set[str] = set()
         self._item_transcripts: dict[str, str] = {}  # item_id -> accumulated transcript
         self._item_guardrail_run_counts: dict[str, int] = {}  # item_id -> run count
+        self._out_of_band_text: dict[str, _OutOfBandText] = {}
         self._pending_output_guardrails: dict[str, _PendingOutputGuardrail] = {}
         self._latest_output_response_generation = 0
         self._active_output_response_generation: int | None = None
         self._active_output_response_id: str | None = None
         self._active_output_response_agent: RealtimeAgent[Any] | None = None
+        self._response_dispatch: _RealtimeDispatchSnapshot | None = None
         self._debounce_text_length = self._run_config.get("guardrails_settings", {}).get(
             "debounce_text_length", 100
         )
@@ -344,18 +361,19 @@ class RealtimeSession(RealtimeModelListener):
         if self._closing or self._closed:
             raise UserError("Realtime session is closed.")
         model_config = self._model_config.copy()
+        previous_dispatch_snapshot = self._current_dispatch_snapshot
+        initial_agent = self._current_agent
         initial_model_settings = await self._get_updated_model_settings_from_agent(
             starting_settings=self._model_config.get("initial_model_settings", None),
-            agent=self._current_agent,
+            agent=initial_agent,
         )
         if self._closing or self._closed:
             raise UserError("Realtime session closed during entry.")
         if self._connect_task is not None:
             raise UserError("Realtime session is already connecting.")
         model_config["initial_model_settings"] = initial_model_settings
-        previous_dispatch_snapshot = self._current_dispatch_snapshot
         initial_dispatch_snapshot = self._dispatch_snapshot_from_settings(
-            self._current_agent,
+            initial_agent,
             initial_model_settings,
         )
 
@@ -371,13 +389,18 @@ class RealtimeSession(RealtimeModelListener):
                 listener_registered = False
                 try:
                     # Check and register without suspending before connect starts.
-                    if OpenAIRealtimeWebSocketModel in type(self._model).__mro__:
+                    native = OpenAIRealtimeWebSocketModel in type(self._model).__mro__
+                    if native:
                         _check_native_connection_available(
                             cast(OpenAIRealtimeWebSocketModel, self._model), model_config
                         )
-                    # Preserve agent updates completed while the connection task was queued.
-                    if self._current_dispatch_snapshot is previous_dispatch_snapshot:
+                    # A custom model can accept an update during settings resolution or
+                    # while this task is queued. Reuse that submission without rerunning callbacks.
+                    current = self._current_dispatch_snapshot
+                    if current is previous_dispatch_snapshot:
                         self._current_dispatch_snapshot = initial_dispatch_snapshot
+                    elif current is not None and current.settings is not None:
+                        model_config["initial_model_settings"] = current.settings.copy()
                     self._model.add_listener(self)
                     listener_registered = True
                     await self._model.connect(model_config)
@@ -585,7 +608,7 @@ class RealtimeSession(RealtimeModelListener):
                     return
                 if update.order <= self._committed_agent_update:
                     return
-                self._deferred_handoffs = deferred
+                self._deferred_outputs = deferred
                 scope = _DeliveryScope(self._model, update.event, sender=asyncio.current_task())
                 pending = self._pending_dispatch = asyncio.get_running_loop().create_future()
             try:
@@ -614,7 +637,7 @@ class RealtimeSession(RealtimeModelListener):
                 if not pending.done():
                     pending.set_result(None)
                 self._pending_dispatch = None
-                self._deferred_handoffs = None
+                self._deferred_outputs = None
             if self._closing or self._closed:
                 return
             self._current_agent = update.snapshot.agent
@@ -633,6 +656,13 @@ class RealtimeSession(RealtimeModelListener):
                 *(asyncio.shield(task) for task in deferred), return_exceptions=True
             )
 
+    def _text_response_mode(
+        self, response_id: str | None
+    ) -> Literal["standalone", "parallel"] | None:
+        if response_id is not None and isinstance(self._model, OpenAIRealtimeWebSocketModel):
+            return self._model._out_of_band_text_mode(response_id)
+        return None
+
     async def _admit_model_event(
         self, event: RealtimeModelEvent
     ) -> _RealtimeDispatchSnapshot | None:
@@ -643,10 +673,16 @@ class RealtimeSession(RealtimeModelListener):
             # A later delta or end can arrive after settlement but before the start resumes.
             # Callbacks awaited by the sender must not wait behind its independent reader.
             agent = self._current_agent
+            origin = self._current_dispatch_snapshot
             async with nullcontext() if blocking else self._response_admission:
                 if event.type == "turn_ended" or self._closing or self._closed:
                     return None
-                if self._active_output_response_generation is not None:
+                text_mode = self._text_response_mode(event.response_id)
+                if text_mode is not None:
+                    # Bind on the first delta if a raw listener prevented turn_started delivery.
+                    if event.response_id in self._out_of_band_text:
+                        return None
+                elif self._active_output_response_generation is not None:
                     if event.type != "turn_started":
                         if self._active_output_response_id is None:
                             self._active_output_response_id = event.response_id
@@ -658,7 +694,8 @@ class RealtimeSession(RealtimeModelListener):
                         return None
 
                 # Supersede older guardrail feedback immediately, even during a settings write.
-                self._latest_output_response_generation += 1
+                if text_mode != "parallel":
+                    self._latest_output_response_generation += 1
                 generation = self._latest_output_response_generation
                 if pending is not None and not blocking:
                     committed = await asyncio.shield(pending)
@@ -666,6 +703,12 @@ class RealtimeSession(RealtimeModelListener):
                         return None
                     if committed is not None:
                         agent = committed.agent
+                        origin = committed
+                if text_mode is not None and event.response_id is not None:
+                    self._out_of_band_text[event.response_id] = _OutOfBandText(agent)
+                    if text_mode == "parallel":
+                        return None
+                self._response_dispatch = origin
                 self._active_output_response_generation = generation
                 self._active_output_response_id = event.response_id
                 self._active_output_response_agent = agent
@@ -683,6 +726,8 @@ class RealtimeSession(RealtimeModelListener):
         if self._closing or self._closed:
             return
 
+        origin = self._response_dispatch
+        response_id = self._active_output_response_id
         if not await self._put_event(RealtimeRawModelEvent(data=event, info=self._event_info)):
             return
         if self._closing or self._closed:
@@ -716,6 +761,27 @@ class RealtimeSession(RealtimeModelListener):
         elif event.type == "function_call":
             if dispatch_snapshot is not None and dispatch_snapshot.agent is not agent_snapshot:
                 dispatch_snapshot = None
+            # Plain streams without turn events retain their original receipt semantics.
+            # Once turns are tracked, even a plain replacement must match the active response.
+            stale = origin is not None and origin is not dispatch_snapshot
+            if event.response_id is not None:
+                require_turn = bool(
+                    self._latest_output_response_generation
+                    or agent_snapshot._skill_plan.skills
+                    or agent_snapshot.mcp_servers
+                    or agent_snapshot._skill_plan.plugins.count
+                )
+                if require_turn and event.response_id != response_id:
+                    stale = True
+                if isinstance(
+                    self._model, OpenAIRealtimeWebSocketModel
+                ) and not self._model._accepts_tool_response(
+                    event.response_id, require_turn=require_turn
+                ):
+                    stale = True
+            # Keep ordinary reservation, retry and completion semantics for a refused call.
+            if dispatch_snapshot is not None and stale:
+                dispatch_snapshot = dataclasses.replace(dispatch_snapshot, superseded=True)
             if self._async_tool_calls:
                 self._enqueue_tool_call_task(
                     event, agent_snapshot, dispatch_snapshot, update_order=update_order
@@ -887,6 +953,8 @@ class RealtimeSession(RealtimeModelListener):
             self._model_stream_ended = True
             self._wake_event_iterators()
         elif event.type == "turn_started":
+            if self._text_response_mode(event.response_id) == "parallel":
+                return
             await self._put_event(
                 RealtimeAgentStartEvent(
                     agent=self._active_output_response_agent or agent_snapshot,
@@ -910,6 +978,7 @@ class RealtimeSession(RealtimeModelListener):
                             output_response_generation=pending.output_response_generation,
                             is_audio_output=pending.is_audio_output,
                         )
+                self._out_of_band_text.pop(response_id, None)
                 self._finish_response_guardrail_lifecycle(response_id)
 
             is_active_response_ended = (
@@ -927,6 +996,7 @@ class RealtimeSession(RealtimeModelListener):
                 self._active_output_response_generation = None
                 self._active_output_response_id = None
                 self._active_output_response_agent = None
+                self._response_dispatch = None
 
                 await self._put_event(
                     RealtimeAgentEndEvent(
@@ -1215,14 +1285,14 @@ class RealtimeSession(RealtimeModelListener):
         self._pending_tool_outputs[call_id] = pending_output
         pending_output.sending = True
         if (
-            pending_output.handoff is not None
+            (pending_output.handoff is not None or pending_output.skill_owner is not None)
             and not self._async_tool_calls
             and self._blocks_agent_update()
         ):
             # The sender may be awaiting this listener. Only defer the competing send.
             task = asyncio.create_task(self._complete_pending_output(pending_output))
-            if self._deferred_handoffs is not None:
-                self._deferred_handoffs.append(task)
+            if self._deferred_outputs is not None:
+                self._deferred_outputs.append(task)
             self._tool_call_tasks.add(task)
             task.add_done_callback(self._on_tool_call_task_done)
             return
@@ -1266,13 +1336,35 @@ class RealtimeSession(RealtimeModelListener):
             pending_output.start_response = False
         if self._closing or self._closed:
             return False
-        await self._model.send_event(
-            RealtimeModelSendToolOutput(
-                tool_call=pending_output.tool_call,
-                output=pending_output.output,
-                start_response=pending_output.start_response,
-            )
+        event = RealtimeModelSendToolOutput(
+            tool_call=pending_output.tool_call,
+            output=pending_output.output,
+            start_response=pending_output.start_response,
         )
+        if owner := pending_output.skill_owner:
+
+            def response_gate() -> bool | asyncio.Future[_RealtimeDispatchSnapshot | None]:
+                if self._closing or self._closed or self._current_dispatch_snapshot is not owner:
+                    return False
+                return self._pending_dispatch if self._pending_dispatch is not None else True
+
+            # An unsent update leaves the original reader eligible. A retry or a newer
+            # submission can change the owner while this call waits for settlement.
+            decision = response_gate()
+            while not isinstance(decision, bool):
+                await asyncio.shield(decision)
+                decision = response_gate()
+            if not decision:
+                if self._closing or self._closed:
+                    return False
+                pending_output.tool_end_event = None
+                event.output = "Skill lookup superseded by an agent update."
+                event.start_response = False
+            elif isinstance(self._model, OpenAIRealtimeWebSocketModel):
+                event = _SkillToolOutput(
+                    event.tool_call, event.output, event.start_response, response_gate
+                )
+        await self._model.send_event(event)
         return True
 
     async def _resolve_approval_rejection_message(
@@ -1541,6 +1633,16 @@ class RealtimeSession(RealtimeModelListener):
                 return
 
             snapshot = await self._resolve_dispatch_snapshot(agent, dispatch_snapshot)
+            if snapshot.superseded:
+                await self._send_tool_output_completion(
+                    _PendingToolOutput(
+                        tool_call=event,
+                        output="Tool call superseded by an agent update.",
+                        start_response=False,
+                    )
+                )
+                mark_completed = True
+                return
             snapshot = await self._filter_enabled_dispatch_snapshot(snapshot)
             if self._closing or self._closed:
                 return
@@ -1635,11 +1737,13 @@ class RealtimeSession(RealtimeModelListener):
                 if self._closing or self._closed:
                     return
 
-                result = await invoke_function_tool(
-                    function_tool=func_tool,
-                    context=tool_context,
-                    arguments=event.arguments,
-                )
+                # A late read can finish after update_agent() has committed a different catalog.
+                with skill_selection_scope(snapshot.selections):
+                    result = await invoke_function_tool(
+                        function_tool=func_tool,
+                        context=tool_context,
+                        arguments=event.arguments,
+                    )
                 if self._closing or self._closed:
                     return
 
@@ -1656,6 +1760,9 @@ class RealtimeSession(RealtimeModelListener):
                     _PendingToolOutput(
                         tool_call=event,
                         output=_serialize_tool_output(result),
+                        skill_owner=dispatch_snapshot
+                        if agent._is_skill_reader(func_tool) is True
+                        else None,
                         start_response=True,
                         tool_end_event=RealtimeToolEnd(
                             info=self._event_info,
@@ -2114,6 +2221,15 @@ class RealtimeSession(RealtimeModelListener):
             # Interrupt the model
             if self._closing or self._closed:
                 return False
+            # A parallel text check can cancel its response without changing the voice turn.
+            if not is_audio_output and self._text_response_mode(response_id) == "parallel":
+                await self._model.send_event(
+                    RealtimeModelSendInterrupt(response_id=response_id, cancel_response_only=True)
+                )
+                return True
+            if not is_audio_output and output_response_generation is None:
+                # The parallel response ended while its check was running.
+                return True
             if output_response_generation is None:
                 await self._model.send_event(RealtimeModelSendInterrupt(force_response_cancel=True))
             else:
@@ -2176,23 +2292,30 @@ class RealtimeSession(RealtimeModelListener):
         output_response_generation: int | None = None,
         is_audio_output: bool = True,
     ) -> None:
-        if item_id not in self._item_transcripts:
-            self._item_transcripts[item_id] = ""
-            self._item_guardrail_run_counts[item_id] = 0
+        transcripts = self._item_transcripts
+        run_counts = self._item_guardrail_run_counts
+        if not is_audio_output and (side := self._out_of_band_text.get(response_id)):
+            transcripts = side.transcripts
+            run_counts = side.run_counts
+            agent_snapshot = side.agent
+            # A delayed parallel text check must not inherit the voice turn generation.
+            if self._text_response_mode(response_id) == "parallel":
+                output_response_generation = None
+        if item_id not in transcripts:
+            transcripts[item_id] = ""
+            run_counts[item_id] = 0
 
-        self._item_transcripts[item_id] += delta
-        current_length = len(self._item_transcripts[item_id])
+        transcripts[item_id] += delta
+        current_length = len(transcripts[item_id])
         threshold = self._debounce_text_length
-        next_run_threshold = (self._item_guardrail_run_counts[item_id] + 1) * threshold
+        next_run_threshold = (run_counts[item_id] + 1) * threshold
 
         if current_length >= next_run_threshold:
             self._pending_output_guardrails.pop(item_id, None)
             crossed_thresholds = current_length // threshold if threshold > 0 else 1
-            self._item_guardrail_run_counts[item_id] = max(
-                self._item_guardrail_run_counts[item_id] + 1, crossed_thresholds
-            )
+            run_counts[item_id] = max(run_counts[item_id] + 1, crossed_thresholds)
             self._enqueue_guardrail_task(
-                self._item_transcripts[item_id],
+                transcripts[item_id],
                 response_id,
                 agent_snapshot=agent_snapshot,
                 output_response_generation=output_response_generation,
@@ -2200,7 +2323,7 @@ class RealtimeSession(RealtimeModelListener):
             )
         elif delta:
             self._pending_output_guardrails[item_id] = _PendingOutputGuardrail(
-                text=self._item_transcripts[item_id],
+                text=transcripts[item_id],
                 response_id=response_id,
                 agent_snapshot=agent_snapshot,
                 output_response_generation=output_response_generation,
@@ -2418,8 +2541,10 @@ class RealtimeSession(RealtimeModelListener):
         self._active_output_response_generation = None
         self._active_output_response_id = None
         self._active_output_response_agent = None
+        self._response_dispatch = None
         self._item_transcripts.clear()
         self._item_guardrail_run_counts.clear()
+        self._out_of_band_text.clear()
         self._pending_output_guardrails.clear()
         self._guardrail_tasks_by_response_id.clear()
         self._responses_awaiting_guardrail_cleanup.clear()
@@ -2463,6 +2588,7 @@ class RealtimeSession(RealtimeModelListener):
     ) -> _RealtimeDispatchSnapshot:
         return _RealtimeDispatchSnapshot(
             agent=agent,
+            settings=settings.copy(),
             tools=tuple(settings.get("tools", [])),
             handoffs=tuple(
                 cast(list[Handoff[Any, RealtimeAgent[Any]]], settings.get("handoffs", []))
@@ -2499,6 +2625,7 @@ class RealtimeSession(RealtimeModelListener):
         )
         return _RealtimeDispatchSnapshot(
             agent=snapshot.agent,
+            selections=snapshot.selections,
             tools=tuple(tools),
             handoffs=tuple(cast(list[Handoff[Any, RealtimeAgent[Any]]], handoffs)),
         )
@@ -2525,19 +2652,9 @@ class RealtimeSession(RealtimeModelListener):
 
         # Apply starting settings (from model config) next
         if starting_settings:
-            updated_settings.update(starting_settings)
-            if "tools" in starting_settings:
-                updated_settings["tools"] = await filter_enabled_tools(
-                    updated_settings.get("tools") or [],
-                    self._context_wrapper,
-                    agent,
-                )
-            if "handoffs" in starting_settings:
-                updated_settings["handoffs"] = await filter_enabled_handoffs(
-                    updated_settings.get("handoffs") or [],
-                    self._context_wrapper,
-                    agent,
-                )
+            await apply_settings_overrides(
+                updated_settings, starting_settings, self._context_wrapper, agent
+            )
         validate_realtime_tool_names(
             updated_settings.get("tools", []),
             updated_settings.get("handoffs", []),

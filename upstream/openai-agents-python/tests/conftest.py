@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Iterator, Mapping, MutableMapping
 
 import pytest
 
@@ -42,6 +43,9 @@ def _remove_ambient_proxy_environment(environment: MutableMapping[str, str]) -> 
 
 
 _remove_ambient_proxy_environment(os.environ)
+# Keep worker collection offline and independent of optional legacy A2A telemetry.
+os.environ["LITELLM_OFFLINE_MODE"] = "true"
+os.environ["OTEL_INSTRUMENTATION_A2A_SDK_ENABLED"] = "false"
 
 
 def _running_in_nested_codex_macos_sandbox(
@@ -83,6 +87,22 @@ if sys.platform == "win32":
             "sandbox/test_workspace_jsonl_sink.py",
         ]
     )
+
+
+@pytest.fixture
+def subprocess_loop() -> Iterator[asyncio.AbstractEventLoop]:
+    # Modal installs a selector policy on Windows, which cannot start subprocesses.
+    loop: asyncio.AbstractEventLoop
+    if sys.platform == "win32":
+        loop = asyncio.ProactorEventLoop()
+    else:
+        loop = asyncio.new_event_loop()
+    try:
+        yield loop
+    finally:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.run_until_complete(loop.shutdown_default_executor())
+        loop.close()
 
 
 # This fixture will run once before any tests are executed

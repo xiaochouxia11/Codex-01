@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Container, Iterator, Mapping, Sequence
+from contextlib import suppress
 from copy import copy, deepcopy
 from dataclasses import replace
 from typing import Any, TypeVar, cast
@@ -1172,6 +1173,32 @@ def _completed_tool_step_items(
     ]
 
 
+def _has_local_renewal(state: RunState[Any]) -> bool:
+    step = state._current_step
+    return isinstance(step, NextStepRunAgain) and step.renewal_input_id is not None
+
+
+def _retain_renewal_response(
+    state: RunState[Any] | None,
+    response: ModelResponse,
+    processed: ProcessedResponse,
+    *,
+    hooks_started: bool = True,
+) -> bool:
+    """Recover a validated local renewal after queue settlement or an end hook fails."""
+    if state is None or not _has_local_renewal(state):
+        return False
+    state._model_responses = [*state._model_responses, response]
+    state._last_processed_response = processed
+    state._current_step = NextStepInterruption(
+        interruptions=list(processed.interruptions),
+        response_accepted=True,
+        llm_end_hooks_started=hooks_started,
+    )
+    state._clear_generated_items_last_processed_marker()
+    return True
+
+
 async def execute_tools_and_side_effects(
     *,
     bindings: AgentBindings[TContext],
@@ -1224,6 +1251,14 @@ async def execute_tools_and_side_effects(
     if processed_response.has_tools_or_approvals_to_run():
         validate_tool_settings(public_agent, run_config, bindings.model_settings_overrides)
     _check_selected_handoff(processed_response.handoffs, run_config)
+    # A read earlier in this batch must not make an ineligible call eligible for approval.
+    if processed_response.functions and (skills := public_agent._skill_plan.skills):
+        for run in processed_response.functions:
+            if run.function_tool is skills.script_tool:
+                call_id = run.tool_call.call_id
+                skills.bind_script_selection(
+                    call_id, processed_response.skill_script_selections.get(call_id)
+                )
     plan = _build_plan_for_fresh_turn(
         processed_response=processed_response,
         agent=public_agent,
@@ -1394,6 +1429,7 @@ async def execute_tools_and_side_effects(
             processed_response=processed_response,
         )
 
+    finalizing_answer = False
     try:
         await _append_mcp_callback_results(
             agent=public_agent,
@@ -1485,6 +1521,7 @@ async def execute_tools_and_side_effects(
                     if handler_result.include_in_history:
                         output_text = format_final_output_text(public_agent, final_output)
                         new_step_items.append(create_message_output_item(public_agent, output_text))
+                    finalizing_answer = True
                     return await execute_final_output_call(
                         public_agent=public_agent,
                         original_input=original_input,
@@ -1569,6 +1606,7 @@ async def execute_tools_and_side_effects(
                 else:
                     final_output = potential_final_output_text or ""
                     accepts_followup = True
+                finalizing_answer = True
                 return await execute_final_output_call(
                     public_agent=public_agent,
                     original_input=original_input,
@@ -1583,8 +1621,16 @@ async def execute_tools_and_side_effects(
                     tool_output_guardrail_results=tool_output_guardrail_results,
                 )
 
-    except Exception:
-        _publish_completed_tools()
+    except (Exception, asyncio.CancelledError) as error:
+        # Preserve the complete answer if finalization failed before any local work.
+        if (
+            finalizing_answer
+            and not processed_response.has_tools_or_approvals_to_run()
+            and _retain_renewal_response(run_state, new_response, processed_response)
+        ):
+            raise
+        if not isinstance(error, asyncio.CancelledError):
+            _publish_completed_tools()
         raise
 
     return SingleStepResult(
@@ -2742,7 +2788,7 @@ async def resolve_interrupted_turn(
         ]
     resolved_function_tools = [tool for tool in resolved_tools if isinstance(tool, FunctionTool)]
     local_function_tool_ids = {
-        id(tool) for tool in execution_agent.tools if isinstance(tool, FunctionTool)
+        id(tool) for tool in execution_agent._local_tools() if isinstance(tool, FunctionTool)
     }
     available_function_tools = [
         tool for tool in resolved_function_tools if id(tool) in local_function_tool_ids
@@ -2824,6 +2870,15 @@ async def resolve_interrupted_turn(
         run_config=replace(run_config, tool_not_found_behavior="return_error_to_model"),
         allow_apply_patch_function_fallback=False,
     )
+    # Completed reads were excluded above. A pending name has no durable source revision.
+    if skill_binding := execution_agent._skill_plan.skills:
+        if any(
+            run.function_tool is reader
+            for run in classified.functions
+            for reader in skill_binding.tools
+            if reader is not skill_binding.script_tool
+        ):
+            raise UserError("Cannot resume a pending direct skill request. Select the skill again.")
     current_functions = {run.tool_call.call_id: run for run in classified.functions}
     current_handoffs = {run.tool_call.call_id: run for run in classified.handoffs}
     current_missing = {run.tool_call.call_id: run for run in classified.function_tools_not_found}
@@ -3030,6 +3085,15 @@ async def resolve_interrupted_turn(
                     "Cannot resume a local MCP tool call with a missing or different recipient "
                     "binding. Restore the original MCP server configuration and tool listing, "
                     "or start a new run."
+                )
+            if (
+                skill_binding is not None
+                and current_function.function_tool is skill_binding.script_tool
+                and approval_record is not None
+                and approval_status is True
+            ):
+                skill_binding.bind_script_selection(
+                    call_id, processed_response.skill_script_selections.get(call_id), approved=True
                 )
             reconciled_functions.append(_rebind_function_run(stale_function, current_function))
             continue
@@ -4467,7 +4531,17 @@ def _classify_model_response(
             )
             functions.append(function_run)
 
+    # Snapshot eligible calls before parallel reads or deferred validation can intervene.
+    selections: dict[str, str] = {}
+    if functions and (skills := agent._skill_plan.skills) and skills.script_tool is not None:
+        for run in functions:
+            if run.function_tool is skills.script_tool:
+                pin = skills.selected_script(run.tool_call.arguments)
+                if pin is not None:
+                    selections[run.tool_call.call_id] = pin
+
     return ProcessedResponse(
+        skill_script_selections=selections,
         new_items=items,
         handoffs=run_handoffs,
         functions=functions,
@@ -4601,6 +4675,7 @@ async def get_single_step_result_from_response(
     tool_use_tracker,
     error_handlers: RunErrorHandlers[TContext] | None = None,
     server_manages_conversation: bool = False,
+    settle_input: Callable[[], Awaitable[None]] | None = None,
     after_invocation_validation: Callable[[ProcessedResponse | None, set[int]], Awaitable[bool]]
     | None = None,
     before_side_effects: Callable[[], Awaitable[None]] | None = None,
@@ -4611,63 +4686,90 @@ async def get_single_step_result_from_response(
     on_tool_error_selected: Callable[[], None] | None = None,
 ) -> SingleStepResult:
     item_agent = bindings.public_agent
-    # Even a classification error can invoke a response hook.
-    validate_provider_output(new_response)
-    try:
-        processed_response = process_model_response(
-            agent=item_agent,
-            all_tools=all_tools,
-            response=new_response,
-            output_schema=output_schema,
-            handoffs=handoffs,
-            existing_items=pre_step_items,
-            run_config=run_config,
-            server_manages_conversation=server_manages_conversation,
-            server_managed_input_items=(
-                ItemHelpers.input_to_new_input_list(original_input)
-                if server_manages_conversation
-                else None
-            ),
-        )
-    except ModelBehaviorError:
-        _preflight_response_invocations_after_processing_error(
-            response=new_response,
-            all_tools=all_tools,
-            handoffs=handoffs,
-            context_wrapper=context_wrapper,
-        )
-        if after_invocation_validation is not None:
-            await after_invocation_validation(None, set())
-        raise
 
-    _register_tool_call_items(
-        context_wrapper,
-        pre_step_items,
-        validate_invocations=False,
-    )
-    try:
-        skipped_raw_item_ids = _dedupe_processed_response_invocations(
-            processed_response,
-            context_wrapper=context_wrapper,
-            existing_items=pre_step_items,
-        )
-    except ModelBehaviorError:
+    async def classify(
+        *, recovering: bool = False
+    ) -> tuple[ProcessedResponse, set[int], SingleStepResult | None]:
+        # Even a classification error can invoke a response hook.
+        validate_provider_output(new_response)
         try:
-            span = get_current_span()
-            if span is not None and isinstance(span.span_data, TurnSpanData) and span.error is None:
-                span.set_error(SpanError(message="Invalid tool call", data={}))
-        except Exception:
-            # Tracing must not replace the invocation-validation error.
-            pass
-        raise
+            processed_response = process_model_response(
+                agent=item_agent,
+                all_tools=all_tools,
+                response=new_response,
+                output_schema=output_schema,
+                handoffs=handoffs,
+                existing_items=pre_step_items,
+                run_config=run_config,
+                server_manages_conversation=server_manages_conversation,
+                server_managed_input_items=(
+                    ItemHelpers.input_to_new_input_list(original_input)
+                    if server_manages_conversation
+                    else None
+                ),
+            )
+        except ModelBehaviorError:
+            _preflight_response_invocations_after_processing_error(
+                response=new_response,
+                all_tools=all_tools,
+                handoffs=handoffs,
+                context_wrapper=context_wrapper,
+            )
+            if not recovering and after_invocation_validation is not None:
+                await after_invocation_validation(None, set())
+            raise
 
-    checkpoint = (
-        _checkpoint_step(original_input, pre_step_items, new_response, processed_response)
-        if new_response.checkpoint_reason
-        else None
-    )
+        _register_tool_call_items(
+            context_wrapper,
+            pre_step_items,
+            validate_invocations=False,
+        )
+        try:
+            skipped_raw_item_ids = _dedupe_processed_response_invocations(
+                processed_response,
+                context_wrapper=context_wrapper,
+                existing_items=pre_step_items,
+            )
+        except ModelBehaviorError:
+            try:
+                span = get_current_span()
+                if (
+                    span is not None
+                    and isinstance(span.span_data, TurnSpanData)
+                    and span.error is None
+                ):
+                    span.set_error(SpanError(message="Invalid tool call", data={}))
+            except Exception:
+                # Tracing must not replace the invocation-validation error.
+                pass
+            raise
+
+        checkpoint = (
+            _checkpoint_step(original_input, pre_step_items, new_response, processed_response)
+            if new_response.checkpoint_reason
+            else None
+        )
+        return processed_response, skipped_raw_item_ids, checkpoint
+
+    if settle_input is not None:
+        try:
+            await settle_input()
+            _raise_if_stopped()
+        except BaseException:
+            if run_state is not None and _has_local_renewal(run_state):
+                # Keep the queue failure primary if the response also fails validation.
+                with suppress(Exception):
+                    received, _, _ = await classify(recovering=True)
+                    _retain_renewal_response(run_state, new_response, received, hooks_started=False)
+            raise
+
+    processed_response, skipped_raw_item_ids, checkpoint = await classify()
     if after_invocation_validation is not None:
-        await after_invocation_validation(processed_response, skipped_raw_item_ids)
+        try:
+            await after_invocation_validation(processed_response, skipped_raw_item_ids)
+        except BaseException:
+            _retain_renewal_response(run_state, new_response, processed_response)
+            raise
 
     if before_side_effects is not None:
         await before_side_effects()

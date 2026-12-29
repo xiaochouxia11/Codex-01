@@ -8,9 +8,11 @@ import json
 import math
 import os
 import time
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, replace
 from typing import Annotated, Any, Literal, TypeAlias, cast
+from urllib.parse import parse_qs
 
 import pydantic
 import websockets
@@ -101,6 +103,7 @@ from agents.util._types import MaybeAwaitable
 
 from .. import _debug
 from ..exceptions import UserError, _mark_error_data_redacted
+from ..items import _escape_tool_output_surrogates
 from ..logger import log_model_and_tool_action_warning, logger
 from ..models._openai_websocket import (
     await_openai_websocket_handshake,
@@ -110,7 +113,10 @@ from ..run_context import RunContextWrapper, TContext
 from ..tracing import get_trace_provider
 from ..usage import Usage
 from ..version import __version__
-from ._tool_filtering import filter_enabled_tools, filter_statically_enabled_tools
+from ._tool_filtering import (
+    apply_settings_overrides,
+    filter_statically_enabled_tools,
+)
 from ._tool_validation import validate_realtime_tool_names
 from .agent import RealtimeAgent
 from .config import (
@@ -118,7 +124,7 @@ from .config import (
     RealtimeRunConfig,
     RealtimeSessionModelSettings,
 )
-from .handoffs import collect_enabled_handoffs, filter_enabled_handoffs
+from .handoffs import collect_enabled_handoffs
 from .items import RealtimeMessageItem, RealtimeToolCallItem
 from .model import (
     _DELIVERY_SCOPES,
@@ -160,6 +166,8 @@ from .model_inputs import (
     RealtimeModelSendSessionUpdate,
     RealtimeModelSendToolOutput,
     RealtimeModelSendUserInput,
+    _ResponseGate,
+    _SkillToolOutput,
 )
 
 FormatInput: TypeAlias = str | AudioPCM | AudioPCMU | AudioPCMA | Mapping[str, Any] | None
@@ -244,9 +252,11 @@ class _ResponseCreateSequencer:
         self._ongoing_response_id: str | None = None
         self._response_control: Literal["free", "create_requested", "cancel_requested"] = "free"
         self._active_cancel_token: object | None = None
+        # Track text responses until their own done, even after the default turn ends.
+        self._out_of_band_text: dict[str, object | None] = {}
         self._response_create_request_version = 0
         self._response_create_event_counter = 0
-        self._pending_request_versions: set[int] = set()
+        self._pending_requests: dict[int, _ResponseGate | None] = {}
         self._manual_response_create_versions: set[int] = set()
         self._pending_response_create: _PendingResponseCreate | None = None
         self._condition = asyncio.Condition()
@@ -272,7 +282,7 @@ class _ResponseCreateSequencer:
         )
 
     def _next_pending_request_version(self) -> int | None:
-        return min(self._pending_request_versions) if self._pending_request_versions else None
+        return min(self._pending_requests) if self._pending_requests else None
 
     def _auto_response_create_target_version(self, request_version: int) -> int:
         next_manual_version = min(
@@ -283,15 +293,11 @@ class _ResponseCreateSequencer:
             ),
             default=None,
         )
-        if next_manual_version is None:
-            eligible_versions = self._pending_request_versions
-        else:
-            eligible_versions = {
-                version
-                for version in self._pending_request_versions
-                if version < next_manual_version
-            }
-        return max(eligible_versions)
+        return max(
+            version
+            for version in self._pending_requests
+            if next_manual_version is None or version < next_manual_version
+        )
 
     def set_ongoing_response_for_test(self, value: bool) -> None:
         self._ongoing_response = value
@@ -305,17 +311,44 @@ class _ResponseCreateSequencer:
             self._response_control = control
             self._condition.notify_all()
 
-    async def mark_response_created(self, response_id: str | None = None) -> None:
+    def text_response_mode(self, response_id: str) -> Literal["standalone", "parallel"] | None:
+        if response_id not in self._out_of_band_text:
+            return None
+        return "standalone" if response_id == self._ongoing_response_id else "parallel"
+
+    def sole_parallel_text_id(self) -> str | None:
+        if len(self._out_of_band_text) != 1:
+            return None
+        response_id = next(iter(self._out_of_band_text))
+        return response_id if response_id != self._ongoing_response_id else None
+
+    async def mark_response_created(
+        self, response_id: str | None = None, *, out_of_band_text: bool = False
+    ) -> bool:
         async with self._condition:
+            if out_of_band_text and response_id is not None:
+                self._out_of_band_text[response_id] = None
+                # A standalone request still occupies a slot until a default response takes over.
+                if (
+                    self._ongoing_response_id is not None
+                    and self.text_response_mode(self._ongoing_response_id) is None
+                ):
+                    return False
             self._ongoing_response = True
             self._ongoing_response_id = response_id
             self._pending_response_create = None
             self._response_control = "free"
             self._active_cancel_token = None
             self._condition.notify_all()
+            return True
 
     async def mark_response_done(self, response_id: str | None = None) -> None:
         async with self._condition:
+            ended_id = response_id if response_id is not None else self._ongoing_response_id
+            if ended_id is not None and ended_id in self._out_of_band_text:
+                del self._out_of_band_text[ended_id]
+                if ended_id != self._ongoing_response_id:
+                    return
             if (
                 response_id is not None
                 and self._ongoing_response_id is not None
@@ -334,7 +367,8 @@ class _ResponseCreateSequencer:
             self._ongoing_response = False
             self._ongoing_response_id = None
             self._pending_response_create = None
-            self._pending_request_versions.clear()
+            self._out_of_band_text.clear()
+            self._pending_requests.clear()
             self._manual_response_create_versions.clear()
             self._response_create_request_version = 0
             self._response_create_event_counter = 0
@@ -342,11 +376,13 @@ class _ResponseCreateSequencer:
             self._active_cancel_token = None
             self._condition.notify_all()
 
-    async def reserve_response_create_request(self, *, manual: bool = False) -> int:
+    async def reserve_response_create_request(
+        self, *, manual: bool = False, gate: _ResponseGate | None = None
+    ) -> int:
         async with self._condition:
             self._response_create_request_version += 1
             request_version = self._response_create_request_version
-            self._pending_request_versions.add(request_version)
+            self._pending_requests[request_version] = gate
             if manual:
                 self._manual_response_create_versions.add(request_version)
             self._condition.notify_all()
@@ -363,7 +399,7 @@ class _ResponseCreateSequencer:
                 return False
             # The caller only uses the no-event-id path for response.create-like
             # server errors, so clearing here won't release unrelated requests.
-            self._pending_request_versions.discard(self._pending_response_create.request_version)
+            self._pending_requests.pop(self._pending_response_create.request_version, None)
             if self._pending_response_create.is_manual:
                 self._manual_response_create_versions.discard(
                     self._pending_response_create.request_version
@@ -374,13 +410,22 @@ class _ResponseCreateSequencer:
             return True
 
     async def wait_for_response_create_slot(
-        self, request_version: int, *, manual: bool = False, event_id: str | None = None
+        self,
+        request_version: int,
+        *,
+        manual: bool = False,
+        event_id: str | None = None,
     ) -> _PendingResponseCreate | None:
+        update: Awaitable[object] | None = None
         while True:
+            if update is not None:
+                # Wait outside the lock and before reserving a slot. An automatic turn
+                # can start or finish while the session changes agents.
+                await asyncio.shield(update)
             async with self._condition:
                 await self._condition.wait_for(
                     lambda: (
-                        request_version not in self._pending_request_versions
+                        request_version not in self._pending_requests
                         or (
                             not self._ongoing_response
                             and self._response_control == "free"
@@ -388,8 +433,19 @@ class _ResponseCreateSequencer:
                         )
                     )
                 )
-                if request_version not in self._pending_request_versions:
+                if request_version not in self._pending_requests:
                     return None
+
+                gate = self._pending_requests[request_version]
+                if gate is not None:
+                    decision = gate()
+                    if not isinstance(decision, bool):
+                        update = decision
+                        continue
+                    if not decision:
+                        del self._pending_requests[request_version]
+                        self._condition.notify_all()
+                        return None
 
                 self._response_control = "create_requested"
                 resolved_event_id = event_id
@@ -415,16 +471,21 @@ class _ResponseCreateSequencer:
     async def mark_response_create_sent(self, pending: _PendingResponseCreate) -> None:
         async with self._condition:
             covered_versions = {
-                version
-                for version in self._pending_request_versions
-                if version <= pending.target_version
+                version for version in self._pending_requests if version <= pending.target_version
             }
-            self._pending_request_versions.difference_update(covered_versions)
+            for version in covered_versions:
+                del self._pending_requests[version]
             self._manual_response_create_versions.difference_update(covered_versions)
             self._condition.notify_all()
 
     async def begin_cancel_response(self, response_id: str | None = None) -> object | None:
         async with self._condition:
+            if response_id is not None and self.text_response_mode(response_id) == "parallel":
+                if self._out_of_band_text[response_id] is not None:
+                    return None
+                token = object()
+                self._out_of_band_text[response_id] = token
+                return token
             if not self._ongoing_response or self._response_control == "cancel_requested":
                 return None
             if (
@@ -436,10 +497,14 @@ class _ResponseCreateSequencer:
             cancel_token = object()
             self._response_control = "cancel_requested"
             self._active_cancel_token = cancel_token
+            if response_id is not None and response_id in self._out_of_band_text:
+                self._out_of_band_text[response_id] = cancel_token
             return cancel_token
 
-    async def release_cancel_response(self, cancel_token: object) -> None:
+    async def release_cancel_response(self, cancel_token: object, response_id: str | None) -> None:
         async with self._condition:
+            if response_id is not None and self._out_of_band_text.get(response_id) is cancel_token:
+                self._out_of_band_text[response_id] = None
             if self._active_cancel_token is not cancel_token:
                 return
             self._response_control = "free"
@@ -448,7 +513,12 @@ class _ResponseCreateSequencer:
 
     async def has_pending_response_create(self) -> bool:
         async with self._condition:
-            return bool(self._pending_request_versions) or self._pending_response_create is not None
+            # A queued reader can still be withdrawn after feedback is checked. Only an
+            # actual send or an unconditional request can stand in for guardrail recovery.
+            # If the reader survives, automatic requests coalesce when the turn ends.
+            return self._pending_response_create is not None or any(
+                gate is None for gate in self._pending_requests.values()
+            )
 
 
 def get_server_event_type_adapter() -> TypeAdapter[AllRealtimeServerEvents]:
@@ -520,19 +590,7 @@ async def _build_model_settings_from_agent(
     updated_settings["handoffs"] = handoffs or []
 
     if starting_settings:
-        updated_settings.update(starting_settings)
-        if "tools" in starting_settings:
-            updated_settings["tools"] = await filter_enabled_tools(
-                updated_settings.get("tools") or [],
-                context_wrapper,
-                agent,
-            )
-        if "handoffs" in starting_settings:
-            updated_settings["handoffs"] = await filter_enabled_handoffs(
-                updated_settings.get("handoffs") or [],
-                context_wrapper,
-                agent,
-            )
+        await apply_settings_overrides(updated_settings, starting_settings, context_wrapper, agent)
 
     if run_config and run_config.get("tracing_disabled", False):
         updated_settings["tracing"] = None
@@ -593,6 +651,11 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         self._tracing_config: RealtimeModelTracingConfig | Literal["auto"] | None = None
         self._playback_tracker: RealtimePlaybackTracker | None = None
         self._created_session: OpenAISessionCreateRequest | None = None
+        # Only errors echo the client event ID. Successes settle writes in socket order.
+        self._pending_settings: dict[str, None] | None = {}
+        self._catalog_event_id: str | None = None
+        self._confirmed_response_id: str | None = None
+        self._allow_turnless_tools = False
         self._server_event_type_adapter = get_server_event_type_adapter()
         self._call_id: str | None = None
         self._transport_config: TransportConfig | None = transport_config
@@ -649,6 +712,10 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             else:
                 url = options.get("url", f"wss://api.openai.com/v1/realtime?model={self.model}")
 
+            # Check for URL-only attachments without caching the full endpoint.
+            attached = bool(call_id) or "call_id" in parse_qs(
+                url.partition("#")[0].partition("?")[2]
+            )
             headers: dict[str, str] = {}
             if options.get("headers") is not None:
                 # For customizing request headers
@@ -667,6 +734,9 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             )
             if model_name:
                 self._model_before_override = previous_model
+            # A fresh socket can deliver plain calls without turns. An attached call may already
+            # have an active response whose tools were configured before this connection existed.
+            self._allow_turnless_tools = not attached
             self._close_requested = False
             try:
                 self._websocket_task = asyncio.create_task(self._listen_for_messages())
@@ -861,16 +931,38 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             return await self._send_user_input(event, send_if=send_if)
         return await super().send_event_if(event, send_if)
 
+    def _out_of_band_text_mode(self, response_id: str) -> Literal["standalone", "parallel"] | None:
+        return self._response_create_sequencer.text_response_mode(response_id)
+
+    def _accepts_tool_response(self, response_id: str, *, require_turn: bool) -> bool:
+        if self._pending_settings is None or self._catalog_event_id is None:
+            return False
+        if not require_turn:
+            return self._allow_turnless_tools
+        return self._confirmed_response_id == response_id
+
     async def _send_raw_message(self, event: OpenAIRealtimeClientEvent) -> None:
         """Send a raw message to the model."""
         assert self._websocket is not None, "Not connected"
+        if isinstance(event, OpenAISessionUpdateEvent):
+            if event.event_id is None:
+                event = event.model_copy(update={"event_id": uuid.uuid4().hex})
+            elif self._pending_settings is not None and event.event_id in self._pending_settings:
+                # Two pending writes with the same ID would share a single acknowledgement.
+                raise UserError("A session.update with this event_id is already pending.")
         payload = event.model_dump_json(exclude_unset=True)
         if isinstance(event, OpenAISessionUpdateEvent):
+            assert event.event_id is not None
             # The socket can write the frame before its flow-control wait completes.
             for scope in reversed(_DELIVERY_SCOPES.get()):
                 if scope.model is self and scope.update is not None:
                     scope.update_unsent = False
                     break
+            if self._pending_settings is not None:
+                self._pending_settings[event.event_id] = None
+            if "tools" in event.session.model_fields_set:
+                self._catalog_event_id = event.event_id
+                self._confirmed_response_id = None
         await self._websocket.send(payload)
 
     async def _send_raw_message_if(
@@ -889,8 +981,12 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
     ) -> None:
         await self._response_create_sequencer.set_response_control(control)
 
-    async def _mark_response_created(self, response_id: str | None = None) -> None:
-        await self._response_create_sequencer.mark_response_created(response_id)
+    async def _mark_response_created(
+        self, response_id: str | None = None, *, out_of_band_text: bool = False
+    ) -> bool:
+        return await self._response_create_sequencer.mark_response_created(
+            response_id, out_of_band_text=out_of_band_text
+        )
 
     async def _mark_response_done(self, response_id: str | None = None) -> None:
         await self._response_create_sequencer.mark_response_done(response_id)
@@ -1029,6 +1125,9 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             )
 
     async def _send_tool_output(self, event: RealtimeModelSendToolOutput) -> None:
+        output = _escape_tool_output_surrogates(event.output)
+        if output != event.output:
+            event = replace(event, output=output)
         converted = _ConversionHelper.convert_tool_output(event)
         await self._send_raw_message(converted)
 
@@ -1045,7 +1144,10 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         await self._emit_event(RealtimeModelItemUpdatedEvent(item=tool_item))
 
         if event.start_response:
-            request_version = await self._reserve_response_create_request()
+            gate = event.response_gate if isinstance(event, _SkillToolOutput) else None
+            request_version = await self._response_create_sequencer.reserve_response_create_request(
+                gate=gate
+            )
             self._start_response_create(request_version)
 
     def _get_playback_state(self) -> RealtimePlaybackState:
@@ -1294,7 +1396,9 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             )
         )
 
-    async def _handle_output_item(self, item: ConversationItem) -> None:
+    async def _handle_output_item(
+        self, item: ConversationItem, *, response_id: str | None = None
+    ) -> None:
         """Handle response output item events (function calls and messages)."""
         if item.type == "function_call" and item.status == "completed":
             tool_call = RealtimeToolCallItem(
@@ -1316,6 +1420,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                     name=item.name or "",
                     arguments=item.arguments or "",
                     id=item.id or "",
+                    response_id=response_id,
                 )
             )
         elif item.type == "message":
@@ -1401,6 +1506,10 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         self._audio_state_tracker = ModelAudioTracker()
         self._current_item_id = None
         self._created_session = None
+        self._pending_settings = {}
+        self._catalog_event_id = None
+        self._confirmed_response_id = None
+        self._allow_turnless_tools = False
         if self._playback_tracker is not None:
             self._playback_tracker.on_interrupted()
 
@@ -1425,7 +1534,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         try:
             await self._send_raw_message(cancel_event)
         except BaseException:
-            await self._response_create_sequencer.release_cancel_response(cancel_token)
+            await self._response_create_sequencer.release_cancel_response(cancel_token, response_id)
             raise
 
     def _error_matches_pending_response_create(self, error: Any) -> bool:
@@ -1436,8 +1545,32 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         message = (getattr(error, "message", None) or "").lower()
         return code == "bad_response_create" or "response.create" in message
 
+    def _settle_settings(self, outcome: AllRealtimeServerEvents | None) -> None:
+        pending = self._pending_settings
+        if not pending:
+            return
+        if outcome is not None and outcome.type == "session.updated":
+            del pending[next(iter(pending))]
+            return
+        failed = outcome.error.event_id if outcome is not None and outcome.type == "error" else None
+        if failed is None:
+            # Without attribution only a fresh connection can establish the acknowledgement order.
+            self._pending_settings = None
+            self._confirmed_response_id = None
+        elif failed in pending:
+            del pending[failed]
+            if failed == self._catalog_event_id:
+                self._catalog_event_id = None
+                self._confirmed_response_id = None
+
     async def _handle_ws_event(self, event: dict[str, Any]):
-        await self._emit_event(RealtimeModelRawServerEvent(data=event))
+        raw = RealtimeModelRawServerEvent(data=event)
+        # Record settings and response boundaries before a fallible listener can interrupt delivery.
+        kind = _server_event_type(event)
+        settings_outcome = kind in ("session.updated", "error")
+        control_event = settings_outcome or kind in ("response.created", "response.done")
+        if not control_event:
+            await self._emit_event(raw)
         # The public interface defined on this Agents SDK side (e.g., RealtimeMessageItem)
         # must be the same even after the GA migration, so this part does the conversion
         if isinstance(event, dict) and event.get("type") in (
@@ -1492,19 +1625,59 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             parsed: AllRealtimeServerEvents = self._server_event_type_adapter.validate_python(
                 validation_event
             )
-        except pydantic.ValidationError as e:
-            _log_server_event_validation_failure(event)
-            await self._emit_event(RealtimeModelErrorEvent(error=e))
-            return
         except Exception as e:
+            if settings_outcome:
+                self._settle_settings(None)
+            if control_event:
+                await self._emit_event(raw)
             _log_server_event_validation_failure(event)
-            event_type = str(_server_event_type(event))
-            exception_event = RealtimeModelExceptionEvent(
-                exception=e,
-                context=f"Failed to validate server event: {event_type}",
-            )
-            await self._emit_event(exception_event)
+            if isinstance(e, pydantic.ValidationError):
+                await self._emit_event(RealtimeModelErrorEvent(error=e))
+            else:
+                event_type = str(_server_event_type(event))
+                exception_event = RealtimeModelExceptionEvent(
+                    exception=e,
+                    context=f"Failed to validate server event: {event_type}",
+                )
+                await self._emit_event(exception_event)
             return
+
+        # An omitted conversation_id also parses as None. Only explicit null is out of band.
+        out_of_band = (
+            parsed.type in ("response.created", "response.done")
+            and "conversation_id" in event["response"]
+            and parsed.response.conversation_id is None
+        )
+        response_id: str | None = None
+        if settings_outcome:
+            self._settle_settings(parsed)
+        elif parsed.type == "response.created":
+            self._allow_turnless_tools = False
+            pending = self._pending_settings
+            catalog = self._catalog_event_id
+            # A later acknowledgement cannot change the catalog of this response.
+            confirmed = pending is not None and catalog is not None and catalog not in pending
+            if await self._mark_response_created(
+                parsed.response.id,
+                out_of_band_text=out_of_band and parsed.response.output_modalities == ["text"],
+            ):
+                self._confirmed_response_id = parsed.response.id if confirmed else None
+        elif parsed.type == "response.done":
+            response_id = getattr(parsed.response, "id", None)
+            if (
+                response_id is None
+                and out_of_band
+                and parsed.response.output_modalities in (None, ["text"])
+            ):
+                # Resolve an unambiguous end once for sequencing, tools and session cleanup.
+                response_id = self._response_create_sequencer.sole_parallel_text_id()
+            if response_id is None or response_id == self._confirmed_response_id:
+                self._confirmed_response_id = None
+            if response_id is not None:
+                self._interrupted_audio_response_ids.discard(response_id)
+            await self._mark_response_done(response_id)
+        if control_event:
+            await self._emit_event(raw)
 
         if parsed.type == "response.output_audio.delta":
             await self._handle_audio_delta(parsed)
@@ -1588,13 +1761,8 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                 if not automatic_response_cancellation_enabled:
                     await self._cancel_response()
         elif parsed.type == "response.created":
-            await self._mark_response_created(parsed.response.id)
             await self._emit_event(RealtimeModelTurnStartedEvent(response_id=parsed.response.id))
         elif parsed.type == "response.done":
-            response_id = getattr(parsed.response, "id", None)
-            if response_id is not None:
-                self._interrupted_audio_response_ids.discard(response_id)
-            await self._mark_response_done(response_id)
             if parsed.response.usage is not None:
                 await self._emit_event(
                     _ConversionHelper.convert_response_usage(parsed.response.usage)
@@ -1666,7 +1834,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             parsed.type == "response.output_item.added"
             or parsed.type == "response.output_item.done"
         ):
-            await self._handle_output_item(parsed.item)
+            await self._handle_output_item(parsed.item, response_id=parsed.response_id)
         elif parsed.type == "input_audio_buffer.timeout_triggered":
             await self._emit_event(
                 RealtimeModelInputAudioTimeoutTriggeredEvent(
@@ -2021,19 +2189,7 @@ class OpenAIRealtimeSIPModel(OpenAIRealtimeWebSocketModel):
         )
 
         if overrides:
-            merged_settings.update(overrides)
-            if "tools" in overrides:
-                merged_settings["tools"] = await filter_enabled_tools(
-                    merged_settings.get("tools") or [],
-                    context_wrapper,
-                    agent,
-                )
-            if "handoffs" in overrides:
-                merged_settings["handoffs"] = await filter_enabled_handoffs(
-                    merged_settings.get("handoffs") or [],
-                    context_wrapper,
-                    agent,
-                )
+            await apply_settings_overrides(merged_settings, overrides, context_wrapper, agent)
 
         model = OpenAIRealtimeWebSocketModel()
         return model._get_session_config(merged_settings)

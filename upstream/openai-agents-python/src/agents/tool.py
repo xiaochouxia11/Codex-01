@@ -94,7 +94,7 @@ from .function_schema import (
     function_schema as function_schema,
     generate_func_documentation,
 )
-from .logger import log_tool_action_warning, logger
+from .logger import log_model_and_tool_action_warning, log_tool_action_warning, logger
 from .run_context import RunContextWrapper
 from .run_internal.run_cancellation import (
     _await_timed_tool,
@@ -108,6 +108,7 @@ from .run_internal.run_cancellation import (
     _require_tool_output,
     _run_cleanup,
 )
+from .run_internal.script_sessions import script_invocation
 from .strict_schema import _copy_json_schema, ensure_strict_json_schema
 from .tool_context import ToolContext
 from .tool_guardrails import ToolInputGuardrail, ToolOutputGuardrail
@@ -2134,7 +2135,10 @@ def _build_handled_function_tool_error_handler(
                 if include_tool_name_in_log_messages
                 else log_label
             )
-            if include_input_json_in_logs:
+            # Any tool can run an agent and propagate a provider error containing model data.
+            if _debug.DONT_LOG_MODEL_DATA:
+                logger.error("%s failed", log_prefix)
+            elif include_input_json_in_logs:
                 logger.error("%s failed: %s %s", log_prefix, input_json, error, exc_info=error)
             else:
                 logger.error("%s failed: %s", log_prefix, error, exc_info=error)
@@ -2329,7 +2333,7 @@ async def maybe_invoke_function_tool_failure_error_function(
                 )
                 message = await message if inspect.isawaitable(message) else message
             except Exception as exc:
-                log_tool_action_warning(logger, "Tool error formatter failed", exc)
+                log_model_and_tool_action_warning(logger, "Tool error formatter failed", exc)
             else:
                 if isinstance(message, str):
                     return message
@@ -2485,8 +2489,9 @@ async def _invoke_function_tool_with_metadata(
     invoke_context = _get_function_tool_invoke_context(function_tool, context)
     timeout_seconds = function_tool.timeout_seconds
 
-    def invoke() -> Awaitable[Any]:
-        return function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
+    async def invoke() -> Any:
+        with script_invocation():
+            return await function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
 
     async def invoke_scoped() -> Any:
         with producer if producer is not None else nullcontext():
@@ -3058,10 +3063,12 @@ def function_tool(
                 else:
                     result = await the_func(*args, **kwargs_dict)
             else:
+                # Mark the actual SDK worker, since applications can also copy context to a thread.
+                worker = script_invocation(worker=True)(the_func)
                 if schema.takes_context:
-                    result = await run_sync_tool(the_func, ctx, *args, **kwargs_dict)
+                    result = await run_sync_tool(worker, ctx, *args, **kwargs_dict)
                 else:
-                    result = await run_sync_tool(the_func, *args, **kwargs_dict)
+                    result = await run_sync_tool(worker, *args, **kwargs_dict)
 
             _require_tool_output()
             try:

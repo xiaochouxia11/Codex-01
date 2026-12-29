@@ -76,7 +76,11 @@ from ..items import (
     ToolApprovalItem,
     ToolCallOutputItem,
 )
-from ..logger import log_tool_action_error as _log_tool_action_error, logger
+from ..logger import (
+    contains_thinking_blocks_dump,
+    log_tool_action_error as _log_tool_action_error,
+    logger,
+)
 from ..model_settings import ModelSettings
 from ..models._persistent_reasoning import validate_agent_tool
 from ..run_config import RunConfig, ToolErrorFormatterArgs
@@ -117,7 +121,7 @@ from ..util import _coro, _error_tracing
 from ..util._approvals import evaluate_function_tool_approval
 from ..util._asyncio_tasks import _consume_future_exception, gather_with_cancel
 from ..util._custom_data import maybe_extract_custom_data, merge_custom_data
-from ..util._tool_errors import get_trace_tool_error
+from ..util._tool_errors import REDACTED_TOOL_ERROR_MESSAGE, get_trace_tool_error
 from ..util._types import MaybeAwaitable
 from ._asyncio_progress import get_function_tool_task_progress_deadline
 from .agent_bindings import AgentBindings, bind_public_agent
@@ -636,7 +640,7 @@ async def resolve_enabled_function_tools(
             return bool(await result)
         return bool(result)
 
-    function_tools = [tool for tool in agent.tools if isinstance(tool, FunctionTool)]
+    function_tools = [tool for tool in agent._local_tools() if isinstance(tool, FunctionTool)]
     if not function_tools:
         return []
 
@@ -1161,9 +1165,11 @@ def normalize_max_output_length(value: int | None) -> int | None:
 
 
 def format_shell_error(error: Exception | BaseException | Any) -> str:
-    """Best-effort stringify of shell errors to keep tool failures readable."""
+    """Keep tool failures readable without returning nested model requests as feedback."""
     if isinstance(error, Exception):
         message = str(error)
+        if contains_thinking_blocks_dump(message):
+            return REDACTED_TOOL_ERROR_MESSAGE
         return message or error.__class__.__name__
     try:
         return str(error)
@@ -1774,7 +1780,9 @@ class _FunctionToolBatchExecutor:
         )
         enabled_function_tool_ids = {id(tool) for tool in self.available_function_tools}
         configured_function_tool_ids = {
-            id(tool) for tool in self.execution_agent.tools if isinstance(tool, FunctionTool)
+            id(tool)
+            for tool in self.execution_agent._local_tools()
+            if isinstance(tool, FunctionTool)
         }
         for tool_run in self.tool_runs:
             function_tool = tool_run.function_tool
