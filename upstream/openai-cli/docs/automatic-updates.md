@@ -73,6 +73,10 @@ To return to the system copy, remove the added PATH line from your shell profile
 #### Install over SSH
 
 In an interactive Bash or zsh terminal on Debian, Ubuntu, or Fedora, paste this block.
+Setup needs curl, Python 3 and access to GitHub and Sigstore. It downloads a checksum-pinned
+GitHub CLI into a temporary directory and verifies the package against the release workflow
+before asking for `sudo`. You don't need to sign in. If publication is still underway, setup
+waits for verification. If verification fails, check network access and retry later.
 
 ```sh
 (
@@ -83,8 +87,9 @@ In an interactive Bash or zsh terminal on Debian, Ubuntu, or Fedora, paste this 
   trap 'exit 143' TERM
   printf 'Downloading the OpenAI CLI installer...\n' >&2
   curl -qfsSL --retry 3 --retry-max-time 60 --max-time 60 --proto '=https' --proto-redir '=https' \
-    -o "$installer" https://raw.githubusercontent.com/openai/openai-cli/334f332fc6a5f8298b20548d4fbbbb30c940cdc5/scripts/install-linux-release.sh || exit
-  printf '%s  %s\n' b0c05af08bd5e168366063bde36147d880f90fba337ce57fff928aa5f3633ce5 "$installer" | sha256sum --check --quiet || exit
+    -H 'Accept: application/vnd.github.raw+json' \
+    -o "$installer" https://api.github.com/repos/openai/openai-cli/git/blobs/54377bb636b1f9e59a8aaf435183a548d8c305e8 || exit
+  printf '%s  %s\n' e0f3815985d769f021694c468729a8deb655e6dd6797d0b6402fd1ca0cbbacd1 "$installer" | sha256sum --check --quiet || exit
   /bin/bash -p "$installer"
 ) && source /usr/share/openai-cli/enable-updates.sh
 ```
@@ -193,6 +198,11 @@ GitHub CLI verifies existing GitHub artifact provenance. The updater downloads p
 It supplies those bundles to `gh attestation verify`. Verification works without a GitHub login.
 Homebrew setup can use its own GitHub CLI. Linux package setup can download a verified copy for your account.
 For a standalone archive, install a compatible GitHub CLI on `PATH`.
+On macOS, use a GitHub CLI executable and parent directories protected from changes by other accounts.
+The updater checks macOS access controls and uses a private copy for verification.
+If your Homebrew directories are shared, use the [Homebrew setup helper](#set-up-automatic-updates-with-homebrew-on-macos) to select the formula directly.
+It also stores a preparation receipt as an extended attribute on the private `bin` directory.
+If a pending update lacks a matching receipt, the updater discards it and prepares a fresh copy on a later check.
 Verification requires `--bundle`, `--cert-identity`, `--source-ref`, and `--deny-self-hosted-runners` support.
 The detached helper checks required options before downloading an update.
 If GitHub CLI lacks support, bare interactive `openai` can show a manual update notice.

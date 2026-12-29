@@ -280,14 +280,14 @@ jobs:
         fi
     - name: Create release app token for this repo
       id: app-token
-      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
       with:
         app-id: ${{ secrets.RELEASE_APP_ID }}
         private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
         permission-contents: write
     - name: Create release app token for homebrew-tools
       id: tap-token
-      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
       with:
         app-id: ${{ secrets.RELEASE_APP_ID }}
         private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -331,7 +331,7 @@ jobs:
 
   attest:
     name: attest
-    needs: goreleaser
+    needs: [release-inputs, goreleaser]
     runs-on: ubuntu-latest
     permissions:
       attestations: write
@@ -343,6 +343,16 @@ jobs:
       with:
         name: release-artifacts
         path: dist
+    # The dispatch SHA can differ from the verified tag being packaged.
+    # Bind both to the packages in one signed statement.
+    - name: Record the verified release source
+      env:
+        TAG: ${{ inputs.tag }}
+        TAG_SHA: ${{ needs.release-inputs.outputs.tag-sha }}
+      run: |
+        set -euo pipefail
+        set -C
+        printf '%s %s\n' "$TAG" "$TAG_SHA" > dist/openai-release-source.txt
     - name: Attest release artifacts
       uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
       with:

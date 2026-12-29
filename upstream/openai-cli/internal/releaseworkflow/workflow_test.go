@@ -160,7 +160,7 @@ func TestSDKSourcePreparationIsIsolatedFromPRCode(t *testing.T) {
 		t.Fatalf("SDK preparation must check out trusted target code without persisting credentials: %#v", checkout)
 	}
 	tokenIndex, token := requireStep(t, job, "Create read-only Go repository token")
-	if token.Uses != "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc" || !reflect.DeepEqual(token.With, map[string]any{
+	if token.Uses != "actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e" || !reflect.DeepEqual(token.With, map[string]any{
 		"client-id": "${{ vars.OPENAI_SDKS_APP_CLIENT_ID }}", "private-key": "${{ secrets.OPENAI_SDKS_APP_PRIVATE_KEY }}",
 		"owner": "openai", "repositories": "openai-go-internal", "permission-contents": "read",
 	}) {
@@ -462,6 +462,40 @@ func TestPublisherVerifiesIsolatedInputsBeforeReceivingSecrets(t *testing.T) {
 		if strings.Contains(fmt.Sprint(step.With, step.Env, step.Run), "secrets.") {
 			t.Fatalf("step %d (%q) receives privileged secrets before release-input validation", index, step.Name)
 		}
+	}
+}
+
+func TestReleaseAttestationIncludesVerifiedTag(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the release attestation job runs Bash on Ubuntu")
+	}
+	job := readWorkflow(t, "publish-release.yml").Jobs["attest"]
+	recordIndex, record := requireStep(t, job, "Record the verified release source")
+	attestIndex, attest := requireStep(t, job, "Attest release artifacts")
+	if recordIndex >= attestIndex || attest.With["subject-path"] != "dist/*" ||
+		record.Env["TAG"] != "${{ inputs.tag }}" || record.Env["TAG_SHA"] != "${{ needs.release-inputs.outputs.tag-sha }}" {
+		t.Fatal("the attested subjects must include the tag and its independently verified commit")
+	}
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "dist"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const sha = "1234567890abcdef1234567890abcdef12345678"
+	run := func() error {
+		cmd := exec.Command("bash", "-c", record.Run)
+		cmd.Dir = dir
+		cmd.Env = []string{"TAG=v1.2.3", "TAG_SHA=" + sha}
+		return cmd.Run()
+	}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "dist", "openai-release-source.txt"))
+	if err != nil || string(data) != "v1.2.3 "+sha+"\n" {
+		t.Fatalf("unexpected attested release source %q, error %v", data, err)
+	}
+	if run() == nil {
+		t.Fatal("an existing source record from the downloaded artifacts must fail publication")
 	}
 }
 
