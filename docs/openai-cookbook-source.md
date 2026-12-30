@@ -1,8 +1,8 @@
 # openai/openai-cookbook 同步记录
 
 - 上游：https://github.com/openai/openai-cookbook
-- 上游提交：772ba135ee8b7c1a9199098c8e0f091d64cc9b94
-- 上游 tree：446693cffb50abaf5c7aa37b670b5369681acd12
+- 上游提交：c6dd79e761bb205199be524ae3247336d445f2f8
+- 上游 tree：75fa8f4552472d7a231313c1a6c5053383960c58
 - 目录：upstream/openai-cookbook/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
