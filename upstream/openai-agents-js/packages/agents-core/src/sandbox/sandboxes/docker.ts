@@ -1,3 +1,4 @@
+import { listingLimits } from '../internal/directoryListing';
 import { UserError } from '../../errors';
 import type {
   ApplyPatchOperation,
@@ -19,7 +20,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { isAbsolute, join, posix, resolve } from 'node:path';
+import {
+  dirname,
+  isAbsolute,
+  join,
+  posix,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import { tmpdir } from 'node:os';
 import { Header, Pax } from 'tar';
 import {
@@ -69,6 +78,7 @@ import {
   type ReadFileArgs,
   type SandboxDirectoryEntry,
   type ViewImageArgs,
+  type WorkspaceArchiveOptions,
 } from '../session';
 import type { LocalSandboxSnapshotSpec } from './types';
 import {
@@ -117,6 +127,10 @@ import { imageOutputFromBytes, MAX_VIEW_IMAGE_BYTES } from '../shared/media';
 import {
   canReuseLocalSnapshotWorkspace,
   localSnapshotIsRestorable,
+  localSnapshotMountTargets,
+  localSnapshotMountPaths,
+  localSnapshotExcludedPaths,
+  type LocalSnapshotState,
   persistLocalSnapshot,
   restoreLocalSnapshotToWorkspace,
   serializeLocalSnapshotSpec,
@@ -129,7 +143,9 @@ import {
   type SandboxProcessResult,
 } from './shared/runProcess';
 import { resolveFallbackShellCommand } from './shared/shellCommand';
-import { shellQuote } from '../shared/shell';
+import { prepareWorkspaceArchive } from './shared/workspaceArchive';
+import { RESTORE_MOUNTED_WORKSPACE } from './shared/dockerWorkspace';
+import { boundedFileCommand, shellQuote } from '../shared/shell';
 import {
   probeSandboxDirectoryExists,
   probeSandboxPathExists,
@@ -225,6 +241,7 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
     this.mountedPathGrants = args.state.manifest.extraPathGrants.map(
       (grant) => ({ ...grant }),
     );
+    attachDockerSnapshotExcludedPaths(this.state, this.mountedPathGrants);
   }
 
   /** File APIs execute inside the container and never use the host Python backend. */
@@ -283,6 +300,25 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
   }
 
   override async readFile(args: ReadFileArgs): Promise<Uint8Array> {
+    if (
+      typeof args.maxBytes === 'number' &&
+      Number.isSafeInteger(args.maxBytes) &&
+      args.maxBytes >= 0
+    ) {
+      const path = await this.validateContainerFilesystemPath(args.path);
+      const output = await this.runReadableDockerFilesystemCommand(
+        boundedFileCommand(path, args.maxBytes),
+        {
+          runAs: args.runAs,
+          maxOutputBytes: Math.ceil(args.maxBytes / 3) * 6 + 4096,
+        },
+        `read file ${path}`,
+        path,
+      );
+      if (output.includes('!'))
+        throw new UserError('Failed to read sandbox file.');
+      return Buffer.from(output, 'base64');
+    }
     const bytes = await this.readDockerFileAs(args.path, args.runAs);
     if (typeof args.maxBytes === 'number' && bytes.byteLength > args.maxBytes) {
       return bytes.subarray(0, args.maxBytes);
@@ -294,11 +330,17 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
     args: ListDirectoryArgs,
   ): Promise<SandboxDirectoryEntry[]> {
     const absolutePath = await this.validateContainerFilesystemPath(args.path);
+    const limits = listingLimits(args);
+    // Escape find's glob syntax as well as shell metacharacters.
+    const filter = limits?.names
+      ? `\\( ${limits.names.map((name) => `-name ${shellQuote(name.replace(/[\\*?[]/gu, '\\$&'))}`).join(' -o ')} \\) `
+      : '';
     const output = await this.runReadableDockerFilesystemCommand(
-      [
-        `test -d ${shellQuote(absolutePath)} && find -H ${shellQuote(absolutePath)} -mindepth 1 -maxdepth 1 -printf '%y\\0%f\\0'`,
-      ].join(' && '),
-      { runAs: args.runAs },
+      `test -d ${shellQuote(absolutePath)} && find -H ${shellQuote(absolutePath)} -mindepth 1 -maxdepth 1 ${filter}-printf '%y\\0%f\\0'`,
+      {
+        runAs: args.runAs,
+        maxOutputBytes: limits ? 4096 + 1024 * limits.maxEntries : undefined,
+      },
       `list directory ${absolutePath}`,
       absolutePath,
     );
@@ -308,6 +350,8 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
     }).resolve(args.path);
     const logicalPath = resolvedPath.workspaceRelativePath ?? resolvedPath.path;
     const fields = output.split('\0');
+    if (limits && fields.length > 2 * limits.maxEntries + 1)
+      throw new UserError('Too many sandbox directory entries.');
     const entries: SandboxDirectoryEntry[] = [];
     for (let index = 0; index + 1 < fields.length; index += 2) {
       const kind = fields[index];
@@ -784,27 +828,78 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
   }
 
   protected override async materializeRestoredWorkspaceMounts(): Promise<void> {
+    // Only a workspace without nested binds uses the host restore path.
     await prepareDockerWorkspaceRoot(
       this.state.workspaceRootPath,
       this.state.manifest,
     );
-    await materializeLocalWorkspaceManifestMounts(
-      this.state.manifest,
-      this.state.workspaceRootPath,
-      {
-        allowLocalBindMounts: false,
-        allowIdentityMetadata: true,
-        supportsMount: isSupportedDockerCreateMount,
-        materializeMount: async ({ logicalPath, entry }) => {
-          await materializeDockerMountPoint(
-            this.state.workspaceRootPath,
-            this.state.manifest.root,
-            logicalPath,
-            entry,
-          );
-        },
-      },
+  }
+
+  protected override async hydrateWorkspaceExclusive(
+    data: string | ArrayBuffer | Uint8Array,
+    options: WorkspaceArchiveOptions,
+  ): Promise<void> {
+    const mounts = localSnapshotMountPaths(this.state);
+    if (!mounts.size) return super.hydrateWorkspaceExclusive(data, options);
+    const {
+      workspaceRootPath,
+      manifest: { root },
+    } = this.state;
+    if (root === '/') {
+      throw new SandboxArchiveError(
+        'Cannot replace the container filesystem root.',
+      );
+    }
+    // Probe native names on the same filesystem, outside the live bind. A
+    // container process must never control a parent of a host-side deletion.
+    const scratch = await mkdtemp(
+      await dockerWorkspacePrefix(dirname(workspaceRootPath)),
     );
+    let archive;
+    try {
+      archive = await prepareWorkspaceArchive(data, scratch, {
+        archiveLimits:
+          options.archiveLimits === undefined
+            ? this.archiveLimits
+            : options.archiveLimits,
+        protectedPaths: localSnapshotExcludedPaths(this.state),
+        mounts,
+        noOverwrite: true,
+      });
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+    if (mounts.has('')) return;
+    // Send the UTF-8 spelling probed by Node, even for escaped lone surrogates.
+    const components = (destination: string) =>
+      Buffer.from(relative(archive.root, destination))
+        .toString('utf8')
+        .split(sep);
+    this.assertSessionUsable();
+    const result = await runDockerProcess(
+      [
+        ...dockerResourceExecArgs(this, '/usr/local/bin:/usr/bin:/bin'),
+        'python3',
+        '-IS',
+        '-c',
+        RESTORE_MOUNTED_WORKSPACE,
+      ],
+      JSON.stringify({
+        root,
+        mounts: [...mounts],
+        mask: process.umask(),
+        directories: archive.directories.map(components),
+        files: archive.files.map(({ destination, base64 }) => [
+          components(destination),
+          Buffer.from(base64, 'base64').toString('base64'),
+        ]),
+      }),
+    );
+    if (result.status !== 0) {
+      throw new SandboxArchiveError(
+        'Docker could not restore the mounted workspace. This operation requires Python 3 and Linux mount information inside the container.',
+      );
+    }
   }
 
   override resolveSandboxPath(
@@ -1233,6 +1328,8 @@ class DockerSandboxEditor implements Editor {
  * Docker file APIs run inside a running container using its default user or runAs.
  * They require /bin/sh and standard GNU filesystem utilities, including realpath.
  * Resource materialization also requires GNU tar inside the container.
+ * Hydrating a live workspace with nested mounts requires Python 3 and Linux
+ * mount information in /proc inside the container.
  * Editor updates reject source files larger than 10 MB before applying changes.
  * File helpers use an isolated environment. Application commands retain their configured environment.
  * Configure storage at creation with a Docker volume driver or a trusted host bind.
@@ -1297,10 +1394,7 @@ export class DockerSandboxClient implements SandboxClient<
     const defaultUser = getHostDockerUser();
     const sessionIdentity = randomUUID();
     const { workspaceRootPath, container } = await withNewWorkspace(
-      join(
-        resolvedOptions.workspaceBaseDir ?? tmpdir(),
-        'openai-agents-docker-sandbox-',
-      ),
+      await dockerWorkspacePrefix(resolvedOptions.workspaceBaseDir),
       async (workspaceRootPath) => {
         await materializeLocalWorkspaceManifest(manifest, workspaceRootPath, {
           concurrencyLimits: resolvedOptions.concurrencyLimits,
@@ -1652,7 +1746,6 @@ export class DockerSandboxClient implements SandboxClient<
     state: DockerSandboxSessionState,
     archiveLimits?: SandboxArchiveLimits | null,
   ): Promise<DockerSandboxSessionState> {
-    attachDockerSnapshotExcludedPaths(state);
     if (isRunStateSessionState(state)) {
       const trustedConfig = getRunStateSessionTrustedConfig(state);
       const resolvedOptions: DockerSandboxClientOptions = {
@@ -1687,7 +1780,10 @@ export class DockerSandboxClient implements SandboxClient<
         dockerVolumeNames: [],
         exposedPorts: undefined,
       };
-      attachDockerSnapshotExcludedPaths(trustedState);
+      attachDockerSnapshotExcludedPaths(
+        trustedState,
+        trustedState.manifest.extraPathGrants,
+      );
       if (!(await localSnapshotIsRestorable(trustedState))) {
         throw new UserError(
           'Docker sandbox resources are unavailable and no local snapshot could be restored.',
@@ -1701,6 +1797,10 @@ export class DockerSandboxClient implements SandboxClient<
     }
     const containerRunning = await inspectContainerRunning(state.containerId);
     const workspaceExists = await pathExists(state.workspaceRootPath);
+    if (!containerRunning || !workspaceExists) {
+      state = { ...state };
+      attachDockerSnapshotExcludedPaths(state, state.manifest.extraPathGrants);
+    }
 
     if (workspaceExists) {
       if (containerRunning) {
@@ -1728,22 +1828,8 @@ export class DockerSandboxClient implements SandboxClient<
         await this.cleanupDockerResources(state);
         return await this.restartContainer(state, state.workspaceRootPath);
       }
-      if (await localSnapshotIsRestorable(state)) {
-        const restoredState = await restoreLocalSnapshotToWorkspace(
-          state,
-          state.workspaceRootPath,
-          { archiveLimits },
-        );
-        await restoreLocalWorkspaceManifestStickyPermissions(
-          restoredState.manifest,
-          restoredState.workspaceRootPath,
-        );
-        await this.cleanupDockerResources(state);
-        return await this.restartContainer(
-          restoredState,
-          restoredState.workspaceRootPath,
-        );
-      }
+      // A second handle could already be using the retained directory.
+      // Restore drifted snapshots into a fresh workspace like missing roots.
     }
 
     if (containerRunning) {
@@ -1764,40 +1850,40 @@ export class DockerSandboxClient implements SandboxClient<
         'Docker sandbox resources are unavailable and no local snapshot could be restored.',
       );
     }
-    await this.cleanupDockerResources(state);
-
-    return await this.restoreSnapshotIntoNewWorkspace(state, archiveLimits);
+    return this.restoreSnapshotIntoNewWorkspace(
+      state,
+      archiveLimits,
+      this.options.workspaceBaseDir,
+      () => this.cleanupDockerResources(state),
+    );
   }
 
   private async restoreSnapshotIntoNewWorkspace(
     state: DockerSandboxSessionState,
     archiveLimits?: SandboxArchiveLimits | null,
     workspaceBaseDir = this.options.workspaceBaseDir,
+    beforeStart?: () => Promise<void>,
   ): Promise<DockerSandboxSessionState> {
-    const workspaceRootPath = await mkdtemp(
-      join(workspaceBaseDir ?? tmpdir(), 'openai-agents-docker-sandbox-'),
-    );
-    try {
-      const restoredState = await restoreLocalSnapshotToWorkspace(
-        {
-          ...state,
+    return withNewWorkspace(
+      await dockerWorkspacePrefix(workspaceBaseDir),
+      async (workspaceRootPath) => {
+        const restoredState = await restoreLocalSnapshotToWorkspace(
+          {
+            ...state,
+            workspaceRootPath,
+            workspaceRootOwned: true,
+          },
           workspaceRootPath,
-          workspaceRootOwned: true,
-        },
-        workspaceRootPath,
-        { archiveLimits },
-      );
-      await restoreLocalWorkspaceManifestStickyPermissions(
-        restoredState.manifest,
-        workspaceRootPath,
-      );
-      return await this.restartContainer(restoredState, workspaceRootPath);
-    } catch (error) {
-      await rm(workspaceRootPath, { recursive: true, force: true }).catch(
-        () => undefined,
-      );
-      throw error;
-    }
+          { archiveLimits },
+        );
+        await restoreLocalWorkspaceManifestStickyPermissions(
+          restoredState.manifest,
+          workspaceRootPath,
+        );
+        await beforeStart?.();
+        return await this.restartContainer(restoredState, workspaceRootPath);
+      },
+    );
   }
 
   private async cleanupDockerResources(
@@ -2677,6 +2763,11 @@ function assertDockerManifestRootSupported(manifest: Manifest): void {
   }
 }
 
+// Keep allocation, Docker bind and rollback on the same physical base across awaits.
+async function dockerWorkspacePrefix(baseDir = tmpdir()): Promise<string> {
+  return join(await realpath(baseDir), 'openai-agents-docker-sandbox-');
+}
+
 async function prepareDockerWorkspaceRoot(
   workspaceRootPath: string,
   manifest: Manifest,
@@ -3152,7 +3243,10 @@ function pathWithinDockerMount(path: string, mountPath: string): boolean {
   return path === mountPath || path.startsWith(`${mountPath}/`);
 }
 
-function dockerResourceExecArgs(session: DockerSandboxSession): string[] {
+function dockerResourceExecArgs(
+  session: DockerSandboxSession,
+  path = '/usr/bin:/bin',
+): string[] {
   const args = [
     'exec',
     '-i',
@@ -3165,7 +3259,7 @@ function dockerResourceExecArgs(session: DockerSandboxSession): string[] {
     session.state.containerId,
     '/usr/bin/env',
     '-i',
-    'PATH=/usr/bin:/bin',
+    `PATH=${path}`,
     'LC_ALL=C',
   );
   return args;
@@ -3225,8 +3319,15 @@ async function resolveTrustedDockerPath(
 }
 
 function attachDockerSnapshotExcludedPaths(
-  state: DockerSandboxSessionState,
+  state: DockerSandboxSessionState & LocalSnapshotState,
+  mountedGrants?: Manifest['extraPathGrants'],
 ): void {
+  // Applying a grant to a live session does not add a Docker bind.
+  if (mountedGrants || !state[localSnapshotMountTargets]) {
+    state[localSnapshotMountTargets] = (
+      mountedGrants ?? state.manifest.extraPathGrants
+    ).map(({ path }) => path);
+  }
   state.snapshotExcludedPaths = dockerInternalSnapshotExcludedPaths(
     state.manifest,
   );

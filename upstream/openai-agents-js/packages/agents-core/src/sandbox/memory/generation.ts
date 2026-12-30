@@ -69,13 +69,19 @@ const managersBySession = new WeakMap<
 const objectIds = new WeakMap<object, number>();
 let nextObjectId = 1;
 
-export function getOrCreateSandboxMemoryGenerationManager(args: {
+type MemoryManagerOptions = {
   session: SandboxSessionLike<SandboxSessionState>;
   memory: Memory;
   runAs?: string;
   runAgent: SandboxMemoryAgentRunner;
   tracingParent?: Span<any> | Trace;
-}): SandboxMemoryGenerationManager {
+  traceIncludeSensitiveData?: boolean;
+  providedSession?: boolean;
+};
+
+export function getOrCreateSandboxMemoryGenerationManager(
+  args: MemoryManagerOptions,
+): SandboxMemoryGenerationManager {
   if (args.memory.generate === null) {
     throw new UserError(
       'SandboxMemoryGenerationManager requires Memory.generate to be enabled.',
@@ -84,8 +90,10 @@ export function getOrCreateSandboxMemoryGenerationManager(args: {
 
   const layout = normalizedLayout(args.memory);
   const layoutKey = memoryLayoutKey(args.memory);
-  let registry = managersBySession.get(args.session);
-  const existing = registry?.get(layoutKey);
+  const registry =
+    managersBySession.get(args.session) ??
+    new Map<MemoryLayoutKey, MemoryManagerRegistryEntry>();
+  const existing = registry.get(layoutKey);
   if (existing) {
     const nextSignature = memoryGenerationSignature(args.memory.generate);
     if (existing.generationSignature !== nextSignature) {
@@ -93,23 +101,16 @@ export function getOrCreateSandboxMemoryGenerationManager(args: {
         'Sandbox session already has a different Memory generation config attached for this memory layout.',
       );
     }
-    if (existing.manager.isStopped()) {
-      registry!.delete(layoutKey);
-      if (registry!.size === 0) {
-        managersBySession.delete(args.session);
-        registry = undefined;
-      }
-    } else {
+    if (!args.providedSession && !existing.manager.isStopped()) {
       existing.manager.updateRuntimeContext({
         runAs: args.runAs,
         runAgent: args.runAgent,
         tracingParent: args.tracingParent,
+        traceIncludeSensitiveData: args.traceIncludeSensitiveData,
       });
       return existing.manager;
     }
-  }
-
-  if (registry) {
+  } else {
     for (const entry of registry.values()) {
       if (entry.layout.memoriesDir === layout.memoriesDir) {
         throw new UserError(
@@ -124,8 +125,7 @@ export function getOrCreateSandboxMemoryGenerationManager(args: {
     }
   }
 
-  const manager = new SandboxMemoryGenerationManager(args);
-  registry ??= new Map();
+  const manager = new SandboxMemoryGenerationManager(args, existing?.manager);
   registry.set(layoutKey, {
     memory: args.memory,
     manager,
@@ -142,36 +142,40 @@ export class SandboxMemoryGenerationManager {
   private runAs?: string;
   private runAgent: SandboxMemoryAgentRunner;
   private tracingParent?: Span<any> | Trace;
+  private traceIncludeSensitiveData: boolean;
   private readonly storage: SandboxMemoryStorage;
   private readonly pendingRolloutIds = new Set<string>();
+  private readonly previousGeneration?: Promise<void>;
   private flushPromise?: Promise<void>;
   private stopped = false;
   private unregisterPreStopHook?: () => void;
 
-  constructor(args: {
-    session: SandboxSessionLike<SandboxSessionState>;
-    memory: Memory;
-    runAs?: string;
-    runAgent: SandboxMemoryAgentRunner;
-    tracingParent?: Span<any> | Trace;
-  }) {
+  constructor(
+    args: MemoryManagerOptions,
+    previous?: SandboxMemoryGenerationManager,
+  ) {
     this.session = args.session;
     this.memory = args.memory;
     this.runAs = args.runAs;
     this.runAgent = args.runAgent;
     this.tracingParent = args.tracingParent;
+    this.traceIncludeSensitiveData = args.traceIncludeSensitiveData ?? true;
     this.storage = new SandboxMemoryStorage({
       session: args.session,
       runAs: args.runAs,
       store: args.memory.store,
       tracingParent: args.tracingParent,
     });
-    this.unregisterPreStopHook = registerSandboxPreStopHook(
-      this.session,
-      async () => {
-        await this.flush();
-      },
-    );
+    // A provided session also runs cleanup for the nested memory agents.
+    // Only the run that owns this generation may start it.
+    if (args.providedSession) {
+      this.previousGeneration = previous?.flushPromise;
+    } else {
+      this.unregisterPreStopHook = registerSandboxPreStopHook(
+        this.session,
+        () => this.flush(),
+      );
+    }
   }
 
   isStopped(): boolean {
@@ -182,10 +186,12 @@ export class SandboxMemoryGenerationManager {
     runAs?: string;
     runAgent: SandboxMemoryAgentRunner;
     tracingParent?: Span<any> | Trace;
+    traceIncludeSensitiveData?: boolean;
   }): void {
     this.runAs = args.runAs;
     this.runAgent = args.runAgent;
     this.tracingParent = args.tracingParent;
+    this.traceIncludeSensitiveData = args.traceIncludeSensitiveData ?? true;
     this.storage.updateRuntimeContext({
       runAs: args.runAs,
       tracingParent: args.tracingParent,
@@ -231,15 +237,16 @@ export class SandboxMemoryGenerationManager {
         this.pendingRolloutIds.add(rolloutId);
       },
       this.tracingParent,
+      this.traceIncludeSensitiveData,
     );
   }
 
-  async flush(): Promise<void> {
+  async flush(enqueue?: () => Promise<void>): Promise<void> {
     if (this.flushPromise) {
       await this.flushPromise;
       return;
     }
-    this.flushPromise = this.flushOnce();
+    this.flushPromise = this.flushOnce(enqueue);
     try {
       await this.flushPromise;
     } finally {
@@ -247,7 +254,7 @@ export class SandboxMemoryGenerationManager {
     }
   }
 
-  private async flushOnce(): Promise<void> {
+  private async flushOnce(enqueue?: () => Promise<void>): Promise<void> {
     if (this.memory.generate === null) {
       return;
     }
@@ -255,9 +262,13 @@ export class SandboxMemoryGenerationManager {
       this.unregister();
       return;
     }
-    this.stopped = true;
-
     try {
+      if (enqueue) {
+        // A failed predecessor belongs to its own run. Keep later writes ordered.
+        await this.previousGeneration?.catch(() => {});
+        await enqueue();
+      }
+      this.stopped = true;
       await withSandboxSpan(
         'sandbox.memory.flush',
         {
@@ -297,6 +308,7 @@ export class SandboxMemoryGenerationManager {
           }
         },
         this.tracingParent,
+        this.traceIncludeSensitiveData,
       );
     } finally {
       this.pendingRolloutIds.clear();
@@ -417,6 +429,7 @@ export class SandboxMemoryGenerationManager {
     }
 
     const { SandboxAgent } = await import('../agent');
+    const edits = await this.storage.trackEdits(this.memory, 'consolidation');
     const phaseTwoAgent = new SandboxAgent({
       name: 'sandbox-memory-phase-two',
       model: generate.phaseTwoModel,
@@ -428,6 +441,7 @@ export class SandboxMemoryGenerationManager {
       phaseTwoAgent,
       renderMemoryConsolidationPrompt({
         memoryRoot: this.memory.layout.memoriesDir,
+        summaryFile: this.memory.layout.summaryFile,
         selection,
         extraPrompt: generate.extraPrompt,
       }),
@@ -441,6 +455,7 @@ export class SandboxMemoryGenerationManager {
     );
     if (result.checkpointReason)
       throw new UserError('Sandbox memory cannot resume a model checkpoint.');
+    await edits?.save();
     await this.storage.writePhaseTwoSelection({
       memoriesDir: this.memory.layout.memoriesDir,
       selectedItems: selection.selected,

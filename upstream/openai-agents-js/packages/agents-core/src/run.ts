@@ -140,6 +140,7 @@ import {
   releaseProvisionalSessionHistoryTransactionBinding,
   releaseUnusedSessionHistoryTransactionBinding,
   prepareInputItemsWithSession,
+  prepareSessionReasoningForResume,
   saveStreamInputToSession,
   saveStreamResultToSession,
   saveToSession,
@@ -1143,6 +1144,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             resumedState!,
           );
         }
+        prepareSessionReasoningForResume(resumedState!);
         if (!hadSessionBinding) {
           provisionalSessionHistoryTransactionSessionId =
             resumedState!._currentTurnSessionHistoryTransactionSessionId;
@@ -1165,6 +1167,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           : undefined,
       });
 
+      let sessionReasoningItemIds: Set<string> | undefined;
       let preparedInput: typeof input = input;
       if (!(preparedInput instanceof RunState)) {
         const prepared = await prepareInputItemsWithSession(
@@ -1194,6 +1197,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         } else {
           preparedInput = prepared.preparedInput;
         }
+        sessionReasoningItemIds = prepared.sessionReasoningItemIds;
         sessionPersistence?.setPreparedItems(
           prepared.sessionItems,
           prepared.preparedInput,
@@ -1228,6 +1232,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             effectiveInvocationSpanParent,
             resumedWrite,
             sessionCompaction,
+            sessionReasoningItemIds,
           );
           if (releaseResumedSessionWriteOperation) {
             releaseResumedSessionWriteOperationOnReturn = false;
@@ -1269,6 +1274,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             : undefined,
           resumedWrite,
           sessionCompaction,
+          sessionReasoningItemIds,
         );
         checkCancellation(runContext);
         return runResult;
@@ -1609,6 +1615,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     ) => Promise<void>,
     resumedWrite?: ResumedSessionWrite,
     sessionCompaction?: SessionCompactionState,
+    sessionReasoningItemIds?: Set<string>,
   ): Promise<RunResult<TContext, TAgent>> {
     return withNewSpanContext(async () => {
       // if we have a saved state we use that one, otherwise we create a new one
@@ -1628,6 +1635,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       startAgentToolComputers(this, state);
       if (options.runHandoffInputGuardrails)
         state._requiresHandoffInputGuardrails = true;
+      if (!isResumedState)
+        state._sessionReasoningItemIds = sessionReasoningItemIds;
       bindRunSessionState(state, sessionCompaction);
       bindWorkerSession(state, options.session);
       if (Array.isArray(input)) bindGuardrailReplay(state, input);
@@ -1641,6 +1650,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       const sandboxRuntime = new SandboxRuntimeManager<TContext>({
         startingAgent,
         sandboxConfig: options.sandbox ?? this.config.sandbox,
+        traceIncludeSensitiveData: this.config.traceIncludeSensitiveData,
         runState: isResumedState
           ? (state as RunState<TContext, Agent<TContext, AgentOutputType>>)
           : undefined,
@@ -2278,6 +2288,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               await this.#resolveSandboxRuntimeModelForAgent(state, selected);
             checkCancellation(state._context);
             const preparedSandboxAgent = await sandboxRuntime.prepareAgent({
+              signal: cooperativeSignal(state._context),
               currentAgent: state._currentAgent,
               turnInput,
               runConfigModel,
@@ -2965,6 +2976,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     }
 
     let sentInputToModel = false;
+    let unarchivedFunctionResult = false;
     let streamInputPersisted = false;
     const recordInputFailure = (error: unknown) =>
       result._recordFailure(error, 'input_guardrail');
@@ -3557,6 +3569,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           const sessionPreparedTurnInput = [...turnInput];
           const preparedSandboxAgent = await sandboxRuntime.prepareAgent({
             currentAgent: result.state._currentAgent,
+            signal: cooperativeSignal(result.state._context),
             turnInput,
             runConfigModel: await this.#resolveSandboxRuntimeModelForAgent(
               result.state,
@@ -3887,6 +3900,11 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               sentInputToModel = true;
             },
           );
+          const sentFunctionResult =
+            !!serverConversationTracker &&
+            preparedCall.modelInput.input.some(
+              (item) => item.type === 'function_call_result',
+            );
           const completeCompactionExchange = prepareSessionCompactionExchange(
             options.session,
             result.state,
@@ -3972,6 +3990,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                   ...(rawUsage !== undefined ? { rawUsage } : {}),
                 };
                 result.state._lastTurnResponse = finalResponse;
+                unarchivedFunctionResult = sentFunctionResult;
                 modelCall.record(finalResponse.usage);
               }
               if (result.cancelled) {
@@ -4075,6 +4094,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             );
           }
           result.state._modelResponses.push(result.state._lastTurnResponse);
+          unarchivedFunctionResult = false;
           if (live?.remote)
             await flushRemoteResponse(live.remote, result.state);
           const processedResponse = await processModelResponseAsync(
@@ -4216,7 +4236,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           case 'next_step_interruption':
             // We are done for now. Don't run any output guardrails.
             if (!serverManagesConversation) {
-              await saveStreamResultWithCompactionOwnership();
+              // The first pause can append both the input and the approval call.
+              await saveStreamResultWithCompactionOwnership({
+                recoverStoppedWrite: !isResumedState,
+              });
             }
             return;
           case 'next_step_handoff':
@@ -4330,7 +4353,15 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           sessionFailure = { error };
         }
       }
+      // A cancelled stream can return normally or throw the caller's abort
+      // reason. Until the response is archived, resume would resend its input.
+      const cancelledAfterDelivery =
+        unarchivedFunctionResult &&
+        (result.cancelled || !runFailure) &&
+        result.state._currentStep?.type !== 'next_step_final_output';
+      if (cancelledAfterDelivery) checkpointAcceptedInput(result.state);
       const preserveSandboxSessions =
+        !cancelledAfterDelivery &&
         canResumeStreamInput(result.state) &&
         (!!result.state.checkpointReason ||
           result.state._currentStep?.type === 'next_step_interruption' ||
@@ -4363,6 +4394,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             logger.warn(
               'Both streamed session persistence and sandbox cleanup failed.',
             );
+          } else if (cancelledAfterDelivery && runFailure) {
+            logger.warn('Sandbox cleanup failed after stream cancellation.');
           } else {
             setRunnerSpanError(
               taskSpan,
@@ -4414,6 +4447,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     invocationSpanParent?: Span<any> | Trace,
     resumedWrite?: ResumedSessionWrite,
     sessionCompaction?: SessionCompactionState,
+    sessionReasoningItemIds?: Set<string>,
   ): Promise<StreamedRunResult<TContext, TAgent>> {
     options = options ?? ({} as StreamRunOptions<TContext>);
     return withNewSpanContext(async () => {
@@ -4434,6 +4468,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       startAgentToolComputers(this, state);
       if (options.runHandoffInputGuardrails)
         state._requiresHandoffInputGuardrails = true;
+      if (!isResumedState)
+        state._sessionReasoningItemIds = sessionReasoningItemIds;
       bindRunSessionState(state, sessionCompaction);
       bindWorkerSession(state, options.session);
       if (Array.isArray(input)) bindGuardrailReplay(state, input);
@@ -4465,6 +4501,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       const sandboxRuntime = new SandboxRuntimeManager<TContext>({
         startingAgent: agent,
         sandboxConfig: options.sandbox ?? this.config.sandbox,
+        traceIncludeSensitiveData: this.config.traceIncludeSensitiveData,
         runState: isResumedState
           ? (state as RunState<TContext, Agent<TContext, AgentOutputType>>)
           : undefined,

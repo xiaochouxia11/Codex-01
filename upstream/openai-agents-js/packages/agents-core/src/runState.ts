@@ -57,6 +57,7 @@ import { RunContext } from './runContext';
 import {
   extractOutputItemsFromRunItems,
   getTurnInput,
+  reasoningItemIds,
   toAgentInputList,
   type ReasoningItemIdPolicy,
 } from './runner/items';
@@ -253,6 +254,7 @@ import {
  * - 1.27: Requires current policies for per-call local MCP approvals and opted-in handoff checks.
  * - 1.28: Binds durable local MCP tool approvals to the reviewed arguments.
  * - 1.29: Preserves provider records, turn decisions, local approval continuations, unpublished Session approvals and filter receipts.
+ *   Tracks reasoning IDs from Session history for replay after resume.
  *   Binds skill catalogs and script approvals to the original package and runtime.
  */
 export const CURRENT_SCHEMA_VERSION = '1.29' as const;
@@ -520,7 +522,9 @@ export type PendingStreamInput = {
 export const pendingStreamInputs = new WeakMap<
   RunState<any, any>,
   | PendingStreamInput
-  | { operation: 'prepare'; sessionId: string; items: AgentInputItem[] }
+  | (Pick<PendingStreamInput, 'sessionId' | 'items' | 'inputReceipt'> & {
+      operation: 'prepare';
+    })
   | null
 >();
 
@@ -2376,6 +2380,7 @@ export const SerializedRunState = z.object({
   conversationId: z.string().optional(),
   previousResponseId: z.string().optional(),
   reasoningItemIdPolicy: z.enum(['preserve', 'omit']).optional(),
+  sessionReasoningItemIds: z.array(z.string()).nonempty().optional(),
   trace: serializedTraceSchema.nullable(),
   sandbox: sandboxStateSchema.optional(),
 });
@@ -3026,6 +3031,9 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
    * This value is serialized so resumed runs keep the same turn-input behavior.
    */
   public _reasoningItemIdPolicy: ReasoningItemIdPolicy | undefined;
+
+  /** @internal Reasoning IDs inherited exclusively from Session history. */
+  _sessionReasoningItemIds?: Set<string>;
   /**
    * Effective model settings used for the most recent model call.
    */
@@ -3999,7 +4007,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
 
   /**
    * Serializes a run using the checkpoint formats through 1.26. Use state.toString()
-   * or JSON.stringify(state) for provider checkpoints, local MCP approvals, handoff input guardrails, skill catalogs or resumed Session approvals.
+   * or JSON.stringify(state) for provider checkpoints, local MCP approvals, handoff input guardrails, skill catalogs, Session reasoning IDs or resumed Session approvals.
    * An unconfirmed write of streamed input or a completed tool turn prevents saving until live reconciliation succeeds.
    * Omit tracing API keys unless you intend to transfer credentials to another worker.
    */
@@ -4014,7 +4022,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     const snapshot = this.#serialize(options);
     if (schemaVersionSupportsV127State(snapshot.$schemaVersion)) {
       throw new UserError(
-        'Use state.toString() or JSON.stringify(state) to save a run with provider checkpoints, local MCP approvals, handoff input guardrails, skill catalogs or resumed Session approvals.',
+        'Use state.toString() or JSON.stringify(state) to save a run with provider checkpoints, local MCP approvals, handoff input guardrails, skill catalogs, Session reasoning IDs or resumed Session approvals.',
       );
     }
     return snapshot;
@@ -4171,6 +4179,15 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       (this._currentTurnSessionHistoryTransactionSessionId !== undefined ||
         this._currentTurnSessionHistoryTransactionInputItems?.length) &&
       ownsSessionInput(this);
+    // A handoff can replace the original input.
+    const sessionReasoningItemIds = this._sessionReasoningItemIds
+      ? [
+          ...reasoningItemIds(
+            this._originalInput,
+            this._sessionReasoningItemIds,
+          ),
+        ]
+      : undefined;
     const skillCatalog = skillCheckpoint(this, agentIdentity.byIdentity);
     const output = {
       $schemaVersion: CURRENT_SCHEMA_VERSION,
@@ -4324,6 +4341,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
       conversationId: this._conversationId,
       previousResponseId: this._previousResponseId,
       reasoningItemIdPolicy: this._reasoningItemIdPolicy,
+      ...(sessionReasoningItemIds?.length ? { sessionReasoningItemIds } : {}),
       trace: this._trace
         ? (this._trace.toJSON({ includeTracingApiKey }) as any)
         : null,
@@ -4356,6 +4374,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
     );
     if (
       requiresProviderReader(state) ||
+      state.sessionReasoningItemIds ||
       state.sessionFilterReceipts !== undefined ||
       state.skillCatalog ||
       state.sessionApprovalContinuation ||
@@ -7645,12 +7664,7 @@ function responseOwners(
   if (!transfers.size) return owners;
 }
 
-function mayHaveSearchedOwner(
-  state: z.infer<typeof approvalHistory>,
-  pendingCallId?: string,
-): boolean {
-  // Empty and unused results cannot have supplied an approval owner.
-  // Missing or conflicting history still requires independent proof.
+function serializedClientSearchHistory(state: z.infer<typeof approvalHistory>) {
   const history = createClientSearchHistory<
     string,
     { rawItem: protocol.ToolSearchOutputItem }
@@ -7664,10 +7678,21 @@ function mayHaveSearchedOwner(
       continue;
     const agent = item.agent.identity ?? item.agent.name;
     if (item.type === 'tool_search_call_item') {
-      if (!getToolSearchMatchKey(item.rawItem)) return true;
+      if (!getToolSearchMatchKey(item.rawItem)) return;
       history.addCall(agent, item.rawItem);
-    } else if (!history.addOutput(agent, item)) return true;
+    } else if (!history.addOutput(agent, item)) return;
   }
+  return history;
+}
+
+function mayHaveSearchedOwner(
+  state: z.infer<typeof approvalHistory>,
+  pendingCallId?: string,
+): boolean {
+  // Empty and unused results cannot have supplied an approval owner.
+  // Missing or conflicting history still requires independent proof.
+  const history = serializedClientSearchHistory(state);
+  if (!history) return true;
   // Generated items include both SDK-generated and model-supplied results.
   // A search can only provide a binding once its output actually appears.
   const effective = new Map<
@@ -7943,7 +7968,14 @@ function restoreRunContext<TContext>(
       'RunState Session approval continuation requires a pending model turn.',
     );
   }
+  if (stateJson.sessionReasoningItemIds) {
+    const ids = reasoningItemIds(stateJson.originalInput);
+    if (!stateJson.sessionReasoningItemIds.every((id) => ids.has(id))) {
+      throw new UserError('Invalid Session reasoning item IDs in RunState.');
+    }
+  }
   const requiresNewReader =
+    stateJson.sessionReasoningItemIds ||
     stateJson.sessionFilterReceipts !== undefined ||
     stateJson.skillCatalog ||
     stateJson.sessionApprovalContinuation ||
@@ -7955,11 +7987,11 @@ function restoreRunContext<TContext>(
   if (schemaVersion === CURRENT_SCHEMA_VERSION) {
     if (!requiresNewReader && !requiresProviderReader(stateJson))
       throw new UserError(
-        'RunState schema 1.29 requires provider records, turn decisions, a skill catalog, resumed Session approvals or filter receipts in this run or a child.',
+        'RunState schema 1.29 requires provider records, turn decisions, a skill catalog, Session reasoning IDs, resumed Session approvals or filter receipts in this run or a child.',
       );
   } else if (requiresNewReader) {
     throw new UserError(
-      'Resumed Session approvals or filter receipts require RunState schema 1.29.',
+      'Session reasoning IDs, resumed Session approvals or filter receipts require RunState schema 1.29.',
     );
   } else if (schemaVersion === '1.28') {
     if (
@@ -8310,6 +8342,8 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
 
   if (stateJson.sessionFilterReceipts)
     state._sessionInputReceipt = new Set(stateJson.sessionFilterReceipts);
+  if (stateJson.sessionReasoningItemIds)
+    state._sessionReasoningItemIds = new Set(stateJson.sessionReasoningItemIds);
   state._originalInput = stateJson.originalInput;
   state._pendingInput = structuredClone(stateJson.pendingInput ?? []);
   state._modelResponses = stateJson.modelResponses.map(
@@ -8571,6 +8605,8 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
             interruptions,
           );
           preparedAgentToolResumes.set(run, prepared);
+        } else {
+          validatePendingHostedMcpServers(bound.current, bound.state);
         }
       }
     }
@@ -9905,6 +9941,36 @@ function getPendingAgentToolRunKey(toolName: string, callId: string): string {
   return `${toolName}:${callId}`;
 }
 
+// Check static registrations before a missing server can become a handled
+// agent-tool error. Leave client search and local tool discovery to the child.
+function validatePendingHostedMcpServers(
+  agent: Agent<any, any>,
+  child: z.infer<typeof SerializedRunState>,
+) {
+  const servers = hostedMcpToolsByLabel(agent.tools);
+  const missing = pendingRequests(child).flatMap(({ request }) => {
+    const label = getHostedMcpApprovalRequestIdentity(
+      request.rawItem,
+    )?.serverLabel;
+    return label && !servers.has(label) ? [label] : [];
+  });
+  if (!missing.length) return;
+  const owner = child.currentAgent.identity ?? child.currentAgent.name;
+  const history = serializedClientSearchHistory(child);
+  for (const label of missing) {
+    if (
+      !history?.occurrences.some(
+        ({ pendingCall, output }) =>
+          pendingCall.agent === owner &&
+          output &&
+          getSerializedRuntimeToolKeys(output.rawItem).has(`mcp:${label}`),
+      )
+    ) {
+      throw new UserError(`MCP tool ${label} not found`);
+    }
+  }
+}
+
 // Restore the selected invocation in an isolated context. Execution reuses
 // this exact selection, including call-specific tools supplied by searches.
 async function preparePendingAgentTool<TContext>(
@@ -10639,6 +10705,19 @@ function unresolvedFunctionTool<TContext>(
   };
 }
 
+function hostedMcpToolsByLabel(allTools: Tool<any>[]) {
+  return new Map(
+    allTools
+      .filter(
+        (tool): tool is HostedMCPTool =>
+          tool.type === 'hosted_tool' &&
+          tool.name === 'hosted_mcp' &&
+          tool.providerData?.type === 'mcp',
+      )
+      .map((tool) => [tool.providerData.server_label, tool]),
+  );
+}
+
 async function deserializeProcessedResponse<TContext = UnknownContext>(
   agentMap: Map<string, Agent<any, any>>,
   state: RunState<TContext, Agent<any, any>>,
@@ -10685,16 +10764,7 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
 
     return undefined;
   };
-  const mcpTools = new Map(
-    allTools
-      .filter(
-        (tool): tool is HostedMCPTool =>
-          tool.type === 'hosted_tool' &&
-          tool.name === 'hosted_mcp' &&
-          tool.providerData?.type === 'mcp',
-      )
-      .map((tool) => [tool.providerData.server_label, tool]),
-  );
+  const mcpTools = hostedMcpToolsByLabel(allTools);
   const enabledHandoffs = options.executionHandoffs
     ? options.executionHandoffs
     : await currentAgent.getEnabledHandoffs(state._context);
@@ -10892,7 +10962,7 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
     }),
     mcpApprovalRequests: (
       serializedProcessedResponse.mcpApprovalRequests ?? []
-    ).map((approvalRequest) => {
+    ).flatMap((approvalRequest) => {
       const rawItem = approvalRequest.requestItem
         .rawItem as unknown as protocol.HostedToolCallItem;
       const rawServerLabel = rawItem.providerData?.server_label;
@@ -10910,6 +10980,19 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
 
       const mcpTool = mcpTools.get(serverLabel);
       if (!mcpTool) {
+        // A partial turn keeps answered requests in the plan. A decision alone
+        // cannot replace the server until its response is committed to history.
+        const callId = getToolInvocationCallId(rawItem);
+        if (
+          callId &&
+          state._preflightToolInvocation(
+            currentAgent,
+            callId,
+            getToolInvocationFingerprint(rawItem.name, rawItem),
+          )
+        ) {
+          return [];
+        }
         throw new UserError(`MCP tool ${serverLabel} not found`);
       }
 

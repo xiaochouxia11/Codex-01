@@ -8746,6 +8746,105 @@ describe('sandbox runner integration', () => {
     );
   });
 
+  it('omits generated skill paths from traces during shell-only memory hydration', async () => {
+    const processor = new RecordingTracingProcessor();
+    setTraceProcessors([processor]);
+    setTracingDisabled(false);
+    const skill = 'memories/skills/private-topic/SKILL.md';
+    const summary = 'memories/memory_summary.md';
+    const store: MemoryStore = {
+      list: async () => [summary, skill],
+      read: async (path) =>
+        new TextEncoder().encode(path === skill ? 'Skill.' : 'Summary.'),
+      write: async () => {},
+    };
+    const session = scriptedSandboxSession([
+      {
+        method: 'execCommand',
+        result: 'Process exited with code 0\nOutput:\npresent',
+      },
+      {
+        method: 'execCommand',
+        result: 'Process exited with code 0\nOutput:\nmissing',
+      },
+      { method: 'materializeEntry', result: undefined },
+    ]);
+    const agent = new SandboxAgent({
+      name: 'Reader',
+      model: new ScriptedModel([[fakeModelMessage('done')]]),
+      capabilities: [
+        shell(),
+        memory({ store, read: { liveUpdate: false }, generate: false }),
+      ],
+    });
+    await new Runner({ traceIncludeSensitiveData: false }).run(
+      agent,
+      'Recall.',
+      { sandbox: { session } },
+    );
+    session.assertComplete();
+    expect(session.calls.at(-1)).toMatchObject({
+      method: 'materializeEntry',
+      args: [{ path: skill }],
+    });
+    expect(processor.spansEnded.length).toBeGreaterThan(0);
+    expect(
+      JSON.stringify(processor.spansEnded.map((span) => span.spanData)),
+    ).not.toContain('private-topic');
+  });
+
+  it.each([false, true])(
+    'honors sensitive tracing on memory restore failure (include=%s)',
+    async (traceIncludeSensitiveData) => {
+      const processor = new RecordingTracingProcessor();
+      setTraceProcessors([processor]);
+      setTracingDisabled(false);
+      const skill = 'memories/skills/private-topic/SKILL.md';
+      const store: MemoryStore = {
+        list: async () => [skill],
+        read: async (path) => {
+          throw new Error(`Unable to restore ${path}`);
+        },
+        write: async () => {},
+      };
+      const agent = new SandboxAgent({
+        name: 'Writer',
+        model: new ScriptedModel([[fakeModelMessage('done')]]),
+        capabilities: [memory({ store, read: false })],
+      });
+      const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        await expect(
+          new Runner({ traceIncludeSensitiveData }).run(agent, 'Learn.', {
+            sandbox: {
+              session: {
+                state: { manifest: new Manifest() },
+                pathExists: async () => false,
+                materializeEntry: async () => {},
+              },
+            },
+          }),
+        ).rejects.toThrow('Unable to restore');
+        expect(warn).toHaveBeenCalledWith(
+          'Failed to enqueue sandbox memory generation:',
+          expect.anything(),
+        );
+        const spans = processor.spansEnded.map((span) => span.spanData);
+        expect(spans).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ name: 'sandbox.memory.enqueue_rollout' }),
+            expect.objectContaining({ name: 'sandbox.memory.flush' }),
+          ]),
+        );
+        expect(JSON.stringify(spans).includes('private-topic')).toBe(
+          traceIncludeSensitiveData,
+        );
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
   it('keeps parallel sandbox capability spans under their function spans in browser runtimes', async () => {
     setTracingContextStorage(new BrowserAsyncLocalStorage());
     const processor = new RecordingTracingProcessor();
@@ -11690,6 +11789,65 @@ describe('sandbox runner integration', () => {
     expect(client.execCommandCalls).toEqual([
       expect.objectContaining({ cmd: 'pwd', workdir: 'tasks/b' }),
     ]);
+  });
+
+  it('preserves a terminal abort when closing the approved tool sandbox fails', async () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    onTestFinished(() => {
+      warn.mockRestore();
+    });
+    const client = new RecoverableCloseFakeSandboxClient();
+    const model = new ScriptedModel([
+      [functionCall('confirm', {}, { callId: 'confirm-1' })],
+      [fakeModelMessage('done')],
+    ]);
+    const agent = new SandboxAgent({
+      name: 'Worker',
+      model,
+      modelSettings: { timeoutMs: 30_000 },
+      tools: [
+        tool({
+          name: 'confirm',
+          description: 'Confirm the request.',
+          parameters: z.object({}),
+          needsApproval: true,
+          execute: async () => 'approved',
+        }),
+      ],
+      defaultManifest: new Manifest({ root: '/workspace' }),
+    });
+    const sandbox = { client };
+    const pending = await run(agent, 'hello', {
+      conversationId: 'conv',
+      sandbox,
+    });
+    pending.state.addInput('extra context');
+    pending.state.approve(pending.interruptions[0]!);
+    const controller = new AbortController();
+    const reason = new Error('stop');
+    const stream = await run(agent, pending.state, {
+      sandbox,
+      stream: true,
+      signal: controller.signal,
+    });
+    for await (const event of stream) {
+      if (
+        event.type === 'raw_model_stream_event' &&
+        event.data.type === 'response_done'
+      ) {
+        controller.abort(reason);
+      }
+    }
+    await expect(stream.completed).rejects.toBe(reason);
+    expect(client.closeAttempts).toEqual(['session-1']);
+    expect(warn.mock.calls).toEqual([
+      ['Sandbox cleanup failed after stream cancellation.'],
+    ]);
+    client.shouldFailClose = false;
+    await expect(run(agent, stream.state, { sandbox })).rejects.toThrow(
+      /accepted model response could not be processed/i,
+    );
+    expect(model.calls).toHaveLength(2);
   });
 
   it('reacquires preserved sessions when host approval completes the run', async () => {

@@ -41,13 +41,12 @@ import { ModelItem } from '../types/protocol';
 import { Usage } from '../usage';
 import {
   assertValidCompactionItems,
-  buildAgentInputPool,
   deduplicateAgentInputItemsPreferringLatest,
   dropOrphanToolCalls,
   extractOutputItemsFromRunItems,
   toAgentInputList,
   getAgentInputItemKey,
-  removeAgentInputFromPool,
+  reasoningItemIds,
   stripReasoningItemIdForPolicy,
   trimToLatestCompaction,
   type ReasoningItemIdPolicy,
@@ -71,6 +70,7 @@ import {
   agentItemRangeMatches,
   getRetainedUserMessages,
   normalizeItemsForSessionPersistence,
+  sessionHistoryInputKey,
   sessionItemArraysMatch,
   sessionReconciliationKey,
   storedToolOutputMatches,
@@ -80,6 +80,7 @@ export { selectRunItemIndexesForBlockedOutput } from './blockedOutputPersistence
 
 export type PreparedInputWithSessionResult = {
   preparedInput: string | AgentInputItem[];
+  sessionReasoningItemIds?: Set<string>;
   sessionItems?: AgentInputItem[];
 };
 
@@ -952,7 +953,11 @@ async function reconcileStreamInput(
       ),
       sessionInputItems: pending.items,
       lastResponseId: undefined,
-      persistenceOptions: { runCompaction: false, recoverStoppedWrite: true },
+      persistenceOptions: {
+        runCompaction: false,
+        recoverStoppedWrite: true,
+        inputReceipt: pending.inputReceipt,
+      },
     });
     pendingStreamInputs.delete(state);
     return;
@@ -1579,12 +1584,16 @@ async function persistSessionRunItemPlan(options: {
     if (
       session &&
       persistenceOptions.recoverStoppedWrite &&
+      // A later compaction failure must not replay an acknowledged append.
+      state._currentTurnPersistedItemCount ===
+        persistencePlan.alreadyPersistedCount &&
       !persistencePlan.useHistoryTransaction &&
       !hasPendingStreamInput(state)
     ) {
       try {
         pendingStreamInputs.set(state, {
           operation: 'prepare',
+          inputReceipt: persistenceOptions.inputReceipt,
           sessionId: await session.getSessionId(),
           items: normalizeItemsForSessionPersistence(sessionInputItems ?? []),
         });
@@ -2769,6 +2778,25 @@ function assertPendingLegacyCompactionItemsMatchState(
   }
 }
 
+// Normalize once so identity-preserving filters see the same items across turns.
+export function prepareSessionReasoningForResume(
+  state: RunState<any, any>,
+): void {
+  const ids = state._sessionReasoningItemIds;
+  if (
+    !ids ||
+    state._reasoningItemIdPolicy !== 'omit' ||
+    !Array.isArray(state._originalInput)
+  )
+    return;
+  state._originalInput = state._originalInput.map((item) =>
+    item.type === 'reasoning' && item.id !== undefined && ids.has(item.id)
+      ? stripReasoningItemIdForPolicy(item, 'omit')
+      : item,
+  );
+  state._sessionReasoningItemIds = undefined;
+}
+
 export async function prepareInputItemsWithSession(
   input: string | AgentInputItem[],
   session?: Session,
@@ -2810,10 +2838,49 @@ export async function prepareInputItemsWithSession(
   }
   const history = trimToLatestCompaction(storedItems);
   assertPersistableCompactionBoundary(history);
-  if (!sessionInputCallback) {
-    const historyForModelInput = history.map((item) =>
-      prepareHistoryItemForModelInput(session, item, reasoningItemIdPolicy),
+  // Track model-facing IDs only at positions classified as Session history.
+  const historyIds =
+    includeHistoryInPreparedInput && reasoningItemIdPolicy !== 'omit'
+      ? new Set<string>()
+      : undefined;
+  const callerIds =
+    sessionInputCallback && historyIds
+      ? reasoningItemIds(newInputItems)
+      : undefined;
+  const prepareHistory = (item: AgentInputItem) => {
+    const prepared = prepareHistoryItemForModelInput(
+      session,
+      item,
+      reasoningItemIdPolicy,
     );
+    if (
+      prepared.type === 'reasoning' &&
+      prepared.id !== undefined &&
+      !callerIds?.has(prepared.id)
+    ) {
+      historyIds?.add(prepared.id);
+    }
+    return prepared;
+  };
+  function preparedResult(
+    preparedInput: AgentInputItem[],
+    sessionItems: AgentInputItem[],
+  ): PreparedInputWithSessionResult {
+    if (historyIds?.size) {
+      // An ID also supplied as new input cannot identify history on resume.
+      for (const id of reasoningItemIds(sessionItems)) historyIds.delete(id);
+      const retained = reasoningItemIds(preparedInput, historyIds);
+      if (retained.size)
+        return {
+          preparedInput,
+          sessionItems,
+          sessionReasoningItemIds: retained,
+        };
+    }
+    return { preparedInput, sessionItems };
+  }
+  if (!sessionInputCallback) {
+    const historyForModelInput = history.map(prepareHistory);
     const preparedInput = includeHistoryInPreparedInput
       ? dropOrphanToolCalls([...historyForModelInput, ...newInputItems], {
           pruningIndexes: new Set(history.map((_, index) => index)),
@@ -2843,10 +2910,7 @@ export async function prepareInputItemsWithSession(
         );
       }
     }
-    return {
-      preparedInput,
-      sessionItems: newInputItems,
-    };
+    return preparedResult(preparedInput, newInputItems);
   }
 
   const historySnapshot = history.slice();
@@ -2864,62 +2928,44 @@ export async function prepareInputItemsWithSession(
   }
   assertValidCompactionItems(combined);
 
-  const historyCounts = buildItemFrequencyMap(historySnapshot, {
-    session,
-    prepareForModelInput: true,
-    reasoningItemIdPolicy,
-  });
-  const newInputCounts = buildItemFrequencyMap(newInputSnapshot);
-  const historyRefs = buildAgentInputPool(historySnapshot);
-  const newInputRefs = buildAgentInputPool(newInputSnapshot);
-  const historyIndexes = new Set<number>();
-
-  const appended: AgentInputItem[] = [];
-  for (const [index, item] of combined.entries()) {
-    const historyKey = getHistoryItemModelInputKey(
+  // Reserve original references first so an earlier copy cannot claim the same history entry.
+  const returnedRefs = countItemReferences(combined);
+  const historyCounts = new Map<string, number>();
+  for (const item of historySnapshot) {
+    if (consumeCount(returnedRefs, item)) {
+      continue;
+    }
+    const key = getHistoryItemModelInputKey(
       session,
       item,
       reasoningItemIdPolicy,
     );
-    const newInputKey = getAgentInputItemKey(item);
+    historyCounts.set(key, (historyCounts.get(key) ?? 0) + 1);
+  }
+
+  const newInputRefs = countItemReferences(newInputSnapshot);
+  const historyIndexes = new Set<number>();
+  const appended: AgentInputItem[] = [];
+  for (const [index, item] of combined.entries()) {
     if (originalHistoryItems.has(item)) {
-      if (removeAgentInputFromPool(historyRefs, item)) {
-        decrementCount(historyCounts, historyKey);
-      }
-      if (removeAgentInputFromPool(newInputRefs, item)) {
-        decrementCount(newInputCounts, newInputKey);
-      }
       historyIndexes.add(index);
       continue;
     }
-
-    if (removeAgentInputFromPool(newInputRefs, item)) {
-      decrementCount(newInputCounts, newInputKey);
+    if (consumeCount(newInputRefs, item)) {
       appended.push(item);
       continue;
     }
 
-    if (removeAgentInputFromPool(historyRefs, item)) {
-      decrementCount(historyCounts, historyKey);
+    const key = getHistoryItemModelInputKey(
+      session,
+      item,
+      reasoningItemIdPolicy,
+    );
+    if (consumeCount(historyCounts, key)) {
       historyIndexes.add(index);
-      continue;
-    }
-
-    const historyRemaining = historyCounts.get(historyKey) ?? 0;
-    if (historyRemaining > 0) {
-      historyCounts.set(historyKey, historyRemaining - 1);
-      historyIndexes.add(index);
-      continue;
-    }
-
-    const newRemaining = newInputCounts.get(newInputKey) ?? 0;
-    if (newRemaining > 0) {
-      newInputCounts.set(newInputKey, newRemaining - 1);
+    } else {
       appended.push(item);
-      continue;
     }
-
-    appended.push(item);
   }
 
   const preparedItems = includeHistoryInPreparedInput
@@ -2943,36 +2989,16 @@ export async function prepareInputItemsWithSession(
 
   const prunedPreparedItems = includeHistoryInPreparedInput
     ? dropOrphanToolCalls(
-        prepareHistoryItemsForModelInput(
-          session,
-          preparedItems,
-          historyIndexes,
-          reasoningItemIdPolicy,
-        ),
+        historyIndexes.size === 0
+          ? preparedItems
+          : preparedItems.map((item, index) =>
+              historyIndexes.has(index) ? prepareHistory(item) : item,
+            ),
         { pruningIndexes: historyIndexes },
       )
     : preparedItems;
 
-  return {
-    preparedInput: prunedPreparedItems,
-    sessionItems: appended,
-  };
-}
-
-function prepareHistoryItemsForModelInput(
-  session: Session,
-  items: AgentInputItem[],
-  historyIndexes: Set<number>,
-  reasoningItemIdPolicy?: ReasoningItemIdPolicy,
-): AgentInputItem[] {
-  if (historyIndexes.size === 0) {
-    return items;
-  }
-  return items.map((item, index) =>
-    historyIndexes.has(index)
-      ? prepareHistoryItemForModelInput(session, item, reasoningItemIdPolicy)
-      : item,
-  );
+  return preparedResult(prunedPreparedItems, appended);
 }
 
 function prepareHistoryItemForModelInput(
@@ -2989,7 +3015,7 @@ function getHistoryItemModelInputKey(
   item: AgentInputItem,
   reasoningItemIdPolicy?: ReasoningItemIdPolicy,
 ): string {
-  return getAgentInputItemKey(
+  return sessionHistoryInputKey(
     prepareHistoryItemForModelInput(session, item, reasoningItemIdPolicy),
   );
 }
@@ -3730,34 +3756,11 @@ async function runCompactionOnSession(
   recordUsage(usageIncrement);
 }
 
-function buildItemFrequencyMap(
-  items: AgentInputItem[],
-  options?: {
-    session?: Session;
-    prepareForModelInput?: boolean;
-    reasoningItemIdPolicy?: ReasoningItemIdPolicy;
-  },
-): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const item of items) {
-    const key =
-      options?.prepareForModelInput && options.session
-        ? getHistoryItemModelInputKey(
-            options.session,
-            item,
-            options.reasoningItemIdPolicy,
-          )
-        : getAgentInputItemKey(item);
-    counts.set(key, (counts.get(key) ?? 0) + 1);
+function consumeCount<T>(counts: Map<T, number>, key: T): boolean {
+  const remaining = counts.get(key);
+  if (!remaining) {
+    return false;
   }
-  return counts;
-}
-
-function decrementCount(map: Map<string, number>, key: string) {
-  const remaining = (map.get(key) ?? 0) - 1;
-  if (remaining <= 0) {
-    map.delete(key);
-  } else {
-    map.set(key, remaining);
-  }
+  counts.set(key, remaining - 1);
+  return true;
 }
