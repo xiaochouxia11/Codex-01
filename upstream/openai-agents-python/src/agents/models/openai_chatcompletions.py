@@ -48,6 +48,7 @@ from .chatcmpl_stream_handler import ChatCmplStreamHandler
 from .default_models import _resolve_model_defaults
 from .fake_id import FAKE_RESPONSES_ID
 from .interface import Model, ModelTracing
+from .openai_client_utils import finalize_prompt_cache_key, is_official_openai_base_url
 from .reasoning_content_replay import ShouldReplayReasoningContent
 
 if TYPE_CHECKING:
@@ -440,6 +441,19 @@ class OpenAIChatCompletionsModel(Model):
             )
 
     @staticmethod
+    def _stream_requires_finish_reason(
+        stream: AsyncStream[ChatCompletionChunk], *, fallback: bool
+    ) -> bool:
+        # A retry or redirect can change the endpoint that returned the stream.
+        http_response = getattr(stream, "response", None)
+        try:
+            url = getattr(http_response, "url", None)
+        except RuntimeError:
+            # HTTPX responses without an associated request have no readable URL.
+            return fallback
+        return is_official_openai_base_url(url) if url else fallback
+
+    @staticmethod
     def _attach_stream_request_id(response: Response, stream: Any) -> None:
         """Copy the OpenAI request ID onto the synthesized streamed response.
 
@@ -510,6 +524,8 @@ class OpenAIChatCompletionsModel(Model):
                 trace_include_sensitive_data=tracing.include_data(),
             ),
         ):
+            # Keep the dispatch decision for custom streams without an HTTP response URL.
+            official_at_dispatch = ChatCmplHelpers.is_openai(self._client)
             response, stream = await self._fetch_response(
                 system_instructions,
                 input,
@@ -547,7 +563,9 @@ class OpenAIChatCompletionsModel(Model):
                     strict_feature_validation=self._strict_feature_validation,
                     raise_on_length_truncation=True,
                     recognize_extended_content_filter=self._recognize_extended_content_filter,
-                    require_finish_reason=ChatCmplHelpers.is_openai(self._client),
+                    require_finish_reason=self._stream_requires_finish_reason(
+                        stream, fallback=official_at_dispatch
+                    ),
                     _on_truncated_model=record_truncated_model if tracing.include_data() else None,
                     **raw_usage_options,
                 ):
@@ -814,7 +832,9 @@ class OpenAIChatCompletionsModel(Model):
             create_kwargs["max_completion_tokens"] = model_settings.max_tokens
         create_kwargs.update(model_settings.extra_args or {})
 
-        ret = await self._get_client().chat.completions.create(**create_kwargs)
+        client = self._get_client()
+        finalize_prompt_cache_key(create_kwargs, official=ChatCmplHelpers.is_openai(client))
+        ret = await client.chat.completions.create(**create_kwargs)
 
         if isinstance(ret, ChatCompletion):
             return ret

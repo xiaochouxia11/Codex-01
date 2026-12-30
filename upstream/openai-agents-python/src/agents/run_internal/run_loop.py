@@ -1675,6 +1675,7 @@ async def start_streaming(
             if isinstance(input_queue, RemoteConsumer):
                 steer = await input_queue.prepare(initial=True)
             server_manages_conversation = server_conversation_tracker is not None
+            session_reasoning_ids: set[str] = set()
             prepared_input, session_items_snapshot = await prepare_input_with_session(
                 starting_input,
                 session,
@@ -1682,9 +1683,11 @@ async def start_streaming(
                 run_config.session_settings,
                 include_history_in_prepared_input=not server_manages_conversation,
                 preserve_dropped_new_items=True,
+                session_reasoning_ids=session_reasoning_ids,
                 reasoning_item_id_policy=resolved_reasoning_item_id_policy,
                 wrapper=context_wrapper,
             )
+            run_state._session_reasoning_item_ids = frozenset(session_reasoning_ids)
             streamed_result.input = prepared_input
             streamed_result._original_input = copy_input_items(prepared_input)
             if server_manages_conversation:
@@ -2738,15 +2741,13 @@ async def start_streaming(
                     run_state._current_step = NextStepRunAgain()
                 # A cooperative agent tool still owns its approval and any unsettled outputs.
                 owner = _current_owner()
+                owns_turn = owner is None or owner.delegation is None
                 continuation = turn_result.continuation_step(
-                    resuming=resuming_continuation and (owner is None or owner.delegation is None),
+                    resuming=resuming_continuation and owns_turn,
                     with_session=session is not None and server_conversation_tracker is None,
+                    fresh_stream=not is_resumed_state and owns_turn,
                 )
-                publish_history = (
-                    continuation is None
-                    and (owner is None or owner.delegation is None)
-                    and (input_queue is not None)
-                )
+                publish_history = continuation is None and owns_turn and input_queue is not None
                 # Publish final answers only after output guardrails and persistence succeed.
                 if publish_history and not isinstance(turn_result.next_step, NextStepFinalOutput):
                     _record_streamed_turn(streamed_result, turn_result.processed_response)
@@ -3715,9 +3716,10 @@ async def run_single_turn_streamed(
     )
 
     updated_effort: str | None = None
+    sent_function_output = False
 
     def get_model_stream() -> AsyncIterator[TResponseStreamEvent]:
-        nonlocal updated_effort
+        nonlocal updated_effort, sent_function_output
         tripwire = streamed_result._triggered_input_guardrail_result
         if tripwire is not None:
             raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
@@ -3736,6 +3738,11 @@ async def run_single_turn_streamed(
         trace_skill_delivery(
             filtered, include_sensitive_data=run_config.trace_include_sensitive_data
         )
+        # End hooks can mutate the input list retained by a start hook.
+        if server_conversation_tracker is not None:
+            sent_function_output = any(
+                _field(item, "type") == "function_call_output" for item in items
+            )
         return model.stream_response(
             filtered.instructions,
             items,
@@ -4023,12 +4030,12 @@ async def run_single_turn_streamed(
         if (
             streamed_result._cancel_mode == "immediate"
             and server_conversation_tracker is not None
-            and has_function_calls
             and not response_accepted
             and run_state is not None
+            and (has_function_calls or sent_function_output)
         ):
-            # The server has the calls, but this checkpoint cannot supply their outputs.
-            # Replaying the turn could repeat side effects from completed siblings.
+            # The checkpoint can lack outputs for new calls or still treat outputs
+            # accepted by the server as unsent. Resuming could repeat either operation.
             # Clear the previous step so it cannot accept new input.
             run_state._current_step = None
             run_state._terminal_unrecoverable = True
