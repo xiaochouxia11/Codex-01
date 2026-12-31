@@ -1,8 +1,8 @@
 # openai/openai-node 同步记录
 
 - 上游：https://github.com/openai/openai-node
-- 上游提交：096a624208e32de2225483617753695bb11c5768
-- 上游 tree：7aa9f151fdb4347df6672d0a22759737cd725694
+- 上游提交：22d1f53c8f6e208daeb8f173c1527ff17f744dd9
+- 上游 tree：ca39bad600c357c5e817bf86fe7fc4bdd2d0ff93
 - 目录：upstream/openai-node/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。

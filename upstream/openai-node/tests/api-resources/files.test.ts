@@ -11,7 +11,7 @@ const client = new OpenAI({
 describe('resource files', () => {
   test('create: only required params', async () => {
     const responsePromise = client.files.create({
-      file: await toFile(Buffer.from('Example data'), 'README.md'),
+      file: await toFile(Buffer.from('Example data'), 'salesOverview.pdf', { type: 'application/pdf' }),
       purpose: 'user_data',
     });
     const rawResponse = await responsePromise.asResponse();
@@ -25,9 +25,9 @@ describe('resource files', () => {
 
   test('create: required and optional params', async () => {
     await client.files.create({
-      file: await toFile(Buffer.from('Example data'), 'README.md'),
+      file: await toFile(Buffer.from('Example data'), 'salesOverview.pdf', { type: 'application/pdf' }),
       purpose: 'user_data',
-      expires_after: { anchor: 'created_at', seconds: 3600 },
+      expires_after: { anchor: 'created_at', seconds: 2592000 },
     });
   });
 
