@@ -1,8 +1,8 @@
 # openai/openai-live-esp32 同步记录
 
 - 上游：https://github.com/openai/openai-live-esp32
-- 上游提交：4d7aacd963479d09f14b685946e8e4d0c42b8fa2
-- 上游 tree：53361ec33e85f48d3ba8a8886ec709b0727aee01
+- 上游提交：451481a016879d8263a62089fc7bbc002baef852
+- 上游 tree：c0b37e418cd3f45f13b5c9ce7c8306f0d6850195
 - 目录：upstream/openai-live-esp32/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
