@@ -1,8 +1,8 @@
 # openai/openai-realtime-meeting-assistant 同步记录
 
 - 上游：https://github.com/openai/openai-realtime-meeting-assistant
-- 上游提交：a065932c60afeacb6e67228bdc15e63c8fb645bf
-- 上游 tree：dd169c54266a9287d00c1b4e372b4f08001465d9
+- 上游提交：3738c997c074f62422971a69bab8169c3da9f737
+- 上游 tree：376d21524bf6c548e876c05875897e4d76b90bd0
 - 目录：upstream/openai-realtime-meeting-assistant/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
