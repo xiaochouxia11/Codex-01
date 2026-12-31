@@ -11,16 +11,18 @@ import handleRealtimeEvent from "@/lib/handle-realtime-event";
 import PhoneNumberChecklist from "@/components/phone-number-checklist";
 import { Button } from "@/components/ui/button";
 
-const CallInterface = ({ demo = false }: { demo?: boolean }) => {
+const CallInterface = ({ demoPort }: { demoPort?: number }) => {
+  const demo = demoPort !== undefined;
   const [selectedPhoneNumber, setSelectedPhoneNumber] = useState("");
   const [allConfigsReady, setAllConfigsReady] = useState(demo);
   const [items, setItems] = useState<Item[]>([]);
   const [panelVersion, setPanelVersion] = useState(0);
   const [active, setActive] = useState(false);
   const [saved, setSaved] = useState<Config>();
+  const [voices, setVoices] = useState<string[]>([]);
   const [error, setError] = useState("");
   const [ws, setWs] = useState<WebSocket | null>(null);
-  const address = demo ? "127.0.0.1:8083" : "127.0.0.1:8082";
+  const address = `127.0.0.1:${demoPort ?? 8082}`;
 
   useEffect(() => {
     if (!allConfigsReady) return;
@@ -39,6 +41,8 @@ const CallInterface = ({ demo = false }: { demo?: boolean }) => {
         if (data.type === "bridge.ready") {
           setWs(socket);
           setActive(data.active);
+          // Older bridges only accept the original five voices.
+          setVoices(data.voices ?? ["ash", "ballad", "coral", "sage", "verse"]);
           setError("");
         }
         if (data.type === "bridge.ready" || data.type === "bridge.saved") {
@@ -76,7 +80,6 @@ const CallInterface = ({ demo = false }: { demo?: boolean }) => {
         <ChecklistAndConfig
           ready={allConfigsReady}
           setReady={setAllConfigsReady}
-          selectedPhoneNumber={selectedPhoneNumber}
           setSelectedPhoneNumber={setSelectedPhoneNumber}
         />
       )}
@@ -100,6 +103,7 @@ const CallInterface = ({ demo = false }: { demo?: boolean }) => {
               <SessionConfigurationPanel
                 address={address}
                 saved={saved}
+                voices={voices}
                 connected={!!ws}
                 onSave={(config) => {
                   if (ws?.readyState === WebSocket.OPEN) {

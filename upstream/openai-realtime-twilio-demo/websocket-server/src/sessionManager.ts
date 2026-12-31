@@ -4,8 +4,14 @@ import { Tools } from "./tools";
 
 type Config = { voice?: string; instructions?: string; tools?: unknown[] };
 
-const MAX_STARTUP_BYTES = 5 * 8000;
+const PCMU_BYTES_PER_MS = 8;
 const SETUP_MS = 5000;
+const MAX_STARTUP_BYTES = SETUP_MS * PCMU_BYTES_PER_MS;
+const MIN_GAP_BYTES = 20 * PCMU_BYTES_PER_MS;
+const MAX_GAP_BYTES = 1000 * PCMU_BYTES_PER_MS;
+const VOICES = [
+  "alloy", "ash", "ballad", "cedar", "coral", "echo", "marin", "sage", "shimmer", "verse",
+];
 let frontend: WebSocket | undefined;
 let current: Call | undefined;
 // This demo has one local operator. Keep the last saved settings across
@@ -14,7 +20,7 @@ let saved: Config = {};
 let accepted: Config = {};
 
 function configError(config: Config) {
-  if (config.voice !== undefined && !["ash", "ballad", "coral", "sage", "verse"].includes(config.voice))
+  if (config.voice !== undefined && !VOICES.includes(config.voice))
     return "Select a supported voice.";
   if (config.instructions !== undefined && typeof config.instructions !== "string")
     return "Instructions must be text.";
@@ -88,6 +94,7 @@ export function handleFrontendConnection(ws: WebSocket) {
   send(ws, {
     type: "bridge.ready",
     config: saved,
+    voices: VOICES,
     active: !!current,
     manual: current?.tools.manual ?? [],
     pendingCallers: current ? [...current.pendingCallers] : [],
@@ -108,6 +115,7 @@ class Call {
   private sid?: string;
   private pending?: string[] = [];
   private bytes = 0;
+  private lastFrame?: { mediaEnd: number; receivedEnd: number };
   private timer?: NodeJS.Timeout;
   private updating?: Config;
   private revision = 0;
@@ -119,6 +127,8 @@ class Call {
   private turn = 0;
   // Restore caller order across panel gaps without retaining transcript text.
   readonly pendingCallers = new Set<string>();
+  private settledCallers = new Set<string>();
+  private readonly seenTranscriptions = new Set<string>();
   readonly tools = new Tools(
     (event) => send(this.model, event),
     () => send(this.model, {
@@ -182,13 +192,16 @@ class Call {
         const payload = msg.media?.payload;
         const bytes = decode(payload);
         if (!bytes) return this.end("Invalid phone audio");
+        const padding = this.gapBytes(Number(timestamp), bytes.length);
         if (this.pending) {
-          this.bytes += bytes.length;
+          this.bytes += bytes.length + padding;
           if (this.bytes > MAX_STARTUP_BYTES) return this.end("Audio setup buffer full");
-          this.pending.push(payload);
-        } else {
-          this.append(payload);
         }
+        const audio = padding
+          ? Buffer.concat([Buffer.alloc(padding, 0xff), bytes]).toString("base64")
+          : payload;
+        if (this.pending) this.pending.push(audio);
+        else this.append(audio);
         break;
       }
       case "mark":
@@ -198,6 +211,29 @@ class Call {
       case "close":
         this.end();
     }
+  }
+
+  // Realtime sees concatenated samples, without Twilio's presentation timestamps.
+  // Only pad a pause visible on both clocks. A timestamp jump alone must not
+  // manufacture a turn boundary, and a network stall alone isn't missing audio.
+  private gapBytes(timestamp: number, length: number) {
+    const start = timestamp * PCMU_BYTES_PER_MS;
+    const received = Math.floor(performance.now() * PCMU_BYTES_PER_MS);
+    const previous = this.lastFrame;
+    const end = start + length;
+    // Re-anchor after a clock reset so an old frame can't create a false gap.
+    if (!Number.isSafeInteger(end) || (previous && end < previous.mediaEnd)) {
+      this.lastFrame = undefined;
+      return 0;
+    }
+    this.lastFrame = { mediaEnd: end, receivedEnd: received + length };
+    if (!previous) return 0;
+    const gap = Math.min(
+      start - previous.mediaEnd,
+      received - previous.receivedEnd,
+      MAX_GAP_BYTES
+    );
+    return gap >= MIN_GAP_BYTES ? gap : 0;
   }
 
   private append(audio: string) {
@@ -323,13 +359,28 @@ class Call {
         if (event.response_id) this.active.add(event.response_id);
         break;
       case "input_audio_buffer.committed":
-        if (event.item_id) this.pendingCallers.add(event.item_id);
+        // A replayed commit must not create a new placeholder after reconnect.
+        if (typeof event.item_id !== "string" || !event.item_id) return;
+        if (this.settledCallers.has(event.item_id)) return;
+        this.pendingCallers.add(event.item_id);
         break;
       case "conversation.item.input_audio_transcription.completed":
-      case "conversation.item.input_audio_transcription.failed":
+      case "conversation.item.input_audio_transcription.failed": {
+        if (typeof event.item_id !== "string" || !event.item_id) return;
+        const index = event.content_index ?? 0;
+        if (!Number.isSafeInteger(index) || index < 0) return;
+        // Scope replay detection to the part. Corrections have new event IDs,
+        // while the offline demo omits IDs and sends one result per outcome.
+        const eventId = typeof event.event_id === "string" ? event.event_id : "";
+        const key = JSON.stringify([event.item_id, index, event.type, eventId]);
+        if (this.seenTranscriptions.has(key)) return;
+        this.seenTranscriptions.add(key);
         this.pendingCallers.delete(event.item_id);
+        this.settledCallers.add(event.item_id);
         break;
+      }
       case "input_audio_buffer.speech_started":
+        if (this.settledCallers.has(event.item_id)) return;
         this.turn++;
         this.tools.cancel();
         this.interrupt();
@@ -385,7 +436,7 @@ class Call {
       type: "conversation.item.truncate",
       item_id: itemId,
       content_index: contentIndex,
-      audio_end_ms: Math.floor(played / 8),
+      audio_end_ms: Math.floor(played / PCMU_BYTES_PER_MS),
     });
   }
 

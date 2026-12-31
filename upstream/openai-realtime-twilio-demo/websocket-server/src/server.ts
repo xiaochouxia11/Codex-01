@@ -15,7 +15,12 @@ export function openRealtime(apiKey: string) {
   });
 }
 
-export function createGateway(publicUrl: string, token: string, apiKey: string) {
+export function createGateway(
+  publicUrl: string,
+  token: string,
+  apiKey: string,
+  connectRealtime = openRealtime
+) {
   const url = new URL(publicUrl);
   if (url.protocol !== "https:" || url.href !== url.origin + "/" || !token || !apiKey) {
     throw new Error("Set PUBLIC_URL to an HTTPS origin, TWILIO_AUTH_TOKEN and OPENAI_API_KEY");
@@ -30,7 +35,14 @@ export function createGateway(publicUrl: string, token: string, apiKey: string) 
   app.get("/public-url", cors(), (_req, res) => {
     res.json({ publicUrl: url.origin });
   });
-  app.post("/twiml", express.urlencoded({ extended: false }), (req, res) => {
+  // Twilio sends plain forms. Parsing happens before signature verification
+  // on the public tunnel, even when Express runs in development mode.
+  const parseForm = express.urlencoded({ extended: false, inflate: false });
+  const handleFormError: express.ErrorRequestHandler = (err, _req, res, next) => {
+    if (err.status >= 400 && err.status < 500) return void res.sendStatus(err.status);
+    next(err);
+  };
+  const serveTwiml: express.RequestHandler = (req, res) => {
     const signature = req.get("x-twilio-signature");
     if (
       req.originalUrl !== "/twiml" ||
@@ -41,7 +53,8 @@ export function createGateway(publicUrl: string, token: string, apiKey: string) 
       return void res.sendStatus(403);
     }
     res.type("text/xml").send(twiml);
-  });
+  };
+  app.post("/twiml", parseForm, handleFormError, serveTwiml);
 
   const streams = new WebSocketServer({
     server,
@@ -56,7 +69,7 @@ export function createGateway(publicUrl: string, token: string, apiKey: string) 
       );
     },
   });
-  streams.on("connection", (ws) => handleCallConnection(ws, () => openRealtime(apiKey)));
+  streams.on("connection", (ws) => handleCallConnection(ws, () => connectRealtime(apiKey)));
   return server;
 }
 
