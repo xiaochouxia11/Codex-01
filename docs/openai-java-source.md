@@ -1,8 +1,8 @@
 # openai/openai-java 同步记录
 
 - 上游：https://github.com/openai/openai-java
-- 上游提交：35a795c457f25f0113c61f7c10f76533c9d3f902
-- 上游 tree：0d043bc7e061052591f46fa2d02c74dab304ec51
+- 上游提交：365b6b30eaf70c1a144337ef00d056664e7b6a0b
+- 上游 tree：f81007b15d35972a6aa826079f614020bed1783d
 - 目录：upstream/openai-java/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
