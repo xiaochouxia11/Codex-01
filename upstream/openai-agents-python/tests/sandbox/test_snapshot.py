@@ -4,14 +4,17 @@ import asyncio
 import hashlib
 import io
 import subprocess
+import tarfile
 from pathlib import Path
 from typing import Literal
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import PrivateAttr, ValidationError
 
 from agents import RunConfig, Runner
 from agents.sandbox import (
+    LocalSnapshotSpec,
     Manifest,
     RemoteSnapshot,
     RemoteSnapshotSpec,
@@ -19,7 +22,7 @@ from agents.sandbox import (
     SandboxRunConfig,
     resolve_snapshot,
 )
-from agents.sandbox.entries import Dir, File
+from agents.sandbox.entries import BaseEntry, Dir, File
 from agents.sandbox.errors import SnapshotPersistError, SnapshotRestoreError
 from agents.sandbox.materialization import MaterializationResult
 from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClient, UnixLocalSandboxSessionState
@@ -787,6 +790,70 @@ class _UploadDownloadOnlyRemoteSnapshotClient:
 
 
 @pytest.mark.asyncio
+async def test_cancelled_reader_preserves_snapshot_for_next_run() -> None:
+    uploading = asyncio.Event()
+    release = asyncio.Event()
+    workspaces: list[Path] = []
+    restored: list[bytes] = []
+
+    # Keep real UnixLocal archive creation and restoration, blocking only the upload.
+    class Store(_FakeRemoteSnapshotClient):
+        async def upload(self, snapshot_id: str, data: io.IOBase) -> None:
+            uploading.set()
+            await release.wait()
+            await super().upload(snapshot_id, data)
+
+    def use_workspace(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+        if event.op == "start" and event.phase == "finish":
+            root = Path(session.state.manifest.root)
+            workspaces.append(root)
+            report = root / "report.txt"
+            if len(workspaces) == 1:
+                report.write_bytes(b"nine rows")
+            else:
+                restored.append(report.read_bytes())
+
+    store = Store()
+    client = UnixLocalSandboxClient(
+        dependencies=Dependencies().bind_value("store", store),
+        instrumentation=Instrumentation(sinks=[CallbackSink(use_workspace)]),
+        inherit_host_environment=False,
+    )
+    config = RunConfig(
+        sandbox=SandboxRunConfig(
+            client=client, snapshot=RemoteSnapshot(id="chat", client_dependency_key="store")
+        ),
+        tracing_disabled=True,
+    )
+    model = ScriptedModel([[assistant_message("done")], [assistant_message("again")]])
+    agent = SandboxAgent(name="dev", model=model)
+    result = Runner.run_streamed(agent, "write", run_config=config)
+
+    async def consume() -> None:
+        async for _ in result.stream_events():
+            pass
+
+    reader = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(uploading.wait(), timeout=5)
+        reader.cancel()
+        # Let cancellation reach the run wrapper before allowing the upload to finish.
+        assert result.run_loop_task is not None
+        await asyncio.wait_for(asyncio.wait((result.run_loop_task,)), timeout=5)
+        assert workspaces[0].exists()
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), timeout=5)
+
+    assert reader.cancelled()
+    assert not workspaces[0].exists()
+    assert len(store.uploads) == 1
+    await Runner.run(agent, "read", run_config=config)
+    assert store.downloads == ["chat"]
+    assert restored == [b"nine rows"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("streamed", [False, True], ids=["run", "run_streamed"])
 async def test_failed_snapshot_resume_preserves_files_for_retry(streamed: bool) -> None:
     # Use real UnixLocal archives and inject only a transient storage failure.
@@ -836,6 +903,54 @@ async def test_failed_snapshot_resume_preserves_files_for_retry(streamed: bool) 
     finally:
         await client.delete(retry)
     assert len(store.uploads) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True], ids=["separate", "nested"])
+async def test_snapshot_restores_current_ephemeral_directory_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool
+) -> None:
+    # Keep real UnixLocal writes and archives without launching a nested sandbox for chmod.
+    monkeypatch.setattr(BaseEntry, "_apply_metadata", AsyncMock())
+
+    def manifest(content: bytes) -> Manifest:
+        scratch = Dir(ephemeral=True)
+        entries: dict[str | Path, BaseEntry] = {
+            "scratch": scratch,
+            "scratch-old/note.txt": File(content=b"original"),
+            "removed.txt": File(content=b"remove"),
+        }
+        if nested:
+            scratch.children["input.txt"] = File(content=content)
+        else:
+            entries["scratch/input.txt"] = File(content=content)
+        return Manifest(entries=entries)
+
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    spec = LocalSnapshotSpec(base_path=tmp_path)
+    first = await client.create(manifest=manifest(b"old"), snapshot=spec)
+    try:
+        async with first:
+            saved_id = first.state.snapshot.id
+            root = Path(first.state.manifest.root)
+            assert (root / "scratch/input.txt").read_bytes() == b"old"
+            (root / "scratch-old/note.txt").write_bytes(b"edited")
+            (root / "removed.txt").unlink()
+    finally:
+        await client.delete(first)
+
+    with tarfile.open(tmp_path / f"{saved_id}.tar") as archive:
+        assert not any(Path(name).is_relative_to("scratch") for name in archive.getnames())
+
+    second = await client.create(manifest=manifest(b"current"), snapshot=spec.build(saved_id))
+    try:
+        async with second:
+            root = Path(second.state.manifest.root)
+            assert (root / "scratch/input.txt").read_bytes() == b"current"
+            assert (root / "scratch-old/note.txt").read_bytes() == b"edited"
+            assert not (root / "removed.txt").exists()
+    finally:
+        await client.delete(second)
 
 
 @pytest.mark.asyncio

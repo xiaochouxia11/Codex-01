@@ -167,6 +167,7 @@ def _populate_state_from_result(
     state._auto_previous_response_id = auto_previous_response_id
     source_state = getattr(result, "_state", None)
     if isinstance(source_state, RunState):
+        state._session_history_stale = source_state._session_history_stale
         state._requires_handoff_input_guardrails = source_state._requires_handoff_input_guardrails
         state._session_reasoning_item_ids = source_state._session_reasoning_item_ids
         state._generated_prompt_cache_key = source_state._generated_prompt_cache_key
@@ -639,6 +640,7 @@ class RunResult(RunResultBase):
     _last_processed_response: ProcessedResponse | None = field(default=None, repr=False)
     """The last processed model response. This is needed for resuming from interruptions."""
     _tool_use_tracker_snapshot: dict[str, list[str]] = field(default_factory=dict, repr=False)
+    _session_history_stale: bool = field(default=False, init=False, repr=False, compare=False)
     _current_turn_persisted_item_count: int = 0
     """Number of items from new_items already persisted to session for the
     current turn."""
@@ -733,6 +735,7 @@ class RunResult(RunResultBase):
             previous_response_id=self._previous_response_id,
             auto_previous_response_id=self._auto_previous_response_id,
         )
+        state._session_history_stale = self._session_history_stale
         _copy_pending_nested_agent_tool_states(state, self)
         return state
 
@@ -801,6 +804,7 @@ class RunResultStreaming(RunResultBase):
     _tool_error_selected: bool = field(default=False, init=False, repr=False)
     """A selected tool error owns failure reporting while its input verdict settles."""
     _cancel_mode: Literal["none", "immediate", "after_turn"] = field(default="none", repr=False)
+    _stopped_after_turn: bool = field(default=False, init=False, repr=False)
     _last_processed_response: ProcessedResponse | None = field(default=None, repr=False)
     """The last processed model response. This is needed for resuming from interruptions."""
     interruptions: list[ToolApprovalItem] = field(default_factory=list)
@@ -935,6 +939,12 @@ class RunResultStreaming(RunResultBase):
                 try:
                     await sandbox_cleanup()
                 except Exception as error:
+                    if self._stored_exception is None and (
+                        self.interruptions or self.checkpoint_reason or self._stopped_after_turn
+                    ):
+                        self._stored_exception = error
+                        self._stored_failure_stage = None
+                        return
                     log_tool_action_warning(
                         logger,
                         "Failed to clean up sandbox resources after streamed run",
@@ -946,9 +956,8 @@ class RunResultStreaming(RunResultBase):
             )
             self._sandbox_cleanup_task = task
 
-        if work is not None:
-            # A cancelled waiter must not cancel deletion, even before it starts.
-            await asyncio.wait((task,))
+        # Cancelling a waiter must not interrupt snapshot persistence or workspace deletion.
+        await asyncio.wait((task,))
         await task
 
     def ensure_sandbox_cleanup_on_completion(self) -> None:

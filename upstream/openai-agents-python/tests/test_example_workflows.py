@@ -3,13 +3,26 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from openai.types.responses import ResponseTextDeltaEvent
+from openai.types.responses import (
+    ResponseOutputItem,
+    ResponseOutputMessage,
+    ResponseOutputText,
+    ResponseTextDeltaEvent,
+)
+from openai.types.responses.response_function_web_search import (
+    ActionSearch,
+    ActionSearchSource,
+    ResponseFunctionWebSearch,
+)
+from openai.types.responses.response_output_text import AnnotationURLCitation
 from pydantic import BaseModel
 
 from agents import (
@@ -20,19 +33,23 @@ from agents import (
     GuardrailFunctionOutput,
     InputGuardrailTripwireTriggered,
     ItemHelpers,
+    ModelBehaviorError,
     ModelSettings,
     OutputGuardrailTripwireTriggered,
     RawResponsesStreamEvent,
     RunContextWrapper,
     Runner,
     RunResult,
+    UserError,
     input_guardrail,
     output_guardrail,
 )
 from agents.items import TResponseInputItem
-from agents.testing import ScriptedModel
+from agents.sandbox.session import SandboxSession
+from agents.testing import ModelCall, ModelStep, ScriptedModel, scripted_sandbox_session
 from agents.tool import function_tool
 from examples.agent_patterns import forcing_tool_use, llm_as_a_judge
+from examples.financial_research_agent import manager as research
 from examples.financial_research_agent.agents.verifier_agent import (
     VerificationIssue,
     VerificationResult,
@@ -44,16 +61,13 @@ from examples.financial_research_agent.manager import (
     FinancialSource,
     _extract_financial_sources,
 )
+from examples.sandbox import sandbox_agents_as_tools as renewal
 from examples.sandbox.basic import _import_docker_from_env
 from examples.sandbox.docker.docker_runner import (
     _format_tool_call,
     _format_tool_output,
 )
-from examples.sandbox.sandbox_agents_as_tools import (
-    PricingPacketReview,
-    RolloutRiskReview,
-    _structured_tool_output_extractor,
-)
+from examples.tools import web_search_filters
 from examples.tools.web_search_filters import _normalized_source_urls
 from examples.web_search_utils import extract_url_citations, extract_web_search_source_urls
 
@@ -145,6 +159,66 @@ def test_web_search_metadata_distinguishes_citations_from_retrieved_sources() ->
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cite_final", [False, True], ids=["intermediate-only", "both"])
+async def test_web_search_filters_uses_only_final_answer_citations(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cite_final: bool
+) -> None:
+    sol = "https://developers.openai.com/api/docs/models/gpt-5.6-sol"
+    terra = "https://developers.openai.com/api/docs/models/gpt-5.6-terra"
+
+    def search(query: str, url: str) -> ResponseFunctionWebSearch:
+        return ResponseFunctionWebSearch(
+            id=f"ws_{query}",
+            type="web_search_call",
+            status="completed",
+            action=ActionSearch(
+                type="search", query=query, sources=[ActionSearchSource(type="url", url=url)]
+            ),
+        )
+
+    def message(text: str, url: str | None) -> ResponseOutputMessage:
+        part = ResponseOutputText(type="output_text", text=text, annotations=[])
+        if url:
+            part.annotations.append(
+                AnnotationURLCitation(
+                    type="url_citation", start_index=0, end_index=len(text), title=text, url=url
+                )
+            )
+        return ResponseOutputMessage(
+            id=f"msg_{text}", type="message", role="assistant", status="completed", content=[part]
+        )
+
+    model = ScriptedModel()
+    model.enqueue(
+        [
+            search("sol", sol),
+            message("Sol", sol),
+            search("terra", terra),
+            message("Terra", terra if cite_final else None),
+        ]
+    )
+    real_run = Runner.run
+
+    async def run(agent: Agent, input: str) -> RunResult:
+        return await real_run(agent.clone(model=model), input)
+
+    monkeypatch.setattr(Runner, "run", run)
+    if not cite_final:
+        with pytest.raises(RuntimeError, match="Expected at least one official inline citation"):
+            await web_search_filters.main()
+        assert not capsys.readouterr().out
+    else:
+        await web_search_filters.main()
+        output = capsys.readouterr().out.split("### Cited sources ###")[1]
+        cited, rest = output.split("### Retrieved model documentation ###")
+        retrieved, answer = rest.split("### Final output ###")
+        assert cited.strip() == f"- {terra}"
+        assert retrieved.strip() == f"- {sol}\n- {terra}"
+        assert answer.strip() == "Terra"
+    model.assert_complete()
+
+
 def test_financial_search_evidence_preserves_citations_and_retrieved_sources() -> None:
     sources = _extract_financial_sources(
         [
@@ -189,46 +263,104 @@ def test_financial_search_evidence_preserves_citations_and_retrieved_sources() -
 
 
 @pytest.mark.asyncio
-async def test_financial_report_revises_once_after_failed_verification(
+async def test_financial_research_keeps_run_cutoff_through_revision_across_midnight(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    manager = object.__new__(FinancialResearchManager)
+    clock = Mock()
+    clock.now.return_value = datetime(2026, 4, 30, tzinfo=timezone.utc)
+    monkeypatch.setattr(research, "datetime", clock)
+    printer = Mock()
+    monkeypatch.setattr(research, "Printer", Mock(return_value=printer))
+    manager = FinancialResearchManager()
+    query = "Analyze the most recent quarter."
+    url = "https://example.com/earnings?lang=en"
+    summary = "Q1 results published on April 28. No confirmation of the latest period."
+
+    def finish_planning(_call: ModelCall) -> ModelStep:
+        clock.now.return_value = datetime(2026, 5, 2, 0, 0, 1, tzinfo=timezone.utc)
+        plan = {"searches": [{"query": "earnings", "reason": "Check the period"}]}
+        return ModelStep(output=[get_final_output_message(json.dumps(plan))])
+
+    search = ResponseFunctionWebSearch(
+        id="ws_1",
+        type="web_search_call",
+        status="completed",
+        action=ActionSearch(
+            type="search", query="earnings", sources=[ActionSearchSource(type="url", url=url)]
+        ),
+    )
     original_report = FinancialReportData(
-        short_summary="Original",
-        markdown_report="Unsupported claim",
+        short_summary="Q1 is the latest.",
+        markdown_report=f"Q1 is the latest ([results]({url})).",
         follow_up_questions=[],
     )
     revised_report = FinancialReportData(
-        short_summary="Revised",
-        markdown_report="Supported claim",
+        short_summary="The latest period is unconfirmed.",
+        markdown_report=f"Q1 is documented ([results]({url})). The latest period is unconfirmed.",
         follow_up_questions=[],
     )
     rejected = VerificationResult(
         verified=False,
         issues=[
             VerificationIssue(
-                claim="Unsupported claim",
+                claim="Q1 is the latest.",
                 category="unsupported",
-                explanation="No supplied evidence supports it.",
-                source_urls=[],
+                explanation="Disclose the uncertainty in both the summary and report.",
+                source_urls=[url],
             )
         ],
     )
     accepted = VerificationResult(verified=True, issues=[])
-    write_report = AsyncMock(return_value=original_report)
-    verify_report = AsyncMock(side_effect=[rejected, accepted])
-    revise_report = AsyncMock(return_value=revised_report)
-    monkeypatch.setattr(manager, "_write_report", write_report)
-    monkeypatch.setattr(manager, "_verify_report", verify_report)
-    monkeypatch.setattr(manager, "_revise_report", revise_report)
+    model = ScriptedModel(
+        [
+            ModelStep.respond(finish_planning),
+            [search, get_final_output_message(json.dumps({"summary": summary}))],
+            [get_final_output_message(original_report.model_dump_json())],
+            [get_final_output_message(rejected.model_dump_json())],
+            [get_final_output_message(revised_report.model_dump_json())],
+            [get_final_output_message(accepted.model_dump_json())],
+        ]
+    )
+    for agent in (
+        research.planner_agent,
+        research.search_agent,
+        research.writer_agent,
+        research.verifier_agent,
+    ):
+        monkeypatch.setattr(agent, "model", model)
 
-    report, verification = await manager._produce_verified_report("query", [])
+    clock.now.return_value = datetime(2026, 5, 1, 23, 59, 59, tzinfo=timezone.utc)
+    await manager.run(query)
+    assert all(call.args == (timezone.utc,) for call in clock.now.call_args_list)
+    model.assert_complete()
+    plan, search_input, draft, first_check, revision, recheck = [
+        call.input[0]["content"] for call in model.calls
+    ]
+    for prompt in (plan, search_input):
+        assert "Research cutoff (UTC): 2026-05-01" in prompt
 
-    assert report == revised_report
-    assert verification == accepted
-    write_report.assert_awaited_once_with("query", [])
-    revise_report.assert_awaited_once_with("query", original_report, [], rejected)
-    assert verify_report.await_count == 2
+    report_input = json.loads(draft)
+    assert report_input["original_query"] == query
+    assert report_input["research_cutoff"] == "2026-05-01"
+    (evidence,) = report_input["evidence"]
+    assert evidence["retrieved_at"] == "2026-05-02"
+    assert evidence["summary"] == summary
+    assert json.loads(revision.splitlines()[0]) == report_input
+    assert original_report.model_dump_json() in revision
+    assert rejected.model_dump_json() in revision
+    for prompt, report in ((first_check, original_report), (recheck, revised_report)):
+        assert json.loads(prompt) == {
+            **report_input,
+            "report": report.model_dump(mode="json"),
+            "allowed_source_urls": [url],
+        }
+    printer.update_item.assert_any_call(
+        "final_report", f"Report summary\n\n{revised_report.short_summary}", is_done=True
+    )
+    output = capsys.readouterr().out
+    assert revised_report.markdown_report in output
+    assert str(accepted) in output
 
 
 @pytest.mark.asyncio
@@ -257,12 +389,11 @@ async def test_financial_report_fails_after_second_rejected_verification(
     monkeypatch.setattr(manager, "_revise_report", AsyncMock(return_value=report))
 
     with pytest.raises(RuntimeError, match="failed evidence verification after one revision"):
-        await manager._produce_verified_report("query", [])
+        await manager._produce_verified_report("query", [], "2026-07-11")
 
 
 def test_financial_report_input_includes_cutoff_and_evidence() -> None:
     manager = object.__new__(FinancialResearchManager)
-    manager.research_cutoff = "2026-07-11"
     evidence = FinancialSearchEvidence(
         query="company annual report",
         reason="Ground annual metrics",
@@ -271,7 +402,7 @@ def test_financial_report_input_includes_cutoff_and_evidence() -> None:
         retrieved_at="2026-07-11",
     )
 
-    payload = json.loads(manager._report_input("Analyze the company", [evidence]))
+    payload = json.loads(manager._report_input("Analyze the company", [evidence], "2026-07-11"))
 
     assert payload == {
         "original_query": "Analyze the company",
@@ -282,7 +413,6 @@ def test_financial_report_input_includes_cutoff_and_evidence() -> None:
 
 def test_financial_verification_input_lists_exact_allowed_source_urls() -> None:
     manager = object.__new__(FinancialResearchManager)
-    manager.research_cutoff = "2026-07-11"
     source_url = "https://example.com/report?utm_source=openai"
     evidence = FinancialSearchEvidence(
         query="company annual report",
@@ -297,7 +427,9 @@ def test_financial_verification_input_lists_exact_allowed_source_urls() -> None:
         follow_up_questions=[],
     )
 
-    payload = json.loads(manager._verification_input("Analyze the company", report, [evidence]))
+    payload = json.loads(
+        manager._verification_input("Analyze the company", report, [evidence], "2026-07-11")
+    )
 
     assert payload["allowed_source_urls"] == [source_url]
     assert payload["report"] == report.model_dump(mode="json")
@@ -617,6 +749,88 @@ async def test_output_guardrail_blocks_sensitive_data() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [True, False])
+async def test_streaming_guardrails_check_each_interval_and_only_unchecked_tail(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], blocked: bool
+) -> None:
+    from examples.agent_patterns import streaming_guardrails as demo
+
+    model = ScriptedModel()
+    chunks = ["a" * 300, "b" * 300, "tail"]
+    model.enqueue([get_text_message(chunk) for chunk in chunks])
+    monkeypatch.setattr(demo.agent, "model", model)
+    checks: list[str] = []
+
+    async def check(text: str) -> demo.GuardrailOutput:
+        checks.append(text)
+        return demo.GuardrailOutput(
+            reasoning="readability", is_readable_by_ten_year_old=not (blocked and len(checks) == 2)
+        )
+
+    monkeypatch.setattr(demo, "check_guardrail", check)
+    await demo.main()
+    output = capsys.readouterr().out
+    expected = [chunks[0], "".join(chunks[:2])]
+    if not blocked:
+        expected.append("".join(chunks))
+    assert checks == expected
+    assert output.count("Guardrail triggered") == int(blocked)
+    assert ("tail" in output) == (not blocked)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("producer_fails", [False, True])
+async def test_streaming_guardrail_failure_stops_active_producer(
+    monkeypatch: pytest.MonkeyPatch,
+    producer_fails: bool,
+) -> None:
+    from examples.agent_patterns import streaming_guardrails as demo
+
+    stopped = asyncio.Event()
+    checking = asyncio.Event()
+
+    async def stream(_: ModelCall) -> AsyncIterator[ResponseTextDeltaEvent]:
+        try:
+            yield ResponseTextDeltaEvent(
+                type="response.output_text.delta",
+                delta="a" * 300,
+                item_id="msg_test",
+                output_index=0,
+                content_index=0,
+                sequence_number=0,
+                logprobs=[],
+            )
+            await checking.wait()
+            if producer_fails:
+                raise ValueError("producer failed")
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(demo.agent, "model", ScriptedModel([ModelStep.stream(stream)]))
+
+    async def check(text: str) -> demo.GuardrailOutput:
+        checking.set()
+        if producer_fails:
+            await asyncio.Event().wait()
+        raise RuntimeError("checker failed")
+
+    monkeypatch.setattr(demo, "check_guardrail", check)
+    if producer_fails:
+        consumer = asyncio.create_task(demo.main())
+        try:
+            await asyncio.wait_for(stopped.wait(), timeout=5)
+        finally:
+            consumer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await consumer
+    else:
+        with pytest.raises(RuntimeError, match="checker failed"):
+            await asyncio.wait_for(demo.main(), timeout=5)
+    assert stopped.is_set()
+
+
+@pytest.mark.asyncio
 async def test_streaming_guardrail_style_cancel_after_threshold() -> None:
     """Mimics streaming guardrail example: stop streaming once threshold is reached."""
     model = ScriptedModel()
@@ -751,154 +965,173 @@ async def test_agent_as_tool_streaming_example_collects_events() -> None:
     )
 
 
+_PRICING = "review_pricing_packet"
+_ROLLOUT = "review_rollout_risk"
+_DISCOUNT = "get_discount_approval_rule"
+_PRICING_REVIEW = {
+    "requested_discount_percent": 15,
+    "requested_term_months": 24,
+    "pricing_risk": "medium",
+    "summary": "Discount ask is above target band.",
+    "recommended_next_step": "Request approval.",
+    "evidence_files": ["pricing_summary.md", "commercial_notes.md"],
+}
+_ROLLOUT_REVIEW = {
+    "rollout_risk": "medium",
+    "summary": "Launch timing is compressed.",
+    "blockers": ["Regional admin training is incomplete.", "SSO migration lands in week 2."],
+    "recommended_next_step": "Require a phased rollout plan.",
+    "evidence_files": ["rollout_plan.md", "support_history.md"],
+}
+
+
+@pytest.fixture
+def renewal_clients(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Mock, Mock]:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    clients = (Mock(spec=renewal.UnixLocalSandboxClient), Mock(spec=renewal.UnixLocalSandboxClient))
+    for client in clients:
+        # The runner deletes client-owned sessions through the public session wrapper.
+        session = SandboxSession(scripted_sandbox_session())
+        client.serialize_session_state.return_value = {}
+        client.create.return_value = session
+        monkeypatch.setattr(session, "stop", AsyncMock(wraps=session.stop))
+        monkeypatch.setattr(session, "shutdown", AsyncMock(wraps=session.shutdown))
+    monkeypatch.setattr(renewal, "UnixLocalSandboxClient", Mock(side_effect=clients))
+    return clients
+
+
+def _assert_renewal_cleanup(client: Mock) -> None:
+    client.create.assert_awaited_once()
+    session = client.create.return_value
+    session.stop.assert_awaited_once()
+    session.shutdown.assert_awaited_once()
+    client.delete.assert_awaited_once_with(session)
+
+
+def _review_call(name: str) -> ResponseOutputItem:
+    return get_function_tool_call(name, '{"input":"Review this packet"}', call_id=name)
+
+
+def _discount_call() -> ResponseOutputItem:
+    return get_function_tool_call(_DISCOUNT, '{"discount_percent":15}', call_id=_DISCOUNT)
+
+
 @pytest.mark.asyncio
-async def test_sandbox_agents_as_tools_example_serializes_structured_reviews() -> None:
-    pricing_model = ScriptedModel()
-    pricing_model.enqueue(
+async def test_sandbox_agents_as_tools_example_serializes_structured_reviews(
+    renewal_clients: tuple[Mock, Mock], capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = ScriptedModel(
         [
-            get_final_output_message(
-                json.dumps(
-                    {
-                        "requested_discount_percent": 15,
-                        "requested_term_months": 24,
-                        "pricing_risk": "medium",
-                        "summary": "Discount ask is above target band.",
-                        "recommended_next_step": "Trade discount for a stronger give-get.",
-                        "evidence_files": ["pricing_summary.md", "commercial_notes.md"],
-                    }
-                )
-            )
-        ]
-    )
-    rollout_model = ScriptedModel()
-    rollout_model.enqueue(
-        [
-            get_final_output_message(
-                json.dumps(
-                    {
-                        "rollout_risk": "medium",
-                        "summary": "Launch timing is compressed.",
-                        "blockers": [
-                            "Regional admin training is incomplete.",
-                            "SSO migration lands in week 2.",
-                        ],
-                        "recommended_next_step": "Require a phased rollout plan.",
-                        "evidence_files": ["rollout_plan.md", "support_history.md"],
-                    }
-                )
-            )
-        ]
-    )
-    orchestrator_model = ScriptedModel()
-    orchestrator_model.extend(
-        [
-            [
-                get_function_tool_call(
-                    "review_pricing_packet",
-                    json.dumps({"input": "Review pricing"}),
-                    call_id="outer_pricing",
-                ),
-                get_function_tool_call(
-                    "review_rollout_risk",
-                    json.dumps({"input": "Review rollout"}),
-                    call_id="outer_rollout",
-                ),
-                get_function_tool_call(
-                    "get_discount_approval_rule",
-                    json.dumps({"discount_percent": 15}),
-                    call_id="outer_approval",
-                ),
-            ],
+            [_review_call(_PRICING)],
+            [get_final_output_message(json.dumps(_PRICING_REVIEW))],
+            [_review_call(_ROLLOUT), _discount_call()],
+            [get_final_output_message(json.dumps(_ROLLOUT_REVIEW))],
             [get_text_message("Recommendation complete")],
         ]
     )
+    await renewal.main(model, renewal.DEFAULT_QUESTION)
 
-    @function_tool
-    def get_discount_approval_rule(discount_percent: int) -> str:
-        if discount_percent <= 10:
-            return "AE"
-        if discount_percent <= 15:
-            return "RSD"
-        return "Finance + RSD"
-
-    pricing_agent = Agent(
-        name="pricing",
-        model=pricing_model,
-        output_type=PricingPacketReview,
-    )
-    rollout_agent = Agent(
-        name="rollout",
-        model=rollout_model,
-        output_type=RolloutRiskReview,
-    )
-    orchestrator = Agent(
-        name="orchestrator",
-        model=orchestrator_model,
-        tools=[
-            pricing_agent.as_tool(
-                "review_pricing_packet",
-                "Pricing review",
-                custom_output_extractor=_structured_tool_output_extractor,
-            ),
-            rollout_agent.as_tool(
-                "review_rollout_risk",
-                "Rollout review",
-                custom_output_extractor=_structured_tool_output_extractor,
-            ),
-            get_discount_approval_rule,
-        ],
-        model_settings=ModelSettings(tool_choice="required"),
-    )
-
-    result = await Runner.run(orchestrator, "Review the renewal")
-
-    assert result.final_output == "Recommendation complete"
-    outer_second_turn_input = cast(
-        list[dict[str, Any]],
-        orchestrator_model.calls[-1].input,
-    )
-    outer_tool_outputs = [
-        item for item in outer_second_turn_input if item.get("type") == "function_call_output"
+    model.assert_complete()
+    outputs = {
+        item["call_id"]: item["output"]
+        for item in model.calls[-1].input
+        if item.get("type") == "function_call_output"
+    }
+    assert outputs == {
+        _PRICING: json.dumps(_PRICING_REVIEW, sort_keys=True),
+        _ROLLOUT: json.dumps(_ROLLOUT_REVIEW, sort_keys=True),
+        _DISCOUNT: "Discounts from 11 to 15 percent require regional sales director approval.",
+    }
+    assert capsys.readouterr().out.splitlines() == [
+        f"[tools used] {_PRICING}, {_ROLLOUT}, {_DISCOUNT}",
+        "Recommendation complete",
     ]
-    assert outer_tool_outputs == [
-        {
-            "call_id": "outer_pricing",
-            "output": json.dumps(
-                {
-                    "evidence_files": ["pricing_summary.md", "commercial_notes.md"],
-                    "pricing_risk": "medium",
-                    "recommended_next_step": "Trade discount for a stronger give-get.",
-                    "requested_discount_percent": 15,
-                    "requested_term_months": 24,
-                    "summary": "Discount ask is above target band.",
-                },
-                sort_keys=True,
-            ),
-            "type": "function_call_output",
-        },
-        {
-            "call_id": "outer_rollout",
-            "output": json.dumps(
-                {
-                    "blockers": [
-                        "Regional admin training is incomplete.",
-                        "SSO migration lands in week 2.",
-                    ],
-                    "evidence_files": ["rollout_plan.md", "support_history.md"],
-                    "recommended_next_step": "Require a phased rollout plan.",
-                    "rollout_risk": "medium",
-                    "summary": "Launch timing is compressed.",
-                },
-                sort_keys=True,
-            ),
-            "type": "function_call_output",
-        },
-        {
-            "call_id": "outer_approval",
-            "output": "RSD",
-            "type": "function_call_output",
-        },
-    ]
+    for client in renewal_clients:
+        _assert_renewal_cleanup(client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [_PRICING, _ROLLOUT])
+async def test_sandbox_agents_as_tools_stops_on_failed_review(
+    failed: str, renewal_clients: tuple[Mock, Mock], capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = ScriptedModel()
+    if failed == _ROLLOUT:
+        model.enqueue([_review_call(_PRICING)])
+        model.enqueue([get_final_output_message(json.dumps(_PRICING_REVIEW))])
+        model.enqueue([_review_call(_ROLLOUT), _discount_call()])
+    else:
+        model.enqueue([_review_call(_PRICING)])
+    model.enqueue(RuntimeError("Private review details"))
+    model.enqueue([get_text_message("Incomplete recommendation")])
+
+    with pytest.raises(RuntimeError) as exc:
+        await renewal.main(model, renewal.DEFAULT_QUESTION)
+
+    assert str(exc.value) == f"Required review failed: {failed}"
+    assert exc.value.__cause__ is None
+    assert exc.value.__context__ is None
+    assert model.remaining_steps == 1
+    assert capsys.readouterr() == ("", "")
+    pricing, rollout = renewal_clients
+    _assert_renewal_cleanup(pricing)
+    if failed == _ROLLOUT:
+        _assert_renewal_cleanup(rollout)
+    else:
+        rollout.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_sandbox_agents_as_tools_stops_on_invalid_discount_lookup(
+    renewal_clients: tuple[Mock, Mock], capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = ScriptedModel(
+        [
+            [_review_call(_PRICING)],
+            [get_final_output_message(json.dumps(_PRICING_REVIEW))],
+            [_review_call(_ROLLOUT)],
+            [get_final_output_message(json.dumps(_ROLLOUT_REVIEW))],
+            [get_function_tool_call(_DISCOUNT, "{}", call_id=_DISCOUNT)],
+            [get_text_message("Incomplete recommendation")],
+        ]
+    )
+
+    with pytest.raises(ModelBehaviorError, match=_DISCOUNT):
+        await renewal.main(model, renewal.DEFAULT_QUESTION)
+
+    assert model.remaining_steps == 1
+    assert capsys.readouterr().out == ""
+    for client in renewal_clients:
+        _assert_renewal_cleanup(client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [_PRICING, _ROLLOUT, _DISCOUNT])
+async def test_sandbox_agents_as_tools_rejects_missing_tool(
+    missing: str, renewal_clients: tuple[Mock, Mock], capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = ScriptedModel()
+    if missing != _PRICING:
+        model.enqueue([_review_call(_PRICING)])
+        model.enqueue([get_final_output_message(json.dumps(_PRICING_REVIEW))])
+    if missing != _ROLLOUT:
+        model.enqueue([_review_call(_ROLLOUT)])
+        model.enqueue([get_final_output_message(json.dumps(_ROLLOUT_REVIEW))])
+    if missing != _DISCOUNT:
+        model.enqueue([_discount_call()])
+    model.enqueue([get_text_message("Incomplete recommendation")])
+
+    with pytest.raises(RuntimeError, match=missing):
+        await renewal.main(model, renewal.DEFAULT_QUESTION)
+
+    model.assert_complete()
+    assert capsys.readouterr().out == ""
+    for name, client in zip((_PRICING, _ROLLOUT), renewal_clients, strict=True):
+        if name == missing:
+            client.create.assert_not_awaited()
+        else:
+            _assert_renewal_cleanup(client)
 
 
 def test_docker_runner_formats_tool_calls_without_dumping_run_item() -> None:
@@ -1390,3 +1623,71 @@ async def test_agents_as_tools_failure_error_function_none_reraises_cancelled_er
 
     with pytest.raises(asyncio.CancelledError):
         await Runner.run(orchestrator, "Hi")
+
+
+@pytest.mark.asyncio
+async def test_customer_service_auto_input_reaches_airline_faq(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from examples.customer_service import main as demo
+
+    def lookup(call: ModelCall) -> ModelStep:
+        question = call.input[0]["content"]
+        return ModelStep(
+            output=[get_function_tool_call("faq_lookup_tool", json.dumps({"question": question}))]
+        )
+
+    model = ScriptedModel(
+        [
+            [get_handoff_tool_call(demo.faq_agent, args="{}")],
+            ModelStep.respond(lookup),
+            [get_text_message("Here is the baggage policy.")],
+        ]
+    )
+    monkeypatch.setenv("EXAMPLES_INTERACTIVE_MODE", "auto")
+    monkeypatch.setattr(demo.triage_agent, "model", model)
+    monkeypatch.setattr(demo.faq_agent, "model", model)
+
+    await demo.main()
+
+    output = capsys.readouterr().out
+    assert "Handed off from Triage Agent to FAQ Agent" in output
+    assert "FAQ Agent: Tool call output: You are allowed to bring one bag" in output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="The healthcare demo uses UnixLocalSandbox.")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("specialist", ["benefits_review", "sandbox_policy_packet"])
+async def test_healthcare_required_specialist_failure_stops_workflow(
+    specialist: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from agents.sandbox import SandboxAgent
+    from agents.testing import scripted_sandbox_session
+    from examples.sandbox.healthcare_support import support_agents, workflow
+
+    context = workflow.build_context(store=workflow.HealthcareSupportDataStore.load())
+    client = AsyncMock()
+    client.create.return_value = scripted_sandbox_session()
+    monkeypatch.setattr(workflow, "UnixLocalSandboxClient", lambda: client)
+    monkeypatch.setattr(workflow, "CACHE_ROOT", tmp_path)
+    monkeypatch.setattr(workflow, "SESSION_DB_PATH", tmp_path / "sessions.db")
+
+    failure = RuntimeError("Specialist unavailable")
+    monkeypatch.setattr(support_agents.benefits_agent, "model", ScriptedModel([failure]))
+    policy = SandboxAgent(name="Policy", model=ScriptedModel([failure]), capabilities=[])
+    monkeypatch.setattr(workflow, "build_policy_sandbox_agent", lambda **kwargs: policy)
+    parent = ScriptedModel([[get_function_tool_call(specialist, '{"input":"Review this case"}')]])
+    build = workflow.build_orchestrator
+
+    def orchestrator(**kwargs: Any) -> Agent[Any]:
+        return build(**kwargs).clone(model=parent)
+
+    monkeypatch.setattr(workflow, "build_orchestrator", orchestrator)
+    with pytest.raises(UserError, match=specialist) as exc_info:
+        await workflow.run_healthcare_support_workflow(
+            context=context, scenario_id=context.scenario.scenario_id
+        )
+
+    assert exc_info.value.__cause__ is failure
+    assert len(parent.calls) == 1
+    client.delete.assert_awaited_once_with(client.create.return_value)
