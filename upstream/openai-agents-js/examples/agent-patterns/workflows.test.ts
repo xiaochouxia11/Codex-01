@@ -1,3 +1,5 @@
+import { once } from 'node:events';
+import readline from 'node:readline/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
@@ -8,14 +10,19 @@ import {
 import {
   assistantMessage,
   functionCall,
+  modelError,
+  modelStreamResponder,
   ScriptedModel,
 } from '@openai/agents/testing';
+import { main as runTranslation } from './agents-as-tools-structured';
 import { DemoServices, runBooking } from './background-booking';
 import { main as runWeather } from './forcing-tool-use';
 import { main as runLiveInput } from './live-input';
 import { generateOutline } from './llm-as-a-judge';
 import { analyze } from './persistent-reasoning';
+import { main as runRouting } from './routing';
 import { ask, main as runCitations } from './runnable-citations';
+import { main as runStreamingGuardrails } from './streaming-guardrails';
 
 const getModel = vi.fn();
 setDefaultModelProvider({ getModel });
@@ -23,6 +30,66 @@ setTracingDisabled(true);
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+it('shows only validated field names for the delegated translation', async () => {
+  const model = new ScriptedModel([
+    [assistantMessage('Direct answer')],
+    [
+      functionCall(
+        'translate_text',
+        {
+          text: 'Private text',
+          source: 'Spanish',
+          target: 'French',
+        },
+        { callId: 'translate' },
+      ),
+    ],
+    [assistantMessage('Nested answer')],
+    [assistantMessage('Delegated answer')],
+  ]);
+  getModel.mockReturnValue(model);
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+  await runTranslation();
+
+  model.assertComplete();
+  expect(log.mock.calls).toEqual([
+    ['Translator agent direct run:', 'Direct answer'],
+    ['Validated translation fields:', 'text, source, target'],
+    ['Translator agent as tool:', 'Delegated answer'],
+  ]);
+});
+
+it('shows the handoff once and keeps the routed agent for the next message', async () => {
+  const model = new ScriptedModel([
+    [functionCall('transfer_to_spanish_agent', {}, { callId: 'route' })],
+    [assistantMessage('Hola!')],
+    [assistantMessage('Bien.')],
+  ]);
+  getModel.mockReturnValue(model);
+  vi.spyOn(readline.Interface.prototype, 'question')
+    .mockResolvedValueOnce('Hola')
+    .mockResolvedValueOnce('¿Cómo estás?')
+    .mockResolvedValue('exit');
+  const write = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+
+  await runRouting();
+
+  model.assertComplete();
+  expect(
+    write.mock.calls
+      .map(([text]) => text)
+      .join('')
+      .trim(),
+  ).toBe('Active agent: spanish_agent\nHola!\nBien.');
+  expect(model.calls[2].request.systemInstructions).toBe(
+    'You only speak Spanish',
+  );
+  expect(model.calls[2].request.input).toContainEqual(
+    expect.objectContaining({ role: 'user', content: 'Hola' }),
+  );
 });
 
 it.each([
@@ -416,3 +483,107 @@ it('prints only the last of two answers without a live model', async () => {
     ['Book club starts at 6 PM in Room 2.'],
   ]);
 });
+
+function verdict(isReadableByTenYearOld: boolean) {
+  return [
+    assistantMessage(
+      JSON.stringify({ reasoning: 'readability', isReadableByTenYearOld }),
+    ),
+  ];
+}
+
+it.each([
+  { lengths: [0], checks: [] },
+  { lengths: [299], checks: [299] },
+  { lengths: [301], checks: [301] },
+  { lengths: [300, 300, 4], checks: [300, 600, 604] },
+  { lengths: [900, 1, 1], checks: [900, 902] },
+])(
+  'checks cumulative streaming text once at each interval and tail for $lengths',
+  async ({ lengths, checks }) => {
+    const chunks = lengths.map((length, index) => String(index).repeat(length));
+    const model = new ScriptedModel([
+      chunks.map((text) => assistantMessage(text)),
+      ...checks.map(() => verdict(true)),
+    ]);
+    getModel.mockReturnValue(model);
+    const write = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await runStreamingGuardrails();
+
+    model.assertComplete();
+    const text = chunks.join('');
+    expect(write.mock.calls.map(([chunk]) => chunk).join('')).toBe(text);
+    expect(model.calls.slice(1).map((call) => call.request.input)).toEqual(
+      checks.map((length) => [
+        expect.objectContaining({
+          role: 'user',
+          content: text.slice(0, length),
+        }),
+      ]),
+    );
+  },
+);
+
+it.each([
+  { stage: 'interval', chunks: ['a'.repeat(300), 'tail'] },
+  { stage: 'tail', chunks: ['tail'] },
+])(
+  'reports a violation once and skips final output at the $stage',
+  async ({ chunks }) => {
+    const model = new ScriptedModel([
+      chunks.map((chunk) => assistantMessage(chunk)),
+      verdict(false),
+    ]);
+    getModel.mockReturnValue(model);
+    const write = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await runStreamingGuardrails();
+
+    model.assertComplete();
+    expect(write.mock.calls.map(([chunk]) => chunk).join('')).toBe(chunks[0]);
+    expect(log.mock.calls).toEqual([
+      ['\n\nGuardrail tripped. Reasoning: readability'],
+    ]);
+  },
+);
+
+it.each(['violation', 'checker error'])(
+  'stops an active producer on %s',
+  async (outcome) => {
+    const error = new Error('checker failed');
+    let markStopped!: () => void;
+    const stopped = new Promise<void>((resolve) => {
+      markStopped = resolve;
+    });
+    const model = new ScriptedModel([
+      modelStreamResponder(async function* ({ request: { signal } }) {
+        yield { type: 'output_text_delta' as const, delta: 'a'.repeat(300) };
+        if (!signal) {
+          throw new Error('Expected an abort signal');
+        }
+        if (!signal.aborted) {
+          await once(signal, 'abort');
+        }
+        markStopped();
+        if (outcome === 'checker error') {
+          throw new Error('producer cleanup failed');
+        }
+      }),
+      outcome === 'violation' ? verdict(false) : modelError(error),
+    ]);
+    getModel.mockReturnValue(model);
+    vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    if (outcome === 'violation') {
+      await runStreamingGuardrails();
+    } else {
+      await expect(runStreamingGuardrails()).rejects.toBe(error);
+    }
+    await stopped;
+    model.assertComplete();
+  },
+);

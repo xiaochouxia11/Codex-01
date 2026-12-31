@@ -126,6 +126,8 @@ export const DEFAULT_AUTO_SKIP = [
   'mcp:start:hosted-mcp-on-approval',
   // This remote worker can return an HTML provider restriction instead of the API response.
   'sandbox:start:cloudflare',
+  // Run Daytona manually with an active organization and available credits.
+  'sandbox:start:daytona',
   // Temporarily disabled due to the credential issues.
   'sandbox:start:vercel',
   // Depends on a local Codex binary that macOS may quarantine or remove.
@@ -563,6 +565,38 @@ const shouldSkip = (tags, overrides) => {
 const formatTags = (tags) =>
   tags.size ? `[tags: ${[...tags].sort().join(', ')}]` : '';
 
+// Keep diagnostics limited to process metadata. Execa errors may include child output.
+export function describeFailure(error) {
+  const details = [];
+  if (error?.timedOut) details.push('timed out');
+  if (error?.signal) details.push(error.signal);
+  if (typeof error?.exitCode === 'number')
+    details.push(`exit ${error.exitCode}`);
+  if (!details.length) details.push('exit unknown');
+  if (typeof error?.durationMs === 'number')
+    details.push(`${Math.round(error.durationMs)} ms`);
+  return details.join(', ');
+}
+
+export function getExampleTimeoutMs(start, environment = process.env) {
+  if (
+    start.packageName === 'financial-research-agent' ||
+    start.scriptName.includes('computer-use')
+  ) {
+    return 600_000;
+  }
+
+  const configured = Number(environment.EXAMPLES_EXECA_TIMEOUT_MS);
+  if (configured) return configured;
+
+  // Allow time for memory consolidation or multiple agents to finish their turns.
+  const name = getStartName(start);
+  return name === 'sandbox:start:memory-generation' ||
+    name === 'sandbox:start:memory-multi-agent-multiturn'
+    ? 600_000
+    : 300_000;
+}
+
 const runStarts = async (
   starts,
   dryRun,
@@ -572,14 +606,12 @@ const runStarts = async (
   verbose,
   autoSkipSet,
 ) => {
-  let executed = 0;
+  let passed = 0;
   let skipped = 0;
   let failed = 0;
   let unexpected = 0;
   let expectedFailures = 0;
   let validationUnknown = 0;
-  const baseTimeoutMs =
-    Number(process.env.EXAMPLES_EXECA_TIMEOUT_MS) || 300_000;
   const concurrency = Math.max(
     1,
     Number(process.env.EXAMPLES_CONCURRENCY) || 4,
@@ -736,13 +768,6 @@ const runStarts = async (
             console.log(`   ${label}`);
           }
 
-          const timeout =
-            start.packageName === 'financial-research-agent'
-              ? 600_000
-              : start.scriptName.includes('computer-use')
-                ? 600_000
-                : baseTimeoutMs;
-
           const childEnv = { ...process.env };
           if (interactiveMode === 'auto' && start.tags.has('interactive')) {
             childEnv.AUTO_APPROVE_HITL ??= '1';
@@ -773,7 +798,7 @@ const runStarts = async (
                 stdio: 'pipe',
                 input: autoInput,
                 env: childEnv,
-                timeout,
+                timeout: getExampleTimeoutMs(start),
               },
             );
             if (child.stdout) {
@@ -786,7 +811,7 @@ const runStarts = async (
             try {
               await child;
               await flushLogStream();
-              executed += 1;
+              passed += 1;
               const validation = await validateLog({
                 start,
                 logFile,
@@ -812,6 +837,8 @@ const runStarts = async (
                   ? error.exitCode
                   : 'unknown';
               const shouldRetry =
+                !error?.timedOut &&
+                !error?.signal &&
                 attempt < 2 &&
                 (await shouldRetryTransientPnpmFailure({ exitCode, logFile }));
               if (shouldRetry) {
@@ -833,8 +860,8 @@ const runStarts = async (
           const exitCode =
             typeof error?.exitCode === 'number' ? error.exitCode : 'unknown';
           await flushLogStream();
-          if (exitCode === 0) {
-            executed += 1;
+          if (exitCode === 0 && !error?.timedOut && !error?.signal) {
+            passed += 1;
             const validation = await validateLog({
               start,
               logFile,
@@ -861,11 +888,15 @@ const runStarts = async (
             continue;
           }
           failed += 1;
+          const failure = describeFailure(error);
           console.error(
-            `   !! ${start.packageName}:${start.scriptName} exited with ${exitCode}`,
+            `   !! ${start.packageName}:${start.scriptName} failed (${failure})`,
           );
 
-          const validation = await validateLog({ start, logFile, exitCode });
+          const validation =
+            error?.timedOut || error?.signal
+              ? { status: 'unexpected' }
+              : await validateLog({ start, logFile, exitCode });
           if (validation.status === 'expected-failure') {
             expectedFailures += 1;
           } else if (validation.status === 'unexpected') {
@@ -876,7 +907,7 @@ const runStarts = async (
           results.push({
             start,
             status: 'failed',
-            exitCode,
+            failure,
             logFile,
             validation,
             usedAutoInput: Boolean(
@@ -905,7 +936,7 @@ const runStarts = async (
   await Promise.all(workers);
 
   console.log(
-    `\nDone. Ran ${executed} start script(s), skipped ${skipped}, failed ${failed}.`,
+    `\nDone. Attempted ${passed + failed} start script(s), passed ${passed}, failed ${failed}, skipped ${skipped}.`,
   );
 
   const failedList = results.filter((r) => r.status === 'failed');
@@ -921,7 +952,7 @@ const runStarts = async (
               ? ' (validation unavailable)'
               : '';
       console.log(
-        ` - ${item.start.packageName}:${item.start.scriptName} (exit ${item.exitCode})${validationLabel}`,
+        ` - ${item.start.packageName}:${item.start.scriptName} (${item.failure})${validationLabel}`,
       );
     }
   }
@@ -940,9 +971,9 @@ const runStarts = async (
     const status = r.status;
     let info = '';
     if (status === 'failed') {
-      info =
-        r.validation?.reason ??
-        (typeof r.exitCode === 'number' ? `exit ${r.exitCode}` : 'failed');
+      info = r.validation?.reason
+        ? `${r.failure} (${r.validation.reason})`
+        : r.failure;
     } else if (status === 'skipped') {
       info = r.reason ?? 'skipped';
     } else if (r.validation?.status === 'unexpected') {

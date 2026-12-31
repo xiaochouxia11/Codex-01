@@ -1,4 +1,24 @@
-import { Agent, run, webSearchTool, withTrace } from '@openai/agents';
+import {
+  Agent,
+  run,
+  type RunItem,
+  webSearchTool,
+  withTrace,
+} from '@openai/agents';
+
+function printWebSearchCalls(items: RunItem[]) {
+  const statuses: string[] = [];
+  for (const item of items) {
+    if (
+      item.type === 'tool_call_item' &&
+      item.rawItem.type === 'hosted_tool_call' &&
+      item.rawItem.name === 'web_search_call'
+    ) {
+      statuses.push(item.rawItem.status ?? 'unknown');
+    }
+  }
+  console.log('Web search calls:', statuses.join(', ') || 'none');
+}
 
 async function main() {
   const agent = new Agent({
@@ -16,17 +36,20 @@ async function main() {
       agent,
       "search the web for 'local sports news' and give me 1 interesting update in a sentence.",
     );
+    printWebSearchCalls(result.newItems);
     console.log(result.finalOutput);
-    // The New York Giants are reportedly pursuing quarterback Aaron Rodgers after his ...
 
     const messages = result.history;
     messages.push({
       role: 'user',
-      content: 'search the web for more details of the highlighted player.',
+      content:
+        'Search the web for more details about the sports story you just reported.',
     });
 
     const result2 = await run(agent, messages);
     console.log();
+    // The history also contains the first run's search calls.
+    printWebSearchCalls(result2.newItems);
     console.log(result2.finalOutput);
   });
 }

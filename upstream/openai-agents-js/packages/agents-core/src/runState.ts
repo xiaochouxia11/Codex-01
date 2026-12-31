@@ -40,6 +40,7 @@ import {
   RunInputItem,
   RunItem,
   bindMcpApprovalArguments,
+  copyPreparedArguments,
   containsNullArgument,
   RunToolApprovalItem,
   RunToolCallItem,
@@ -182,6 +183,7 @@ import {
   type LocalToolCall,
 } from './toolInvocation';
 import {
+  assertSandboxSaveSucceeded,
   sanitizeSerializedSandboxState,
   type SerializedSandboxState,
 } from './sandbox/runtime/sessionState';
@@ -524,6 +526,8 @@ export const pendingStreamInputs = new WeakMap<
   | PendingStreamInput
   | (Pick<PendingStreamInput, 'sessionId' | 'items' | 'inputReceipt'> & {
       operation: 'prepare';
+      // Stream cleanup can owe just the input, without generated items.
+      inputOnly?: true;
     })
   | null
 >();
@@ -2795,6 +2799,7 @@ function cloneInterruptionSnapshot(
     interruption.functionToolStateKey,
   );
   bindMcpApprovalArguments(snapshot, interruption);
+  copyPreparedArguments(interruption, snapshot);
   return snapshot;
 }
 
@@ -4041,6 +4046,7 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
   #serialize(
     options: { includeTracingApiKey?: boolean } = {},
   ): z.infer<typeof SerializedRunState> {
+    assertSandboxSaveSucceeded(this);
     this.#assertHandoffCheckSettled();
     if (pendingStreamInputs.has(this)) {
       throw new UserError(

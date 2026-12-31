@@ -1106,6 +1106,36 @@ it('recovers a live message when cancellation precedes the Session append', asyn
   expect(inputQueue.pendingInput).toEqual([]);
 });
 
+it('preserves saved replies when a filtered handoff removes reasoning and message IDs', async () => {
+  const inputQueue = new RunInputQueue();
+  const session = new MemorySession();
+  const receiver = new ScriptedModel([[assistantMessage('done')]]);
+  const target = new Agent({ name: 'Target', model: receiver });
+  const transfer = handoff(target, { inputFilter: removeAllTools });
+  const model = new ScriptedModel([
+    [
+      { type: 'reasoning', id: 'rs_1', content: [] },
+      assistantMessage('one', { id: 'msg_1' }),
+    ],
+    [functionCall(transfer.toolName, {}, { callId: 'transfer' })],
+  ]);
+  const agent = new Agent({ name: 'Editor', model, handoffs: [transfer] });
+  inputQueue.addInput('detail');
+  await run(agent, 'task', { session, inputQueue });
+  expect(receiver.calls[0].request.input).toEqual([
+    expect.objectContaining({ content: 'task' }),
+    assistantMessage('one'),
+    expect.objectContaining({ content: 'detail' }),
+  ]);
+  expect(await session.getItems()).toMatchObject([
+    { content: 'task' },
+    { type: 'reasoning' },
+    { role: 'assistant', id: 'msg_1' },
+    { content: 'detail' },
+    { role: 'assistant' },
+  ]);
+});
+
 it.each(['normal', 'stream', 'interleaved', 'duplicate'])(
   'keeps saved input ownership when a handoff rebuilds history (%s)',
   async (mode) => {
@@ -2714,7 +2744,7 @@ it('recovers a filtered stream cleanup append with a limited Session window', as
   ]);
 });
 
-it.each(['normal', 'stream', 'retry'])(
+it.each(['normal', 'stream', 'retry', 'overlap'])(
   'retains equal guidance for a new tool result after compaction (%s)',
   async (mode) => {
     class ReplacingSession extends MemorySession {
@@ -2730,15 +2760,27 @@ it.each(['normal', 'stream', 'retry'])(
     inputQueue.addInput('detail');
     const model = new ScriptedModel([
       [functionCall('lookup', {}, { callId: 'first' })],
-      [
-        {
-          type: 'compaction',
-          id: 'cmp_window',
-          encrypted_content: 'ciphertext',
-          created_by: 'compaction_endpoint',
-        },
-        functionCall('lookup', {}, { callId: 'second' }),
-      ],
+      modelResponder(async () => {
+        if (mode === 'overlap') {
+          await run(
+            new Agent({
+              name: 'Other',
+              model: new ScriptedModel([[assistantMessage('Other answer')]]),
+            }),
+            'other',
+            { session },
+          );
+        }
+        return [
+          {
+            type: 'compaction',
+            id: 'cmp_window',
+            encrypted_content: 'ciphertext',
+            created_by: 'compaction_endpoint',
+          },
+          functionCall('lookup', {}, { callId: 'second' }),
+        ];
+      }),
       [assistantMessage('done')],
     ]);
     const agent = editorWithLookup(model);
@@ -2770,6 +2812,31 @@ it.each(['normal', 'stream', 'retry'])(
     }
     expect(model.calls[1].request.input).toContainEqual(guidance);
     expect(model.calls[2].request.input).toContainEqual(guidance);
+    if (mode === 'overlap') {
+      const history = await session.getItems();
+      expect(history).toMatchObject([
+        { content: 'task' },
+        { type: 'function_call', callId: 'first' },
+        { type: 'function_call_result', callId: 'first' },
+        guidance,
+        { content: 'detail' },
+        { content: 'other' },
+        { role: 'assistant' },
+        { type: 'function_call', callId: 'second' },
+        { type: 'function_call_result', callId: 'second' },
+        guidance,
+        { role: 'assistant' },
+      ]);
+      const replay = new ScriptedModel([[assistantMessage('Next')]]);
+      await run(new Agent({ name: 'Next', model: replay }), 'next', {
+        session,
+      });
+      expect(replay.calls[0].request.input).toMatchObject([
+        ...history,
+        { content: 'next' },
+      ]);
+      return;
+    }
     expect(await session.getItems()).toMatchObject([
       { type: 'compaction' },
       { type: 'function_call', callId: 'second' },
@@ -2998,3 +3065,63 @@ it.each([false, true])(
     ]);
   },
 );
+
+it('holds replacement ownership through a streamed live retry', async () => {
+  let release!: () => void;
+  let start!: () => void;
+  let requested!: () => void;
+  const replacing = new Promise<void>((resolve) => {
+    start = resolve;
+  });
+  const proceed = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const ready = new Promise<void>((resolve) => {
+    requested = resolve;
+  });
+  class ReplacingSession extends MemorySession {
+    private first = true;
+    async replaceHistoryWithCompaction(
+      items: Parameters<MemorySession['addItems']>[0],
+    ) {
+      if (this.first) {
+        this.first = false;
+        throw new Error('replacement failed');
+      }
+      start();
+      await proceed;
+      await this.clearSession();
+      await this.addItems(items);
+    }
+  }
+  const session = new ReplacingSession();
+  const { agent, inputQueue } = toolWithFollowUp(true);
+  const result = await run(agent, 'task', {
+    session,
+    inputQueue,
+    stream: true,
+  });
+  await expect(result.completed).rejects.toThrow('replacement failed');
+  const model = new ScriptedModel([
+    modelResponder(async () => {
+      requested();
+      await replacing;
+      return [assistantMessage('Other answer')];
+    }),
+    [assistantMessage('Next answer')],
+  ]);
+  const other = new Agent({ name: 'Other', model });
+  const append = run(other, 'other', { session });
+  await ready;
+  const retry = run(agent, result.state, { session, inputQueue });
+  await replacing;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  release();
+  await Promise.all([retry, append]);
+  const saved = await session.getItems();
+  expect(saved).toContainEqual(expect.objectContaining({ content: 'other' }));
+  await run(other, 'next', { session });
+  expect(model.calls[1].request.input).toContainEqual(
+    expect.objectContaining({ content: 'other' }),
+  );
+});

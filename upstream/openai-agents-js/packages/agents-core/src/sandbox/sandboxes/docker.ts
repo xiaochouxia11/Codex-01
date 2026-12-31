@@ -127,6 +127,7 @@ import { imageOutputFromBytes, MAX_VIEW_IMAGE_BYTES } from '../shared/media';
 import {
   canReuseLocalSnapshotWorkspace,
   localSnapshotIsRestorable,
+  prepareLocalSnapshotOnCreate,
   localSnapshotMountTargets,
   localSnapshotMountPaths,
   localSnapshotExcludedPaths,
@@ -864,7 +865,7 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
             : options.archiveLimits,
         protectedPaths: localSnapshotExcludedPaths(this.state),
         mounts,
-        noOverwrite: true,
+        mode: 'mounted',
       });
     } finally {
       await rm(scratch, { recursive: true, force: true });
@@ -1393,10 +1394,18 @@ export class DockerSandboxClient implements SandboxClient<
     const image = resolvedOptions.image ?? DEFAULT_DOCKER_IMAGE;
     const defaultUser = getHostDockerUser();
     const sessionIdentity = randomUUID();
+    const { snapshotSpec, initialSnapshot } =
+      await prepareLocalSnapshotOnCreate(
+        resolvedOptions.snapshot ?? this.options.snapshot,
+      );
     const { workspaceRootPath, container } = await withNewWorkspace(
       await dockerWorkspacePrefix(resolvedOptions.workspaceBaseDir),
       async (workspaceRootPath) => {
         await materializeLocalWorkspaceManifest(manifest, workspaceRootPath, {
+          initialSnapshot,
+          archiveLimits: resolvedOptions.archiveLimits,
+          mountedPaths: manifest.extraPathGrants.map(({ path }) => path),
+          snapshotExcludedPaths: dockerInternalSnapshotExcludedPaths(manifest),
           concurrencyLimits: resolvedOptions.concurrencyLimits,
           allowLocalBindMounts: false,
           allowIdentityMetadata: true,
@@ -1436,7 +1445,7 @@ export class DockerSandboxClient implements SandboxClient<
           workspaceRootPath,
           workspaceRootOwned: true,
           environment,
-          snapshotSpec: resolvedOptions.snapshot ?? null,
+          snapshotSpec,
           snapshot: null,
           image,
           containerId: container.containerId,
@@ -1772,6 +1781,7 @@ export class DockerSandboxClient implements SandboxClient<
         snapshotSpec:
           (trustedConfig?.snapshot as LocalSandboxSnapshotSpec | undefined) ??
           resolvedOptions.snapshot ??
+          this.options.snapshot ??
           null,
         defaultUser: getHostDockerUser(),
         configuredExposedPorts,

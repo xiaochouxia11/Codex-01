@@ -2909,6 +2909,58 @@ describe('Runner.run (streaming)', () => {
     expect(result.state._currentTurn).toBe(2);
   });
 
+  it.each([false, true])(
+    'streams a filtered reply once across a handoff (approval=%s)',
+    async (needsApproval) => {
+      const receiver = new ScriptedModel([[assistantMessage('same')]]);
+      const target = new Agent({ name: 'Target', model: receiver });
+      const transfer = handoff(target, { inputFilter: removeAllTools });
+      const source = new Agent({
+        name: 'Source',
+        handoffs: [transfer],
+        tools: [
+          tool({
+            name: 'confirm',
+            description: 'Confirm.',
+            parameters: z.object({}),
+            needsApproval,
+            execute: async () => 'ok',
+          }),
+        ],
+        model: new ScriptedModel([
+          [
+            { type: 'reasoning', id: 'rs_1', content: [] },
+            assistantMessage('same', { id: 'msg_1', phase: 'commentary' }),
+            functionCall('confirm', {}, { callId: 'confirm' }),
+            functionCall(transfer.toolName, {}, { callId: 'transfer' }),
+          ],
+        ]),
+      });
+      const agents: string[] = [];
+      async function collect(result: StreamedRunResult<any, any>) {
+        for await (const event of result.toStream()) {
+          if (
+            event.type === 'run_item_stream_event' &&
+            event.item instanceof RunMessageOutputItem
+          )
+            agents.push(event.item.agent.name);
+        }
+        await result.completed;
+      }
+      const first = await run(source, 'start', { stream: true });
+      await collect(first);
+      if (needsApproval) {
+        first.state.approve(first.interruptions[0]!);
+        await collect(await run(source, first.state, { stream: true }));
+      }
+      expect(agents).toEqual(['Source', 'Target']);
+      expect(receiver.calls[0].request.input).toEqual([
+        expect.objectContaining({ content: 'start' }),
+        assistantMessage('same', { phase: 'commentary' }),
+      ]);
+    },
+  );
+
   it('emits run item events in the order items are generated', async () => {
     const sequenceTool = tool({
       name: 'report',
@@ -4070,10 +4122,13 @@ describe('Runner.run (streaming)', () => {
     };
     const replacement = [marker, user('retained')];
 
-    async function failStream(session: Session) {
+    async function failStream(session: Session, onFailure?: () => void) {
       const failure = new Error('model failed');
       const model = new ScriptedModel([
-        modelError(failure),
+        modelStreamResponder(() => {
+          onFailure?.();
+          throw failure;
+        }),
         [assistantMessage('done')],
       ]);
       const agent = new Agent({ name: 'Worker', model });
@@ -4227,11 +4282,12 @@ describe('Runner.run (streaming)', () => {
 
     it('rejects recovery without a snapshot of the history being replaced', async () => {
       const session = new MemorySession({ initialItems: [previous] });
-      const read = session.getItems.bind(session);
-      vi.spyOn(session, 'getItems')
-        .mockImplementationOnce(read)
-        .mockRejectedValueOnce(new Error('read failed'));
-      const { agent, model, state } = await failStream(session);
+      const { agent, model, state } = await failStream(session, () => {
+        // Fail the rollback read during cleanup, after input preparation.
+        vi.spyOn(session, 'getItems').mockRejectedValueOnce(
+          new Error('read failed'),
+        );
+      });
       await expect(run(agent, state, { session })).rejects.toThrow(
         'Cannot verify Session history',
       );

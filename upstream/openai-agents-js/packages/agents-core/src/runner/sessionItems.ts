@@ -1,4 +1,5 @@
 import { RunInputItem, type RunItem } from '../items';
+import { resolveHandoffItem } from '../extensions/handoffFilters';
 import { UserError } from '../errors';
 import type { RunState } from '../runState';
 import { trySnapshotAgentItems } from '../memory/memorySession';
@@ -126,6 +127,10 @@ export function getModelVisibleSessionItems(
   return visible;
 }
 
+// Plain sessions persist neither half of an approval marker. Keep their
+// correlation IDs out of storage even when a wrapper resumes the run.
+export const LOCAL_ONLY_APPROVAL_PREFIX = 'local:';
+
 /** Manual compaction only waits for function results and hosted MCP decisions. */
 export function hasCompleteApprovalGroups(
   items: AgentInputItem[],
@@ -136,7 +141,7 @@ export function hasCompleteApprovalGroups(
     const call = getToolResultCorrelationForCall(item);
     // Conversations history can replay a decision through its provider tag alone.
     const resultItem: AgentInputItem =
-      pairing === 'manual' &&
+      typeof pairing !== 'function' &&
       (item.type === 'unknown' || item.type === 'hosted_tool_call') &&
       item.providerData?.type === 'mcp_approval_response'
         ? {
@@ -488,7 +493,9 @@ export function rebaseSessionHandoff(
     original.slice(0, state._currentTurnPersistedItemCount),
   );
   const originals = new Set(original);
-  const retainedObjects = new Set(retained);
+  // A filtered reply may already be saved under the ID removed for replay.
+  const sources = retained.map((item) => resolveHandoffItem(item, originals));
+  const retainedObjects = new Set(sources);
   const key = (item: RunItem) => {
     if (item instanceof RunInputItem) return 'input:' + item.inputId;
     if (item.type === 'message_output_item' && item.rawItem.id) {
@@ -515,7 +522,7 @@ export function rebaseSessionHandoff(
   }
 
   let count = 0;
-  for (const [index, item] of retained.entries()) {
+  for (const [index, item] of sources.entries()) {
     let source: RunItem | undefined;
     if (originals.has(item)) {
       if (retainedObjects.delete(item)) source = item;

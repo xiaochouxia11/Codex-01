@@ -18,7 +18,9 @@ import { describe, expect, it } from 'vitest';
 import {
   CODEX_SANDBOX_AUTO_SKIP,
   DEFAULT_AUTO_SKIP,
+  describeFailure,
   getConditionalAutoSkipReason,
+  getExampleTimeoutMs,
 } from './run-example-starts.mjs';
 
 const repositoryRoot = path.resolve(
@@ -36,6 +38,43 @@ async function pathExists(filePath) {
 }
 
 describe('repository workflow contracts', () => {
+  it('allows longer sandbox memory runs while honoring explicit timeouts', () => {
+    for (const scriptName of [
+      'start:memory-generation',
+      'start:memory-multi-agent-multiturn',
+    ]) {
+      const start = { packageName: 'sandbox', scriptName };
+      expect(getExampleTimeoutMs(start, {})).toBe(600_000);
+      expect(
+        getExampleTimeoutMs(start, { EXAMPLES_EXECA_TIMEOUT_MS: '300000' }),
+      ).toBe(300_000);
+    }
+    expect(
+      getExampleTimeoutMs(
+        { packageName: 'sandbox', scriptName: 'start:memory' },
+        {},
+      ),
+    ).toBe(300_000);
+  });
+
+  it('reports timeouts, signals and exit codes without copying subprocess output', () => {
+    expect(
+      describeFailure({
+        timedOut: true,
+        signal: 'SIGTERM',
+        durationMs: 300000.2,
+        stderr: 'private',
+      }),
+    ).toBe('timed out, SIGTERM, 300000 ms');
+    expect(describeFailure({ signal: 'SIGINT', durationMs: 15 })).toBe(
+      'SIGINT, 15 ms',
+    );
+    expect(describeFailure({ exitCode: 1, durationMs: 10 })).toBe(
+      'exit 1, 10 ms',
+    );
+    expect(describeFailure(new Error('private'))).toBe('exit unknown');
+  });
+
   it('requires manual execution of both host shell aliases without injecting approval', async () => {
     const toolsPackage = JSON.parse(
       await readFile(
@@ -56,6 +95,7 @@ describe('repository workflow contracts', () => {
 
   it('skips unsupported provider and process examples in automatic runs', () => {
     expect(DEFAULT_AUTO_SKIP).toContain('sandbox:start:cloudflare');
+    expect(DEFAULT_AUTO_SKIP).toContain('sandbox:start:daytona');
 
     expect([...CODEX_SANDBOX_AUTO_SKIP.keys()].sort()).toEqual([
       'agent-patterns:start:hosted-multi-agent',
