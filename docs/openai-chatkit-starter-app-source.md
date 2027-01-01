@@ -1,8 +1,8 @@
 # openai/openai-chatkit-starter-app 同步记录
 
 - 上游：https://github.com/openai/openai-chatkit-starter-app
-- 上游提交：8bbc1526297c868bfd592a7cd3c7b56fa8603411
-- 上游 tree：87eb21d5818db2522f069410299a5ce96b5d778f
+- 上游提交：404f5a2bd991a5e7a47e4038026a9a0af555f1a0
+- 上游 tree：4d5be4492e0586ccb666b4275e696164bd396cd1
 - 目录：upstream/openai-chatkit-starter-app/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
