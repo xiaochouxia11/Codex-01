@@ -1,8 +1,8 @@
 # openai/math 同步记录
 
 - 上游：https://github.com/openai/math
-- 上游提交：0364b3e06d1c3b91010358658966a9ae79491f15
-- 上游 tree：75ca04d3c4338ab2b2cd4e55086f9aebc9a5c5d7
+- 上游提交：a2bbc6fd79ca59f967fa6599169d1e688ca75185
+- 上游 tree：e404b50cc95459727894eac147dd90023d3b59bd
 - 目录：upstream/math/
 
 每日自动同步默认分支，也支持手动触发。包含归档仓库及公开 fork。保留 Git 文件、模式、符号链接及授权说明；不包含完整历史、Issues、讨论、Release 附件、子模块内容和 Git LFS 实体。空仓库没有可导入文件。
