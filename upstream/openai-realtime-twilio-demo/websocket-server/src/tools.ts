@@ -1,20 +1,21 @@
-import functions from "./functionHandlers";
-import type { FunctionCallItem } from "./types";
+import functions from "./functionHandlers.ts";
+import type { FunctionCallItem, ModelCommand } from "./types.ts";
 
 type ToolCall = FunctionCallItem & {
   call_id: string;
-  id: string;
+  id?: string;
   type: "function_call";
   status: "completed";
 };
 
-function isTool(item: any): item is ToolCall {
+function isTool(item: unknown): item is ToolCall {
+  if (!item || typeof item !== "object") return false;
   return (
-    item?.type === "function_call" &&
-    item.status === "completed" &&
-    typeof item.name === "string" &&
-    typeof item.arguments === "string" &&
-    typeof item.call_id === "string" &&
+    "type" in item && item.type === "function_call" &&
+    "status" in item && item.status === "completed" &&
+    "name" in item && typeof item.name === "string" &&
+    "arguments" in item && typeof item.arguments === "string" &&
+    "call_id" in item && typeof item.call_id === "string" &&
     item.call_id.length > 0
   );
 }
@@ -22,15 +23,17 @@ function isTool(item: any): item is ToolCall {
 // Only the bridge may continue a response. Manual and automatic tools share
 // the same deadline and cancellation boundary.
 export class Tools {
+  private readonly send: (event: ModelCommand) => void;
+  private readonly continueResponse: () => void;
   private seen = new Set<string>();
   private pending = new Map<string, { item: ToolCall; manual: boolean }>();
   private controller?: AbortController;
   private timer?: NodeJS.Timeout;
 
-  constructor(
-    private send: (event: object) => void,
-    private continueResponse: () => void
-  ) {}
+  constructor(send: (event: ModelCommand) => void, continueResponse: () => void) {
+    this.send = send;
+    this.continueResponse = continueResponse;
+  }
 
   get manual() {
     return [...this.pending.values()].filter((p) => p.manual).map((p) => p.item);

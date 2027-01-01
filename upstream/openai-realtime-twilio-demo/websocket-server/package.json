@@ -2,13 +2,15 @@
   "name": "twilio-realtime",
   "version": "1.0.0",
   "description": "Twilio real-time server with TypeScript",
+  "type": "module",
   "main": "dist/server.js",
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node --experimental-strip-types scripts/copy-twiml.ts",
     "start": "node dist/server.js",
-    "dev": "nodemon --watch 'src/**/*' --watch '.env' --ext 'ts,js,xml,env' --exec tsx src/server.ts",
-    "test": "tsx --test test/*.test.cjs",
-    "demo": "tsx test/demo.cjs"
+    "dev": "nodemon --watch src --watch .env --ext ts,xml,env --exec \"node --experimental-strip-types\" src/server.ts",
+    "typecheck": "tsc -p test",
+    "test": "npm run build && npm run typecheck && node --experimental-strip-types --test test/*.test.ts",
+    "demo": "node --experimental-strip-types test/demo.ts"
   },
   "keywords": [],
   "author": "",
@@ -26,7 +28,6 @@
     "@types/node": "^26.6.12",
     "@types/ws": "^8.18.2",
     "nodemon": "^3.1.14",
-    "tsx": "^4.23.16",
     "typescript": "^7.1.2"
   }
 }
