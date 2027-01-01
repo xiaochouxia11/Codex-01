@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import json
 import threading
@@ -10,6 +11,8 @@ from collections import Counter, deque
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
+
+from openai.types.shared.reasoning import Reasoning
 
 from ._tool_identity import (
     get_function_tool_lookup_key_for_tool,
@@ -19,6 +22,7 @@ from ._tool_identity import (
 from .agent import Agent
 from .handoffs import Handoff
 from .logger import logger
+from .model_settings import ModelSettings
 from .sandbox.capabilities.capability import Capability
 from .sandbox.session.base_sandbox_session import BaseSandboxSession
 from .tool import (
@@ -31,7 +35,9 @@ from .tool import (
 )
 
 
-def _iter_agent_graph(initial_agent: Agent[Any]) -> Iterator[Agent[Any]]:
+def _iter_agent_graph(
+    initial_agent: Agent[Any], *, include_declared: bool = True, include_agent_tools: bool = True
+) -> Iterator[Agent[Any]]:
     """Yield agents reachable from the starting agent in breadth-first order."""
     queue: deque[Agent[Any]] = deque([initial_agent])
     seen_agent_ids: set[int] = set()
@@ -44,10 +50,16 @@ def _iter_agent_graph(initial_agent: Agent[Any]) -> Iterator[Agent[Any]]:
         seen_agent_ids.add(current_id)
         yield current
 
-        queue.extend(target for _, target in _agent_links(current))
+        queue.extend(
+            target
+            for link, target in _agent_links(current, include_declared=include_declared)
+            if include_agent_tools or not isinstance(link, FunctionTool)
+        )
 
 
-def _agent_links(current: Agent[Any]) -> Iterator[tuple[Any, Agent[Any]]]:
+def _agent_links(
+    current: Agent[Any], *, include_declared: bool = True
+) -> Iterator[tuple[Any, Agent[Any]]]:
     """Use the same targets for traversal and checkpoint ownership checks."""
     for handoff_item in current.handoffs:
         handoff_agent: Any | None = None
@@ -55,8 +67,9 @@ def _agent_links(current: Agent[Any]) -> Iterator[tuple[Any, Agent[Any]]]:
 
         if isinstance(handoff_item, Handoff):
             # Custom callbacks can select a target only known at invocation time.
-            for target in handoff_item.target_agents:
-                yield handoff_item, target
+            if include_declared:
+                for target in handoff_item.target_agents:
+                    yield handoff_item, target
             # Some custom/mocked Handoff subclasses bypass dataclass initialization.
             # Prefer agent_name, then legacy name fallback used in tests.
             candidate_name = getattr(handoff_item, "agent_name", None) or getattr(
@@ -447,6 +460,32 @@ def _hook_identity_signature(hooks: Any) -> Any:
     return {"object": _identity_type_name(hooks)}
 
 
+def _model_settings_source(agent: Agent[Any]) -> tuple[bool, tuple[str, ...]]:
+    """Track model selection separately from fields the caller left implicit."""
+    implicit = agent._implicit_request_fields()
+    settings = agent.model_settings
+    if not implicit:
+        return settings._builtin_reasoning_source() is not None, ()
+    builtin = "_agent_builtin_model_defaults" in settings.__dict__
+    return builtin, tuple(sorted(implicit))
+
+
+def _identity_model_settings(agent: Agent[Any]) -> ModelSettings:
+    settings = agent.model_settings
+    builtin, implicit = _model_settings_source(agent)
+    if not builtin:
+        return settings
+
+    # Keep the v0.30.0 sort order for SDK defaults without changing inference.
+    # Reconstructing ModelSettings would coerce unrelated in-place edits such as 0 to 0.0.
+    identity_settings = copy.copy(settings)
+    if not implicit or "reasoning" in implicit:
+        identity_settings.reasoning = Reasoning(effort="none")
+    if "verbosity" in implicit:
+        identity_settings.verbosity = "low"
+    return identity_settings
+
+
 def _agent_identity_signature(agent: Agent[Any]) -> str:
     signature: dict[str, Any] = {
         "agent_type": _identity_type_name(agent),
@@ -454,7 +493,7 @@ def _agent_identity_signature(agent: Agent[Any]) -> str:
         "instructions": _normalize_identity_value(getattr(agent, "instructions", None)),
         "prompt": _normalize_identity_value(getattr(agent, "prompt", None)),
         "model": _normalize_identity_value(getattr(agent, "model", None)),
-        "model_settings": _normalize_identity_value(getattr(agent, "model_settings", None)),
+        "model_settings": _normalize_identity_value(_identity_model_settings(agent)),
         "mcp_config": _normalize_capability_identity_value(getattr(agent, "mcp_config", None)),
         "hooks": _hook_identity_signature(agent.hooks),
         "input_guardrails": sorted(
@@ -513,17 +552,9 @@ def _agent_identity_signature(agent: Agent[Any]) -> str:
     return _stable_identity_text(signature)
 
 
-def _agent_identity_sort_key(
-    agent: Agent[Any],
-    *,
-    root_agent: Agent[Any],
-    original_index: int,
-) -> tuple[int, str, int]:
-    return (
-        0 if agent is root_agent else 1,
-        _agent_identity_signature(agent),
-        original_index,
-    )
+def _agent_identity_group_key(agent: Agent[Any], *, root_agent: Agent[Any]) -> tuple[int, str]:
+    """Group agents by the ordering available to released checkpoints."""
+    return (0 if agent is root_agent else 1, _agent_identity_signature(agent))
 
 
 def _iter_agents_with_duplicate_names(initial_agent: Agent[Any]) -> Iterator[Agent[Any]]:
@@ -533,15 +564,20 @@ def _iter_agents_with_duplicate_names(initial_agent: Agent[Any]) -> Iterator[Age
     return (agent for agent in agents if counts[agent.name] > 1)
 
 
-def _get_ambiguous_agent_ids(initial_agent: Agent[Any]) -> set[int]:
-    """Find owners distinguishable only by graph traversal order."""
-    groups: dict[tuple[str, int, str], list[int]] = {}
+def _agent_identity_groups(
+    initial_agent: Agent[Any],
+) -> dict[tuple[str, int, str], list[Agent[Any]]]:
+    """Group namesakes by the priority and signature used for released ordinals."""
+    groups: dict[tuple[str, int, str], list[Agent[Any]]] = {}
     for agent in _iter_agents_with_duplicate_names(initial_agent):
-        priority, signature, _ = _agent_identity_sort_key(
-            agent, root_agent=initial_agent, original_index=0
-        )
-        groups.setdefault((agent.name, priority, signature), []).append(id(agent))
-    return {agent_id for group in groups.values() if len(group) > 1 for agent_id in group}
+        priority, signature = _agent_identity_group_key(agent, root_agent=initial_agent)
+        groups.setdefault((agent.name, priority, signature), []).append(agent)
+    return groups
+
+
+def _get_ambiguous_agent_ids(initial_agent: Agent[Any]) -> set[int]:
+    groups = _agent_identity_groups(initial_agent)
+    return {id(agent) for group in groups.values() if len(group) > 1 for agent in group}
 
 
 def _has_legacy_hook_identity_ambiguity(initial_agent: Agent[Any]) -> bool:
@@ -589,23 +625,68 @@ def _unresolved_skill_owner(
     )
 
 
+def _has_ambiguous_reasoning_override(
+    groups: dict[tuple[str, int, str], list[Agent[Any]]],
+) -> bool:
+    # A helper override replaced the base Reasoning in v0.30.0 but can retain it today.
+    # Nested edits are indistinguishable from retained values, even for the same application.
+    uncertain = {
+        key: source
+        for key, group in groups.items()
+        for agent in group
+        if (source := agent.model_settings._builtin_reasoning_source()) is not None
+        and source.uncertain
+    }
+    if not uncertain:
+        return False
+
+    # Only another reasoning object with the same preceding sort fields can change the ordinal.
+    seen: dict[tuple[str, int, str], object | None] = {}
+    for group_key, group in groups.items():
+        name, priority, text = group_key
+        signature = json.loads(text)
+        settings = signature["model_settings"]
+        fields = settings["value"]
+        if fields["reasoning"] is None:
+            continue
+        settings["value"] = {k: v for k, v in fields.items() if k < "reasoning"}
+        prefix = _stable_identity_text(
+            {k: v for k, v in signature.items() if k <= "model_settings"}
+        )
+        key = (name, priority, prefix)
+        shared = uncertain.get(group_key)
+        if shared is not None and len(group) > 1:
+            return True
+        # Aliases had the same value even after a nested edit, so later fields still order them.
+        if seen.setdefault(key, shared) is not shared:
+            return True
+    return False
+
+
 def _has_ambiguous_agent_owners(initial_agent: Agent[Any]) -> bool:
-    """Whether a hook or skill owner would be selected by traversal order."""
-    ambiguous = _get_ambiguous_agent_ids(initial_agent)
-    return any(
-        id(agent) in ambiguous
-        and (
+    """Whether a checkpoint would rely on an ambiguous owner."""
+    groups = _agent_identity_groups(initial_agent)
+    for group in groups.values():
+        if len(group) == 1:
+            continue
+        # Released ordinals record neither the source of a default nor the original order.
+        # The live graph can break ties by source, but using that order for old data is unsafe.
+        source = _model_settings_source(group[0])
+        if any(
             (agent.hooks is not None and not callable(agent.hooks))
             or agent._skill_plan.skills is not None
-        )
-        for agent in _iter_agent_graph(initial_agent)
-    )
+            or _model_settings_source(agent) != source
+            for agent in group
+        ):
+            return True
+    return _has_ambiguous_reasoning_override(groups)
 
 
-def _build_agent_identity_map(initial_agent: Agent[Any]) -> dict[str, Agent[Any]]:
+def _build_agent_identity_map(
+    initial_agent: Agent[Any], *, include_declared: bool = True
+) -> dict[str, Agent[Any]]:
     """Build a stable identity map that preserves duplicate agent names."""
-    ordered_agents = list(_iter_agent_graph(initial_agent))
-    original_indices = {id(agent): index for index, agent in enumerate(ordered_agents)}
+    ordered_agents = list(_iter_agent_graph(initial_agent, include_declared=include_declared))
     literal_names = {agent.name for agent in ordered_agents}
     agents_by_name: dict[str, list[Agent[Any]]] = {}
     for agent in ordered_agents:
@@ -616,12 +697,17 @@ def _build_agent_identity_map(initial_agent: Agent[Any]) -> dict[str, Agent[Any]
 
     for agent_name, group in agents_by_name.items():
         if len(group) > 1:
+            # Live tool and sandbox snapshots need stable keys even without a JSON round trip.
+            # Python's stable sort preserves traversal order for remaining ties.
             group.sort(
-                key=lambda candidate: _agent_identity_sort_key(
-                    candidate,
-                    root_agent=initial_agent,
-                    original_index=original_indices[id(candidate)],
-                ),
+                key=lambda candidate: (
+                    _agent_identity_group_key(candidate, root_agent=initial_agent),
+                    _model_settings_source(candidate),
+                    # The released projection can hide distinct live efforts on helper overlays.
+                    _stable_identity_text(candidate.model_settings.reasoning)
+                    if candidate.model_settings._builtin_reasoning_source() is not None
+                    else "",
+                )
             )
 
         base_agent = group[0]
@@ -639,6 +725,55 @@ def _build_agent_identity_map(initial_agent: Agent[Any]) -> dict[str, Agent[Any]
             next_index += 1
 
     return agent_identity_map
+
+
+def _has_declared_targets(agents: Mapping[str, Agent[Any]]) -> bool:
+    return any(
+        isinstance(route, Handoff) and route.target_agents
+        for agent in agents.values()
+        for route in agent.handoffs
+    )
+
+
+def _declared_handoff_conflicts(root: Agent[Any], agents: Mapping[str, Agent[Any]]) -> set[int]:
+    """Identify new namesakes and owners whose existing keys a declaration displaces."""
+    fixed = _build_agent_identity_map(root, include_declared=False)
+    fixed_ids = {id(agent) for agent in fixed.values()}
+    counts = Counter(agent.name for agent in agents.values())
+    conflicts = {
+        id(agent)
+        for agent in agents.values()
+        if id(agent) not in fixed_ids and counts[agent.name] > 1
+    }
+    # Even an alias can change traversal order, and a literal name can claim a suffix.
+    for key, owner in fixed.items():
+        if agents.get(key) is not owner:
+            conflicts.add(id(owner))
+            if key in agents:
+                conflicts.add(id(agents[key]))
+    return conflicts
+
+
+def _has_unsafe_declared_handoffs(root: Agent[Any], agents: Mapping[str, Agent[Any]]) -> bool:
+    """Check each possible run root before discovery can modify a caller's context."""
+    if not _has_declared_targets(agents):
+        return False
+    if _declared_handoff_conflicts(root, agents):
+        return True
+    # A parent can reach both destinations through fixed links absent from a child's graph.
+    children = {
+        id(child): child
+        for agent in agents.values()
+        for link, child in _agent_links(agent)
+        if isinstance(link, FunctionTool)
+    }
+    for child in children.values():
+        if child is root:
+            continue
+        child_agents = _build_agent_identity_map(child)
+        if _has_declared_targets(child_agents) and _declared_handoff_conflicts(child, child_agents):
+            return True
+    return False
 
 
 def _build_agent_identity_keys_by_id(initial_agent: Agent[Any]) -> dict[int, str]:

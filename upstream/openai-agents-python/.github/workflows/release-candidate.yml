@@ -64,7 +64,7 @@ jobs:
         with:
           ref: ${{ needs.discover.outputs.commit_sha }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         with:
           version: '0.11.14'
           python-version: '3.14'
@@ -105,7 +105,7 @@ jobs:
         with:
           name: generated-contract-${{ github.run_attempt }}
           path: generated
-      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e
         id: app
         with:
           app-id: ${{ vars.OPENAI_SDKS_APP_CLIENT_ID }}

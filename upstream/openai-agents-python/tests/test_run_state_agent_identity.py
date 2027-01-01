@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 import pytest
+from openai.types.shared.reasoning import Reasoning
 
 from agents import (
     Agent,
@@ -14,6 +15,7 @@ from agents import (
     ModelSettings,
     RunConfig,
     RunContextWrapper,
+    RunHooks,
     Runner,
     RunState,
     UserError,
@@ -24,10 +26,12 @@ from agents._run_state_agent_identity import (
     _build_agent_map,
     _capability_identity_signature,
 )
+from agents.decorators import tool
 from agents.extensions.handoff_filters import remove_all_tools
 from agents.guardrail import GuardrailFunctionOutput, OutputGuardrail, OutputGuardrailResult
-from agents.items import HandoffOutputItem, ToolCallItem
-from agents.sandbox import Manifest
+from agents.items import HandoffOutputItem, ModelResponse, ToolCallItem
+from agents.models import get_default_model_settings
+from agents.sandbox import Manifest, SandboxAgent
 from agents.sandbox.capabilities.capability import Capability
 from agents.testing import ScriptedModel, scripted_sandbox_session
 from agents.tool import function_tool
@@ -45,6 +49,332 @@ class _IdentityCapability(Capability):
 
 
 class TestRunState:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("source", "selected", "released_key"),
+        [
+            ("implicit", "a", "desk#2"),
+            ("edited", "a", "desk"),
+            ("helper", "a", "desk#2"),
+            ("helper", "b", "desk"),
+            ("resolved", "a", "desk"),
+            ("same_source", "a", "desk"),
+            ("run_override", "b", "desk"),
+            ("independent", "a", "desk#2"),
+            ("shared_base", "a", "desk"),
+            ("reassigned", "a", "desk"),
+            ("distinct", "a", "desk"),
+        ],
+    )
+    async def test_default_model_preserves_v030_approval_owner(
+        self, monkeypatch: pytest.MonkeyPatch, source: str, selected: str, released_key: str
+    ) -> None:
+        monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
+        calls: list[str] = []
+
+        def desk(label: str, settings: ModelSettings | None = None) -> Agent[Any]:
+            @tool(needs_approval=True)
+            def check_status() -> str:
+                calls.append(label)
+                return label
+
+            if settings is None:
+                return Agent(name="desk", tools=[check_status])
+            return Agent(name="desk", tools=[check_status], model_settings=settings)
+
+        defaults = get_default_model_settings()
+
+        def graph() -> tuple[Agent[Any], Agent[Any]]:
+            if source == "run_override":
+                a = desk("a", defaults)
+            elif source in ("helper", "resolved", "independent", "shared_base", "same_source"):
+                a = desk("a", get_default_model_settings())
+            elif source in ("reassigned", "distinct"):
+                base = ModelSettings(reasoning=Reasoning(effort="medium"))
+                settings = base.resolve(get_default_model_settings())
+                if source == "reassigned":
+                    settings.reasoning = Reasoning(effort="high")
+                a = desk("a", settings)
+            else:
+                a = desk("a")
+
+            if source == "edited":
+                b = desk("b")
+                # The released writer sorted integer and float assignments differently.
+                a.model_settings.temperature = 0
+                b.model_settings.temperature = 0.0
+                b.model_settings.verbosity = "high"
+            elif source in ("resolved", "same_source"):
+                settings = (
+                    a.model_settings if source == "same_source" else get_default_model_settings()
+                )
+                b = desk("b", settings.resolve(ModelSettings(verbosity="medium")))
+            elif source == "shared_base":
+                b = desk("b", ModelSettings(reasoning=Reasoning(effort="xhigh"), verbosity="low"))
+            else:
+                b = desk("b", ModelSettings(reasoning=Reasoning(effort="low"), verbosity="low"))
+            if source == "distinct":
+                a.instructions = "first"
+                b.instructions = "second"
+            root = Agent(
+                name="root",
+                handoffs=[
+                    handoff(a, tool_name_override="select_a"),
+                    handoff(b, tool_name_override="select_b"),
+                ],
+            )
+            if source in ("independent", "shared_base", "same_source"):
+                base = (
+                    b.model_settings
+                    if source == "shared_base"
+                    else ModelSettings(reasoning=Reasoning(effort="medium"))
+                )
+                override = (
+                    a.model_settings if source == "same_source" else get_default_model_settings()
+                )
+                root.model_settings = base.resolve(override)
+                assert root.model_settings.reasoning is not None
+                assert root.model_settings.reasoning == base.reasoning
+                root.model_settings.reasoning.effort = "low" if source == "shared_base" else "high"
+                if source == "shared_base":
+                    assert b.model_settings.reasoning == Reasoning(effort="xhigh")
+            return root, a if selected == "a" else b
+
+        root, owner = graph()
+        model = ScriptedModel(
+            [
+                [get_function_tool_call(f"select_{selected}", "{}")],
+                [get_function_tool_call("check_status", "{}", call_id="status1")],
+                [get_text_message("done")],
+            ]
+        )
+        config = RunConfig(
+            model=model, model_settings=defaults if source == "run_override" else None
+        )
+        paused = await Runner.run(root, "Check status", run_config=config)
+        assert paused.interruptions[0].agent is owner
+        snapshot = paused.to_state().to_json()
+        # Compare with v0.30.0 before a round trip can mask matching writer and reader errors.
+        current = snapshot["current_agent"]
+        assert current.get("identity", current["name"]) == released_key
+        assert snapshot["tool_use_tracker"][released_key] == ["check_status"]
+
+        root, owner = graph()
+        root.handoffs.reverse()
+        state = await RunState.from_json(root, snapshot)
+        (approval,) = state.get_interruptions()
+        assert approval.agent is owner
+        assert not calls
+        state.approve(approval)
+        resumed = await Runner.run(root, state, run_config=config)
+        assert resumed.last_agent is owner
+        assert calls == [selected]
+        assert resumed.final_output == "done"
+        if source == "helper" and selected == "a":
+            assert model.calls[1].model_settings == ModelSettings(verbosity="low")
+            assert model.calls[2].model_settings == ModelSettings(verbosity="low")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "source", ["implicit", "pinned", "helper", "helper_override", "nested_edit", "shared"]
+    )
+    async def test_rejects_ambiguous_default_model_approval(
+        self, monkeypatch: pytest.MonkeyPatch, source: str
+    ) -> None:
+        if source == "pinned":
+            monkeypatch.setenv("OPENAI_DEFAULT_MODEL", "gpt-5.6-luna")
+        else:
+            monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
+        calls: list[str] = []
+
+        def destination(label: str, settings: ModelSettings | None) -> Agent[Any]:
+            @tool(needs_approval=True)
+            def check_status() -> str:
+                calls.append(label)
+                return label
+
+            if settings is None:
+                return Agent(name="desk", tools=[check_status])
+            return Agent(name="desk", tools=[check_status], model_settings=settings)
+
+        def graph(*, reverse: bool, released: bool = False) -> Agent[Any]:
+            a: ModelSettings | None = ModelSettings(
+                reasoning=Reasoning(effort="none"), verbosity="low"
+            )
+            b = ModelSettings(reasoning=Reasoning(effort="none"), verbosity="low")
+            root_settings = ModelSettings()
+            if source in ("nested_edit", "shared"):
+                b.reasoning = Reasoning(effort="low")
+                if released:
+                    a.reasoning = Reasoning(effort="high")
+                else:
+                    defaults = get_default_model_settings()
+                    base = ModelSettings(reasoning=Reasoning(effort="medium"))
+                    overlay = base.resolve(defaults)
+                    assert overlay.reasoning is not None
+                    overlay.reasoning.effort = "high"
+                    if source == "shared":
+                        # The released overlay also changed the helper's original reasoning.
+                        root_settings = overlay
+                        a = defaults
+                    else:
+                        a = overlay
+            elif not released:
+                a = (
+                    get_default_model_settings()
+                    if source in ("helper", "helper_override")
+                    else None
+                )
+                if source == "helper_override":
+                    b = ModelSettings(reasoning=Reasoning(effort="low")).resolve(
+                        get_default_model_settings()
+                    )
+            routes = [
+                handoff(destination("A", a), tool_name_override="select_a"),
+                handoff(destination("B", b), tool_name_override="select_b"),
+            ]
+            return Agent(
+                name="root",
+                model_settings=root_settings,
+                handoffs=routes[::-1] if reverse else routes,
+            )
+
+        async def pause(root: Agent[Any]) -> RunState[Any]:
+            model = ScriptedModel(
+                [
+                    [get_function_tool_call("select_a", "{}")],
+                    [get_function_tool_call("check_status", "{}", call_id="status1")],
+                ]
+            )
+            result = await Runner.run(root, "Check status", run_config=RunConfig(model=model))
+            assert result.interruptions
+            return result.to_state()
+
+        # Recreate the v0.30.0 values with explicit settings. The snapshot omits their source.
+        for reverse in (False, True):
+            saved = (await pause(graph(reverse=reverse, released=True))).to_string()
+            with pytest.raises(UserError, match="cannot distinguish same-name agents"):
+                await RunState.from_string(graph(reverse=not reverse), saved)
+
+        state = await pause(graph(reverse=False))
+        with pytest.raises(UserError, match="unique agent names"):
+            state.to_json()
+        assert not calls
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("helper_override", [False, True])
+    async def test_in_memory_resume_keeps_mixed_default_owners(
+        self, monkeypatch: pytest.MonkeyPatch, helper_override: bool
+    ) -> None:
+        # A client-managed sandbox exposes whether resume reopened the original session.
+        from tests.sandbox._runtime_fakes import _FakeClient, _FakeSession, _sandbox_run_config
+
+        monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
+        calls: list[str] = []
+
+        @tool(needs_approval=True)
+        def check_status() -> str:
+            calls.append("checked")
+            return "ok"
+
+        if helper_override:
+            owner = SandboxAgent(
+                name="desk", tools=[check_status], model_settings=get_default_model_settings()
+            )
+            base = ModelSettings(reasoning=Reasoning(effort="low"))
+            settings = base.resolve(get_default_model_settings())
+        else:
+            owner = SandboxAgent(name="desk", tools=[check_status])
+            settings = ModelSettings(reasoning=Reasoning(effort="none"), verbosity="low")
+        other = SandboxAgent(name="desk", tools=[check_status], model_settings=settings)
+        root = Agent(
+            name="root",
+            handoffs=[
+                handoff(owner, tool_name_override="select_a"),
+                handoff(other, tool_name_override="select_b"),
+            ],
+        )
+        original = _FakeSession(Manifest())
+        config = _sandbox_run_config(_FakeClient(original))
+        config.model = ScriptedModel(
+            [
+                [get_function_tool_call("select_a", "{}")],
+                [get_function_tool_call("check_status", "{}", call_id="status1")],
+            ]
+        )
+        paused = await Runner.run(root, "Check status", run_config=config)
+        state = paused.to_state()
+        (approval,) = state.get_interruptions()
+        assert approval.agent is owner
+        before = state.get_tool_use_tracker_snapshot()
+        assert ["check_status"] in before.values()
+
+        root.handoffs.reverse()
+        state.approve(approval)
+        client = _FakeClient(_FakeSession(Manifest()))
+        config = _sandbox_run_config(client)
+        config.model = ScriptedModel([[get_text_message("done")]])
+        resumed = await Runner.run(root, state, run_config=config)
+
+        assert resumed.last_agent is owner
+        assert calls == ["checked"]
+        assert client.resume_state is not None
+        assert client.resume_state.session_id == original.state.session_id
+        assert client.create_kwargs is None
+        assert resumed.to_state().get_tool_use_tracker_snapshot().keys() == before.keys()
+
+    def test_identity_preserves_model_setting_sources(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENAI_DEFAULT_MODEL", "gpt-4.1")
+        configured = Agent(name="desk")
+        monkeypatch.delenv("OPENAI_DEFAULT_MODEL")
+        implicit = Agent(name="desk").clone()
+        original_reasoning = implicit.model_settings.reasoning
+        implicit.model_settings.max_tokens = 42
+        other = Agent(
+            name="desk",
+            model_settings=ModelSettings(reasoning=Reasoning(effort="low"), max_tokens=42),
+        )
+        configured.model_settings.max_tokens = 42
+
+        def first(agent: Agent[Any]) -> Agent[Any]:
+            return _build_agent_identity_map(Agent(name="root", handoffs=[agent, other]))["desk"]
+
+        assert first(configured) is configured
+        monkeypatch.setenv("OPENAI_DEFAULT_MODEL", "gpt-4.1")
+        assert first(implicit) is other
+        assert implicit.model_settings.reasoning is original_reasoning
+        implicit.model_settings.reasoning = None
+        assert first(implicit) is implicit
+
+    def test_helper_identity_respects_explicit_reasoning_and_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
+        settings = get_default_model_settings()
+        settings.reasoning = None
+        pinned = get_default_model_settings("gpt-6-luna")
+        monkeypatch.setenv("OPENAI_DEFAULT_MODEL", "gpt-6-luna")
+        configured = get_default_model_settings()
+        monkeypatch.delenv("OPENAI_DEFAULT_MODEL")
+        other = Agent(
+            name="desk",
+            model_settings=ModelSettings(reasoning=Reasoning(effort="low"), verbosity="low"),
+        )
+        for fixed in (settings, pinned, configured, ModelSettings(verbosity="low")):
+            owner = Agent(name="desk", model_settings=fixed)
+            root = Agent(name="root", handoffs=[other, owner])
+            assert _build_agent_identity_map(root)["desk"] is owner
+
+        # An override from the helper used to replace the base effort, even though it now omits it.
+        low = ModelSettings(reasoning=Reasoning(effort="low"))
+        resolved = low.resolve(get_default_model_settings())
+        assert resolved.reasoning == low.reasoning
+        fixed_owner = Agent(name="desk", model_settings=get_default_model_settings().resolve(low))
+        root = Agent(name="root", handoffs=[fixed_owner, other])
+        assert _build_agent_identity_map(root)["desk"] is fixed_owner
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("nested", "approve"),
@@ -109,7 +439,9 @@ class TestRunState:
             )
 
         paused = await Runner.run(root, "Route ticket 42 to billing.")
-        restored = await RunState.from_string(root, paused.to_state().to_string())
+        saved = paused.to_state().to_string()
+        route.target_agents = [billing, support]
+        restored = await RunState.from_string(root, saved)
         (pending,) = restored.get_interruptions()
         assert pending.agent is billing
         assert pending.call_id == "ticket-42"
@@ -124,6 +456,148 @@ class TestRunState:
         assert not resumed.interruptions
         billing_model.assert_complete()
         assert events == (["routed", "acknowledged"] if approve else ["routed"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["direct", "child-only-conflict", "accepted-response"])
+    async def test_declared_handoff_owner_rejected_before_context_restore(
+        self, case: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[str] = []
+
+        @tool(needs_approval=True)
+        def confirm() -> str:
+            events.append("confirmed")
+            return "ok"
+
+        first = Agent(
+            name="Worker",
+            tools=[confirm],
+            model=ScriptedModel([[get_function_tool_call("confirm", "{}", call_id="ticket")]]),
+        )
+        second = Agent(name="Worker", tools=[confirm], model=ScriptedModel())
+
+        async def choose(_ctx: RunContextWrapper[Any], _args: str) -> Agent[Any]:
+            events.append("routed")
+            return first
+
+        route = Handoff(
+            tool_name="route",
+            tool_description="Route a ticket.",
+            input_json_schema={"type": "object", "properties": {}},
+            on_invoke_handoff=choose,
+            agent_name="routing",
+            target_agents=[first, second],
+        )
+        desk = Agent(
+            name="Desk",
+            handoffs=[route],
+            model=ScriptedModel([[get_function_tool_call("route", "{}")]]),
+        )
+        root = desk
+        if case == "child-only-conflict":
+            # Fixed routes pin both IDs in the parent, but the child's IDs depend on the list.
+            async def enabled(_ctx: RunContextWrapper[Any], _agent: Agent[Any]) -> bool:
+                events.append("discovery")
+                return True
+
+            root = Agent(
+                name="Manager",
+                handoffs=[
+                    handoff(first, tool_name_override="one"),
+                    handoff(second, tool_name_override="two"),
+                ],
+                tools=[desk.as_tool("ask", "Ask desk.", is_enabled=enabled)],
+                model=ScriptedModel([[get_function_tool_call("ask", '{"input":"go"}')]]),
+            )
+        if case == "accepted-response":
+
+            class FailAfterResponse(RunHooks[Any]):
+                async def on_llm_end(
+                    self,
+                    context: RunContextWrapper[Any],
+                    agent: Agent[Any],
+                    response: ModelResponse,
+                ) -> None:
+                    raise RuntimeError("after response")
+
+            stream = Runner.run_streamed(root, "Route.", auto_previous_response_id=True)
+            async for event in stream.stream_events():
+                if event.type == "agent_updated_stream_event" and event.new_agent is first:
+                    stream.cancel(mode="after_turn")
+            interrupted = stream.to_state()
+            interrupted.add_input("Confirm.")
+            with pytest.raises(RuntimeError, match="after response"):
+                await Runner.run(root, interrupted, hooks=FailAfterResponse())
+            assert not interrupted.get_interruptions()
+            with pytest.raises(UserError, match="declared handoff"):
+                interrupted.to_string()
+            return
+
+        state = (await Runner.run(root, "Confirm.", context={})).to_state()
+        (question,) = state.get_interruptions()
+        assert question.agent is first
+        with pytest.raises(UserError, match="declared handoff"):
+            state.to_string()
+        # Reproduce the original writer with the real allocator and nested serialization.
+        with monkeypatch.context() as writer:
+            writer.setattr("agents.run_state._has_unsafe_declared_handoffs", lambda *_: False)
+            saved = state.to_string()
+        events.clear()
+        route.target_agents = [second, first]
+        wrapper: RunContextWrapper[Any] = RunContextWrapper(context={})
+        wrapper.reject_tool(question, rejection_message="keep")
+        usage = wrapper.usage
+
+        def deserialize(_data: Any) -> RunContextWrapper[Any]:
+            events.append("deserialize")
+            return wrapper
+
+        with pytest.raises(UserError, match="declared handoff"):
+            await RunState.from_string(root, saved, context_override=wrapper)
+        with pytest.raises(UserError, match="declared handoff"):
+            await RunState.from_json(root, json.loads(saved), context_deserializer=deserialize)
+        assert wrapper.get_rejection_message("confirm", "ticket") == "keep"
+        assert wrapper.usage is usage
+        assert events == []
+
+    @pytest.mark.asyncio
+    async def test_declared_targets_preserve_fixed_tool_and_handoff_keys(self) -> None:
+        @tool(needs_approval=True)
+        def confirm() -> str:
+            return "ok"
+
+        first = Agent(name="Worker", model=ScriptedModel())
+        second = Agent(name="Worker", model=ScriptedModel())
+
+        async def choose(_ctx: RunContextWrapper[Any], _args: str) -> Agent[Any]:
+            return first
+
+        route = Handoff(
+            tool_name="route",
+            tool_description="Route a ticket.",
+            input_json_schema={"type": "object", "properties": {}},
+            on_invoke_handoff=choose,
+            agent_name="routing",
+            target_agents=[first, first],
+        )
+        root = Agent(
+            name="Desk",
+            handoffs=[route, first],
+            tools=[confirm, second.as_tool("ask", "Ask.")],
+            model=ScriptedModel([[get_function_tool_call("confirm", "{}")]]),
+        )
+        state = (await Runner.run(root, "Confirm.")).to_state()
+        saved = state.to_string()
+        restored = await RunState.from_string(root, saved)
+        assert restored.get_interruptions()[0].agent is root
+        for target in (
+            second,
+            Agent(name="Worker#2"),
+            Agent(name="Branch", handoffs=[Agent(name="Worker", instructions="Different")]),
+        ):
+            route.target_agents = [target]
+            with pytest.raises(UserError, match="declared handoff"):
+                state.to_json()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("distinct", [False, True], ids=["tied", "distinct"])

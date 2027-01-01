@@ -175,6 +175,7 @@ from .guardrails import (
 )
 from .items import (
     REJECTION_MESSAGE,
+    GuardrailInput,
     copy_input_items,
     deduplicate_input_items_preferring_latest,
     digest_input_item,
@@ -725,6 +726,30 @@ def _get_turn_model(agent: Agent[Any], config: RunConfig) -> Model:
     return get_model(agent, config)
 
 
+def _pending_guardrail_input(
+    staged: list[TResponseInputItem],
+    checked_input: list[TResponseInputItem],
+    queue: _RunInputBuffer | None,
+    messages: list[str],
+) -> GuardrailInput:
+    # A filter can leave queued messages pending for the next agent. Match the original
+    # occurrences so identical text staged by the caller keeps its usual semantics.
+    live = {id(raw) for _, raw in queue._in_flight} if queue is not None else set()
+    withheld = [i for i, raw in enumerate(checked_input) if id(raw) in live]
+    if not messages and not withheld:
+        return staged
+
+    def prepare() -> list[TResponseInputItem]:
+        batch = staged.copy()
+        for index in withheld:
+            batch[index] = staged[index].copy()
+        for text in messages:
+            batch.extend(ItemHelpers.input_to_new_input_list(text))
+        return batch
+
+    return prepare
+
+
 async def check_pending_input(
     bindings: AgentBindings[TContext],
     run_config: RunConfig,
@@ -815,9 +840,7 @@ async def check_pending_input(
             break
         if not require_live_input and run_state._current_step is None:
             run_state._current_step = NextStepRunAgain()
-        pending = run_state.pending_input
-        for text in messages:
-            pending.extend(ItemHelpers.input_to_new_input_list(text))
+        pending = _pending_guardrail_input(run_state.pending_input, checked_input, queue, messages)
         guardrails = agent.input_guardrails + (run_config.input_guardrails or [])
         try:
             if isinstance(guardrail_sink, list):
@@ -883,7 +906,7 @@ async def check_pending_input(
         if isinstance(turn.model, openai_responses.OpenAIResponsesModel):
             turn.renewal = _DeadlineRenewal(step)
         elif reject := getattr(type(turn.model), "_reject_persistent_reasoning", None):
-            reject(agent.model_settings.resolve(run_config.model_settings), checked_input)
+            reject(agent.model_settings._resolve_for_run(run_config.model_settings), checked_input)
     if queue is not None and messages:
         _raise_if_stopped()
         if require_live_input:
@@ -1904,7 +1927,7 @@ async def start_streaming(
                                 session_input_items_for_persistence,
                                 starting_input,
                                 run_state,
-                                store=current_agent.model_settings.resolve(
+                                store=current_agent.model_settings._resolve_for_run(
                                     run_config.model_settings
                                 ).store,
                                 wrapper=context_wrapper,
@@ -2107,7 +2130,9 @@ async def start_streaming(
                     store_setting = resumed_response_store(
                         run_state,
                         turn_result.model_response.response_id,
-                        current_agent.model_settings.resolve(run_config.model_settings).store,
+                        current_agent.model_settings._resolve_for_run(
+                            run_config.model_settings
+                        ).store,
                     )
 
                     _accumulate_tool_guardrail_results(
@@ -2263,7 +2288,7 @@ async def start_streaming(
                     run_state, session, wrapper=context_wrapper, checked_input=checked_input
                 )
             if run_state is not None and admit_input and (checked_input or renewal is not None):
-                store_setting = current_agent.model_settings.resolve(
+                store_setting = current_agent.model_settings._resolve_for_run(
                     run_config.model_settings
                 ).store
                 pending_input_admission_items = await admit_pending_input(
@@ -2338,7 +2363,7 @@ async def start_streaming(
                 output_text = format_final_output_text(current_agent, validated_output)
                 synthesized_item = create_message_output_item(current_agent, output_text)
                 include_in_history = handler_result.include_in_history
-                store_setting = current_agent.model_settings.resolve(
+                store_setting = current_agent.model_settings._resolve_for_run(
                     run_config.model_settings
                 ).store
 
@@ -2435,7 +2460,7 @@ async def start_streaming(
                                     session_input_items_for_persistence,
                                     starting_input,
                                     run_state,
-                                    store=current_agent.model_settings.resolve(
+                                    store=current_agent.model_settings._resolve_for_run(
                                         run_config.model_settings
                                     ).store,
                                     wrapper=context_wrapper,
@@ -2673,7 +2698,7 @@ async def start_streaming(
                             await _save_stream_items_without_count(
                                 partial_result.new_step_items,
                                 partial_result.model_response.response_id,
-                                current_agent.model_settings.resolve(
+                                current_agent.model_settings._resolve_for_run(
                                     run_config.model_settings
                                 ).store,
                             )
@@ -2785,7 +2810,7 @@ async def start_streaming(
                 streamed_result._replay_from_model_input_items = list(
                     streamed_result._model_input_items
                 ) != list(streamed_result.new_items)
-                store_setting = current_agent.model_settings.resolve(
+                store_setting = current_agent.model_settings._resolve_for_run(
                     run_config.model_settings
                 ).store
                 if server_conversation_tracker is not None:
@@ -3354,7 +3379,11 @@ def handoff_input_check(
         )
         try:
             await run_input_guardrails(
-                agent, agent.input_guardrails, copy.deepcopy(guard_input), context_wrapper, results
+                agent,
+                agent.input_guardrails,
+                lambda: copy.deepcopy(guard_input),
+                context_wrapper,
+                results,
             )
         finally:
             run_state._input_guardrail_results = list(results)
