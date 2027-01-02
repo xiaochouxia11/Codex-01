@@ -71,6 +71,10 @@ import {
   type StructuredToolInputBuilder,
 } from './agentToolInput';
 import {
+  parentSnapshots,
+  parentSnapshotsKey,
+} from './sandbox/internal/snapshotPersistence';
+import {
   getToolCallParentSpanFromDetails,
   getAgentToolParentRunConfigFromDetails,
   getInheritedAgentToolRunConfig,
@@ -103,6 +107,7 @@ import { setRunnerInvocationSpanParent } from './runner/invocationContext';
 import {
   createAgentToolStreamBuffer,
   drainAgentToolStream,
+  hasCommittedAgentToolOutcome,
   setAgentToolStreamBuffer,
 } from './runner/agentToolStream';
 import type { Span } from './tracing';
@@ -977,6 +982,7 @@ export class Agent<
     const resumeContext = (
       context: RunContext<TContext> | undefined,
       runContext: RunContext<TContext>,
+      preparedContext?: RunContext<TContext>,
     ) => {
       const contextStrategy = resumeState?.contextStrategy ?? 'merge';
       if (contextStrategy === 'preferSerialized') return {};
@@ -989,6 +995,16 @@ export class Agent<
         });
         runContext._replaceApprovalState(merged);
       }
+      if (preparedContext) {
+        // The caller can change a default after preparation. Import this
+        // checkpoint with the same precedence as an ordinary serialized run.
+        runContext._mergeApprovalState(preparedContext, {
+          preserveCurrentDefault: true,
+        });
+        if (contextStrategy === 'merge' && runContext.toolInput === undefined) {
+          runContext.toolInput = preparedContext.toolInput;
+        }
+      }
       return { contextOverride: runContext, contextStrategy };
     };
     const restore = async (
@@ -998,7 +1014,11 @@ export class Agent<
       parentRequests: readonly RunToolApprovalItem[],
       prepared?: RunState<TContext, TAgent>,
     ) => {
-      const { contextStrategy } = resumeContext(context, runContext);
+      const { contextStrategy } = resumeContext(
+        context,
+        runContext,
+        prepared?._context,
+      );
       if (!contextStrategy) {
         return (
           prepared ??
@@ -1008,14 +1028,6 @@ export class Agent<
         );
       }
       if (prepared) {
-        // The caller can change a default after preparation. Import this
-        // checkpoint with the same precedence as an ordinary serialized run.
-        runContext._mergeApprovalState(prepared._context, {
-          preserveCurrentDefault: true,
-        });
-        if (contextStrategy === 'merge' && runContext.toolInput === undefined) {
-          runContext.toolInput = prepared._context.toolInput;
-        }
         prepared._context = runContext;
         return prepared;
       }
@@ -1124,6 +1136,7 @@ export class Agent<
               };
         const runOptionsWithContext = {
           ...(runOptions ?? {}),
+          [parentSnapshotsKey]: parentSnapshots(details),
           context: runContext,
           ...(combinedSignal ? { signal: combinedSignal } : {}),
         };
@@ -1159,16 +1172,12 @@ export class Agent<
               combinedSignal!,
               streamController!,
             );
-            if (streamResult.cancelled) {
-              const currentStep = streamResult.state._currentStep;
-              const hasCommittedOutcome =
-                (currentStep?.type === 'next_step_final_output' &&
-                  streamResult.state._currentTurnInProgress === false) ||
-                (streamResult.interruptions?.length ?? 0) > 0;
-              if (!hasCommittedOutcome) {
-                combinedSignal?.throwIfAborted();
-                throw new Error('Nested agent run was cancelled.');
-              }
+            if (
+              streamResult.cancelled &&
+              !hasCommittedAgentToolOutcome(streamResult)
+            ) {
+              combinedSignal?.throwIfAborted();
+              throw new Error('Nested agent run was cancelled.');
             }
           }
 
@@ -1269,6 +1278,9 @@ export class Agent<
       },
     };
     registerAgentToolSourceAgent(agentTool, this, {
+      resumeSandbox: (sandbox) =>
+        runOptions?.sandbox ??
+        mergeAgentToolRunConfig({ sandbox }, runConfig).sandbox,
       checkDeadline: () => {
         if (
           requestsDeadline(this.modelSettings) ||
@@ -1279,10 +1291,11 @@ export class Agent<
       checksHandoffs: () =>
         (runOptions?.runHandoffInputGuardrails ??
           runConfig?.runHandoffInputGuardrails) === true,
-      resumeContext: (context, input) =>
+      resumeContext: (context, input, preparedContext) =>
         resumeContext(
           context,
           resolveContext(context, input)._cloneForRunStateDeserialization(),
+          preparedContext,
         ),
       restore: (serialized, context, input, parentRequests) =>
         restore(

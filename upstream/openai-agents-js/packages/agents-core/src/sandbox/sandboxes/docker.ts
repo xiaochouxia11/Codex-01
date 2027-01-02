@@ -1,4 +1,10 @@
-import { snapshotSpecForSave } from '../internal/snapshotPersistence';
+import { isNoopSnapshotSpec } from '../snapshot';
+import type { SnapshotSpec } from '../snapshot';
+import {
+  liveSnapshotSpec,
+  snapshotSpecForResume,
+  snapshotSpecForSave,
+} from '../internal/snapshotPersistence';
 import { listingLimits } from '../internal/directoryListing';
 import { UserError } from '../../errors';
 import type {
@@ -1660,8 +1666,16 @@ export class DockerSandboxClient implements SandboxClient<
     return inspection.reusable;
   }
 
+  [snapshotSpecForResume](override?: SnapshotSpec) {
+    return (
+      (override as LocalSandboxSnapshotSpec | undefined) ??
+      this.options.snapshot ??
+      null
+    );
+  }
+
   [snapshotSpecForSave](state: DockerSandboxSessionState) {
-    return state.snapshotSpec ?? this.options.snapshot ?? null;
+    return liveSnapshotSpec(state) ?? this.options.snapshot ?? null;
   }
 
   async serializeSessionState(
@@ -1684,13 +1698,14 @@ export class DockerSandboxClient implements SandboxClient<
       'DockerSandboxClient',
       state,
       snapshotSpec,
+      options,
     );
     state.snapshotSpec = snapshotSpec;
     if (
       options.preserveOwnedSession === true &&
       options.reuseLiveSession === false &&
       options.willCloseAfterSerialize === true &&
-      snapshot === null
+      isNoopSnapshotSpec(snapshotSpec)
     ) {
       throw new UserError(
         'Docker sandbox session cannot be preserved after live reuse was rejected because no restorable snapshot is configured.',
@@ -1783,11 +1798,9 @@ export class DockerSandboxClient implements SandboxClient<
         materializedEntriesFingerprint: undefined,
         image: resolvedOptions.image ?? DEFAULT_DOCKER_IMAGE,
         environment: await resolveDockerRunStateEnvironment(state),
-        snapshotSpec:
-          (trustedConfig?.snapshot as LocalSandboxSnapshotSpec | undefined) ??
-          resolvedOptions.snapshot ??
-          this.options.snapshot ??
-          null,
+        snapshotSpec: this[snapshotSpecForResume](
+          trustedConfig?.snapshot ?? resolvedOptions.snapshot,
+        ),
         defaultUser: getHostDockerUser(),
         configuredExposedPorts,
         networkMode,

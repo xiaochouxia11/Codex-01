@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -18,7 +18,9 @@ import { handoff } from '../src/handoff';
 import type { MCPServer } from '../src/mcp';
 import {
   MaxTurnsExceededError,
+  ModelTimeoutError,
   OutputGuardrailTripwireTriggered,
+  SystemError,
   UserError,
 } from '../src/errors';
 import logger from '../src/logger';
@@ -64,6 +66,7 @@ import {
   SandboxSnapshotNotRestorableError,
 } from '../src/sandbox/errors';
 import { SandboxRuntimeManager } from '../src/sandbox/runtime';
+import * as workspaceArchive from '../src/sandbox/sandboxes/shared/workspaceArchive';
 import * as sandboxAgentKeys from '../src/sandbox/runtime/agentKeys';
 import {
   captureLiveMountCredentialAuthority,
@@ -93,6 +96,7 @@ import {
   runSandboxSessionPreStopHooks,
 } from '../src/sandbox/runtime/sessionLifecycle';
 import {
+  addSandboxEventSink,
   Capability,
   compaction,
   Entry,
@@ -119,6 +123,7 @@ import {
   DockerSandboxClient,
   type DockerSandboxSessionState,
 } from '../src/sandbox/sandboxes/docker';
+import { snapshotSpecForResume } from '../src/sandbox/internal/snapshotPersistence';
 import { UnixLocalSandboxClient } from '../src/sandbox/local';
 import * as sandboxProcess from '../src/sandbox/sandboxes/shared/runProcess';
 import type { Tool } from '../src/tool';
@@ -5175,11 +5180,918 @@ describe('sandbox runner integration', () => {
         snapshot: { type: 'remote', store, id: 'project' },
       });
       const { agent } = approvalHandoff('stop_on_first_tool');
-
+      const session = new MemorySession();
       await expect(
-        run(agent, 'Hello', { sandbox: { client } }),
+        run(agent, 'Hello', { session, sandbox: { client } }),
       ).rejects.toThrow(/omit the remote snapshot ID/i);
       expect(save).not.toHaveBeenCalled();
+      expect(await session.getItems()).toEqual([]);
+    },
+  );
+
+  function approvalReader(name: string, content: string) {
+    return new SandboxAgent({
+      name,
+      defaultManifest: new Manifest({ entries: { note: file({ content }) } }),
+      capabilities: [
+        shell({
+          configureTools: (tools) =>
+            tools.map((t) =>
+              t.type === 'function' && t.name === 'exec_command'
+                ? { ...t, needsApproval: async () => true }
+                : t,
+            ),
+        }),
+      ],
+      model: new ScriptedModel([
+        [
+          functionCall(
+            'exec_command',
+            { cmd: 'cat note' },
+            { callId: `read-${name.toLowerCase()}` },
+          ),
+        ],
+      ]),
+      toolUseBehavior: 'stop_on_first_tool',
+    });
+  }
+
+  it.each([
+    { stream: false, partial: true, separateStores: false },
+    { stream: true, partial: false, separateStores: false },
+    { stream: false, partial: false, separateStores: true },
+    { stream: false, partial: false, separateStores: false, rebind: 'parent' },
+    { stream: false, partial: false, separateStores: false, rebind: 'nested' },
+    { stream: false, partial: false, separateStores: true, rebind: 'nested' },
+    { stream: false, partial: false, separateStores: false, rebind: 'live' },
+    { stream: false, partial: false, separateStores: true, rebind: 'parent' },
+    { stream: false, partial: true, separateStores: true, rebind: 'parent' },
+  ])(
+    'checks pending snapshot owners through an agent wrapper (stream=$stream, partial=$partial, separateStores=$separateStores, rebind=$rebind)',
+    async ({ stream, partial, separateStores, rebind }) => {
+      // Simulate the saved remote reference without opening a real workspace.
+      const store = new InMemoryRemoteSnapshotStore();
+      const other = new InMemoryRemoteSnapshotStore();
+      class SnapshotClient extends SerializedResumeFakeSandboxClient {
+        [snapshotSpecForResume](spec: unknown) {
+          return spec;
+        }
+
+        override makeSession(state: FakeSandboxSessionState) {
+          state.snapshot = { type: 'remote', id: 'saved' };
+          return super.makeSession(state);
+        }
+      }
+      const client = new SnapshotClient();
+      const sandbox = (target = store, id = 'next') => ({
+        client,
+        snapshot: { type: 'remote' as const, store: target, id },
+      });
+      const started = vi.fn();
+      const replacementOutput = vi.fn(() => 'rebound');
+      let switched = false;
+      const replacement = {
+        client: new FakeSandboxClient(),
+        sessionState: scriptedSandboxSession().state,
+      };
+      const parent = (target: InMemoryRemoteSnapshotStore) => {
+        const reader = (name: string) => {
+          const agent = approvalReader(name, name);
+          agent.on('agent_tool_start', started);
+          return agent;
+        };
+        const call = (name: string) =>
+          functionCall(name, { input: 'Read' }, { callId: name });
+        const beta = reader('beta');
+        const nested = rebind === 'nested' || rebind === 'live';
+        const wrapperConfig = {
+          name: 'Wrapper',
+          tools: nested
+            ? [target, separateStores ? other : store].map(
+                (destination, index) =>
+                  beta.asTool({
+                    toolName: 'beta',
+                    toolDescription: 'Read.',
+                    runOptions: { sandbox: sandbox(destination) },
+                    customOutputExtractor:
+                      index === 1 ? replacementOutput : undefined,
+                    isEnabled: ({ runContext }) => {
+                      if (rebind === 'live') return switched === (index === 1);
+                      // The later registration can win even when the original stays enabled.
+                      if (index === 0 && !separateStores) return true;
+                      const useSecond =
+                        switched &&
+                        runContext.isToolApproved({
+                          toolName: 'exec_command',
+                          callId: 'read-beta',
+                          agent: beta,
+                        }) === true;
+                      return useSecond === (index === 1);
+                    },
+                  }),
+              )
+            : [beta.asTool({ toolName: 'beta', toolDescription: 'Read.' })],
+          model: new ScriptedModel([[call('beta')]]),
+          toolUseBehavior: 'stop_on_first_tool' as const,
+        };
+        const wrapper =
+          rebind === 'nested'
+            ? new SandboxAgent({ ...wrapperConfig, capabilities: [] })
+            : new Agent(wrapperConfig);
+        const tools = [
+          reader('alpha').asTool({
+            toolName: 'alpha',
+            toolDescription: 'Read.',
+            runOptions:
+              rebind === 'parent' ? { sandbox: sandbox() } : undefined,
+          }),
+          ...(rebind === 'parent'
+            ? [target, separateStores ? other : store]
+            : [target]
+          ).map((destination, index) =>
+            wrapper.asTool({
+              toolName: 'wrap',
+              toolDescription: 'Delegate.',
+              customOutputExtractor:
+                index === 1 ? replacementOutput : undefined,
+              runConfig: {
+                sandbox: nested
+                  ? sandbox(new InMemoryRemoteSnapshotStore())
+                  : sandbox(destination, 'beta-next'),
+              },
+              isEnabled: () => switched === (index === 1) || nested,
+            }),
+          ),
+        ];
+        const config = {
+          name: 'Parent',
+          tools,
+          model: new ScriptedModel([[call('alpha'), call('wrap')]]),
+          toolUseBehavior: 'stop_on_first_tool' as const,
+        };
+        return rebind === 'parent'
+          ? new SandboxAgent({ ...config, capabilities: [] })
+          : new Agent(config);
+      };
+      const initial = parent(other);
+      const firstSandbox =
+        rebind === 'parent' && partial
+          ? {
+              client: replacement.client,
+              session: await replacement.client.create(),
+            }
+          : sandbox();
+      const paused = await run(initial, 'Go', { sandbox: firstSandbox });
+      expect(paused.interruptions).toHaveLength(2);
+      const agent = rebind ? initial : parent(separateStores ? other : store);
+      const state =
+        rebind === 'parent' || rebind === 'live'
+          ? paused.state
+          : await RunState.fromString<undefined, typeof agent>(
+              agent,
+              paused.state.toString(),
+            );
+      const resumed = rebind === 'parent' ? replacement : sandbox();
+      switched = !!rebind && !partial;
+      const approvals = state
+        .getInterruptions()
+        .filter((item) => !partial || item.agent.name === 'alpha');
+      expect(approvals).toHaveLength(partial ? 1 : 2);
+      for (const item of approvals) state.approve(item);
+      started.mockClear();
+      const finish = async () => {
+        const options = {
+          sandbox: resumed,
+          toolExecution: { maxFunctionToolConcurrency: 1 },
+        };
+        const result = stream
+          ? await run(agent, state, { ...options, stream: true })
+          : await run(agent, state, options);
+        if ('completed' in result) await result.completed;
+      };
+      if (separateStores) {
+        if (partial) {
+          // The first approval keeps the live parent tools. Only the second
+          // approval rebuilds them against the replacement session.
+          const next = await run(agent, state, { sandbox: firstSandbox });
+          expect(next.interruptions).toHaveLength(1);
+          expect(client.execCommandCalls).toHaveLength(1);
+          switched = true;
+          state.approve(next.interruptions[0]!);
+        }
+        await finish();
+        expect(client.execCommandCalls).toHaveLength(2);
+        if (rebind) expect(replacementOutput).toHaveBeenCalledOnce();
+        return;
+      }
+      const conflict = /same remote snapshot/;
+      await expect(finish()).rejects.toThrow(conflict);
+      await expect(finish()).rejects.toThrow(conflict);
+      expect(started).not.toHaveBeenCalled();
+      expect(client.resumeCalls).toHaveLength(0);
+      expect(client.execCommandCalls).toHaveLength(0);
+      if (rebind) {
+        switched = false;
+        await finish();
+        expect(client.execCommandCalls).toHaveLength(2);
+      }
+    },
+  );
+
+  it.each([
+    { stream: false, partial: true, separateStores: false },
+    { stream: true, partial: false, separateStores: false },
+    { stream: false, partial: false, separateStores: true },
+  ])(
+    'checks sibling snapshot sources before approval resume (stream=$stream, partial=$partial, separateStores=$separateStores)',
+    async ({ stream, partial, separateStores }) => {
+      const root = await sandboxSnapshotRoot();
+      const first = await mkdtemp(join(root, 'first-'));
+      const store = new InMemoryRemoteSnapshotStore();
+      const other = new InMemoryRemoteSnapshotStore();
+      const sandbox = (workspaceBaseDir: string, target = store) => ({
+        client: new UnixLocalSandboxClient({ workspaceBaseDir }),
+        snapshot: { type: 'remote' as const, store: target, id: 'project' },
+      });
+      const names = ['alpha', 'beta'];
+      const started = vi.fn();
+      const parent = (beta?: SandboxRunConfig) =>
+        new Agent({
+          name: 'Parent',
+          tools: names.map((name) => {
+            const child = approvalReader(name, name + '-note');
+            child.on('agent_tool_start', started);
+            return child.asTool({
+              toolName: name,
+              toolDescription: 'Read the note.',
+              onStream: stream ? () => {} : undefined,
+              runOptions:
+                name === 'beta' && beta ? { sandbox: beta } : undefined,
+            });
+          }),
+          model: new ScriptedModel([
+            // A repeated call ID still represents just one pending owner.
+            (separateStores ? ['alpha', 'alpha', 'beta'] : names).map((name) =>
+              functionCall(name, { input: 'Read' }, { callId: name }),
+            ),
+          ]),
+          toolUseBehavior: 'stop_on_first_tool',
+        });
+      // Separate stores reproduce the two identical saved IDs from v0.25.0.
+      const pause = await run(parent(sandbox(first, other)), 'Go', {
+        sandbox: sandbox(first),
+      });
+      expect(pause.interruptions).toHaveLength(2);
+      const saved = pause.state.toString();
+      await rm(first, { recursive: true });
+      const agent = parent(separateStores ? sandbox(root, other) : undefined);
+      const state = await RunState.fromString(agent, saved);
+      for (const item of state.getInterruptions()) {
+        if (
+          !partial ||
+          (item.rawItem.type === 'function_call' &&
+            item.rawItem.callId === 'read-beta')
+        )
+          state.approve(item);
+      }
+      const resumed = sandbox(root);
+      const resume = vi.spyOn(resumed.client, 'resume');
+      const archive = await store.load({ id: 'project' });
+      const load = vi.spyOn(store, 'load');
+      const save = vi.spyOn(store, 'save');
+      const remove = vi.spyOn(store, 'delete');
+      const finish = async (session?: SandboxRunConfig['session']) => {
+        const options = {
+          sandbox: { ...resumed, session },
+          toolExecution: partial
+            ? { maxFunctionToolConcurrency: 1 }
+            : undefined,
+        };
+        const result = stream
+          ? await run(agent, state, { ...options, stream: true })
+          : await run(agent, state, options);
+        if ('completed' in result) await result.completed;
+        return result.newItems
+          .filter((item) => item.type === 'tool_call_output_item')
+          .map((item) => item.output);
+      };
+      if (separateStores) {
+        expect(await finish()).toEqual([
+          expect.stringContaining('alpha-note'),
+          expect.stringContaining('beta-note'),
+        ]);
+        return;
+      }
+      const conflict =
+        /same remote snapshot.*Start a new run with distinct snapshots/;
+      await expect(finish()).rejects.toThrow(conflict);
+      // A failed attempt must not consume either pending owner.
+      if (partial) {
+        await expect(finish()).rejects.toThrow(conflict);
+        // Preserved SDK sessions are adopted before a provided session.
+        const session = await resumed.client.create();
+        try {
+          await expect(finish(session)).rejects.toThrow(conflict);
+        } finally {
+          await session.close();
+        }
+      }
+      expect(resume).not.toHaveBeenCalled();
+      expect(started).not.toHaveBeenCalled();
+      expect(load).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+      expect(await store.load({ id: 'project' })).toEqual(archive);
+    },
+  );
+
+  it.each([
+    { stream: false, partial: false },
+    { stream: true, partial: false },
+    { stream: false, partial: true },
+  ])(
+    'isolates sibling sandbox approval checkpoints (stream=$stream, partial=$partial)',
+    async ({ stream, partial }) => {
+      const root = await sandboxSnapshotRoot();
+      const first = await mkdtemp(join(root, 'first-'));
+      const store = new InMemoryRemoteSnapshotStore();
+      const sandbox = (workspaceBaseDir: string, snapshots = store) => ({
+        client: new UnixLocalSandboxClient({
+          workspaceBaseDir,
+          snapshot: { type: 'remote', store: snapshots, id: 'project' },
+        }),
+      });
+      const names = ['alpha', 'beta'];
+      // The wrapper owns the same name on a different store. Its descendant
+      // still competes with alpha for the original store's named archive.
+      const wrapperStore = new InMemoryRemoteSnapshotStore();
+      const reader = (name: string) => {
+        const child = approvalReader(name, name + '-note');
+        if (!partial || name !== 'beta') return child;
+        return new SandboxAgent({
+          name: 'Wrapper',
+          tools: [
+            child.asTool({
+              toolName: 'inner',
+              toolDescription: 'Read beta.',
+              runConfig: { sandbox: sandbox(first) },
+            }),
+          ],
+          model: new ScriptedModel([
+            [functionCall('inner', { input: 'Read' }, { callId: 'inner' })],
+          ]),
+          toolUseBehavior: 'stop_on_first_tool',
+        });
+      };
+      const parent = new Agent({
+        name: 'Parent',
+        tools: names.map((name) =>
+          reader(name).asTool({
+            runConfig:
+              partial && name === 'beta'
+                ? { sandbox: sandbox(first, wrapperStore) }
+                : undefined,
+            toolName: name,
+            toolDescription: 'Read the note.',
+            onStream: stream ? () => {} : undefined,
+          }),
+        ),
+        model: new ScriptedModel([
+          names.map((name) =>
+            functionCall(name, { input: 'Read' }, { callId: name }),
+          ),
+          [fakeModelMessage('done')],
+        ]),
+      });
+      const pause = stream
+        ? await run(parent, 'Go', { sandbox: sandbox(first), stream: true })
+        : await run(parent, 'Go', {
+            sandbox: sandbox(first),
+            toolExecution: partial
+              ? { maxFunctionToolConcurrency: 1 }
+              : undefined,
+          });
+      if ('completed' in pause) await pause.completed;
+      expect(pause.interruptions).toHaveLength(2);
+      const saved = pause.state.toString();
+      await rm(first, { recursive: true });
+      if (partial) await mkdir(first);
+      let state = await RunState.fromString(parent, saved);
+      if (partial) {
+        // Alpha saved first. Resume beta before alpha can reopen its archive.
+        const named = await store.load({ id: 'project' });
+        const load = store.load.bind(store);
+        const save = store.save.bind(store);
+        let release!: () => void;
+        const betaSaved = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        vi.spyOn(store, 'load').mockImplementation(async (args) => {
+          if (args.id === 'project') await betaSaved;
+          return load(args);
+        });
+        vi.spyOn(store, 'save').mockImplementationOnce(async (args) => {
+          const result = await save(args);
+          release();
+          return result;
+        });
+        state.approve(
+          state
+            .getInterruptions()
+            .find(
+              (item) =>
+                item.rawItem.type === 'function_call' &&
+                item.rawItem.callId === 'read-beta',
+            )!,
+        );
+        const next = await run(parent, state, { sandbox: sandbox(root) });
+        expect(next.interruptions).toHaveLength(1);
+        expect((await store.load({ id: 'project' })).data).toEqual(named.data);
+        state = await RunState.fromString(parent, next.state.toString());
+      }
+      for (const item of state.getInterruptions()) state.approve(item);
+      const result = stream
+        ? await run(parent, state, { sandbox: sandbox(root), stream: true })
+        : await run(parent, state, { sandbox: sandbox(root) });
+      if ('completed' in result) await result.completed;
+      expect(result.finalOutput).toBe('done');
+      const outputs = result.newItems.filter(
+        (item) => item.type === 'tool_call_output_item',
+      );
+      expect(
+        Object.fromEntries(
+          outputs.map((item) => [item.rawItem.callId, item.output]),
+        ),
+      ).toEqual({
+        alpha: expect.stringContaining('alpha-note'),
+        beta: expect.stringContaining('beta-note'),
+      });
+    },
+  );
+
+  it.each([false, true])(
+    'keeps a sibling checkpoint isolated after a timed-out named save finishes (deferred=%s)',
+    async (deferred) => {
+      const root = await sandboxSnapshotRoot();
+      const store = new InMemoryRemoteSnapshotStore();
+      const sandbox = {
+        client: new UnixLocalSandboxClient({
+          workspaceBaseDir: root,
+          snapshot: { type: 'remote', store, id: 'project' },
+        }),
+      };
+      let enabled = true;
+      const slow = approvalReader('slow', 'slow-note').asTool({
+        isEnabled: () => enabled,
+        toolName: 'slow',
+        toolDescription: 'Read slowly.',
+      });
+      slow.timeoutMs = 60_000;
+      slow.timeoutBehavior = 'error_as_result';
+      slow.timeoutErrorFunction = () => 'Timed out';
+      const reader = approvalReader('reader', 'reader-note');
+      reader.model = new ScriptedModel([
+        [functionCall('exec_command', { cmd: 'cat note' }, { callId: 'one' })],
+        [functionCall('exec_command', { cmd: 'cat note' }, { callId: 'two' })],
+      ]);
+      reader.toolUseBehavior = 'run_llm_again';
+      const parent = new Agent({
+        name: 'Parent',
+        tools: [
+          slow,
+          reader.asTool({
+            toolName: 'reader',
+            toolDescription: 'Read notes.',
+            needsApproval: deferred,
+          }),
+        ],
+        model: new ScriptedModel([
+          ['slow', 'reader'].map((name) =>
+            functionCall(name, { input: 'Read' }, { callId: name }),
+          ),
+          [fakeModelMessage('done')],
+        ]),
+      });
+      const save = store.save.bind(store);
+      let release!: () => void;
+      const delay = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let late: ReturnType<typeof save> | undefined;
+      vi.spyOn(store, 'save').mockImplementationOnce((args) => {
+        late = delay.then(() => save(args));
+        vi.advanceTimersByTime(60_000);
+        return late;
+      });
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout'],
+        shouldAdvanceTime: true,
+      });
+      try {
+        const pause = await run(parent, 'Go', {
+          sandbox,
+          toolExecution: { maxFunctionToolConcurrency: 1 },
+        });
+        vi.useRealTimers();
+        // A completed call may have only a history placeholder on resume.
+        if (deferred) enabled = false;
+        expect(late).toBeDefined();
+        expect(pause.interruptions).toHaveLength(1);
+        const state = await RunState.fromString(parent, pause.state.toString());
+        state.approve(state.getInterruptions()[0]!);
+        const next = await run(parent, state, { sandbox });
+        expect(next.interruptions).toHaveLength(1);
+        const saved = next.state.toString();
+        release();
+        await late;
+        // Force the second approval to read the persisted bytes.
+        await rm(root, { recursive: true });
+        await mkdir(root);
+        const resumed = await RunState.fromString(parent, saved);
+        resumed.approve(resumed.getInterruptions()[0]!);
+        reader.toolUseBehavior = 'stop_on_first_tool';
+        const result = await run(parent, resumed, { sandbox });
+        expect(
+          result.newItems.find(
+            (item) =>
+              item.type === 'tool_call_output_item' &&
+              item.rawItem.callId === 'reader',
+          )?.rawItem,
+        ).toMatchObject({
+          output: { text: expect.stringContaining('reader-note') },
+        });
+      } finally {
+        vi.useRealTimers();
+        release();
+        await late;
+      }
+    },
+  );
+
+  function nestedApproval(
+    stream: boolean,
+    childNote = 'child-note',
+    childSandbox?: SandboxRunConfig,
+  ) {
+    const manifest = (content: string) =>
+      new Manifest({ entries: { note: file({ content }) } });
+    const read = (callId: string) =>
+      functionCall('exec_command', { cmd: 'cat note' }, { callId });
+    const child = approvalReader('Child', childNote);
+    return new SandboxAgent({
+      name: 'Parent',
+      defaultManifest: manifest('parent-note'),
+      capabilities: [shell()],
+      tools: [
+        child.asTool({
+          toolName: 'consult',
+          toolDescription: 'Read the child note.',
+          runConfig: childSandbox && { sandbox: childSandbox },
+          onStream: stream ? () => {} : undefined,
+        }),
+      ],
+      model: new ScriptedModel([
+        [functionCall('consult', { input: 'Read' }, { callId: 'consult' })],
+        [read('read-parent')],
+        [fakeModelMessage('done')],
+      ]),
+    });
+  }
+
+  it('blocks a late child resume after its parent rotates the saved snapshot', async () => {
+    const root = await sandboxSnapshotRoot();
+    const first = await mkdtemp(join(root, 'first-'));
+    const archive = new InMemoryRemoteSnapshotStore();
+    // The original archive remains readable in a store without delete.
+    const store = {
+      load: archive.load.bind(archive),
+      save: archive.save.bind(archive),
+    };
+    const client = (workspaceBaseDir: string, id?: string) =>
+      new UnixLocalSandboxClient({
+        workspaceBaseDir,
+        snapshot: { type: 'remote', store, id },
+      });
+    const pause = await run(
+      nestedApproval(false, 'child-note', {
+        client: new UnixLocalSandboxClient({
+          workspaceBaseDir: first,
+          snapshot: {
+            type: 'remote',
+            store: new InMemoryRemoteSnapshotStore(),
+            id: 'project',
+          },
+        }),
+      }),
+      'Go',
+      { sandbox: { client: client(first, 'project') } },
+    );
+    const saved = pause.state.toString();
+    await rm(first, { recursive: true });
+
+    const child = client(root, 'project');
+    const parent = nestedApproval(false, 'child-note', { client: child });
+    parent.toolUseBehavior = 'stop_on_first_tool';
+    const consult = parent.tools.find((t) => t.name === 'consult');
+    if (consult?.type !== 'function') throw new Error('Missing child tool.');
+    consult.timeoutMs = 60_000;
+    consult.timeoutBehavior = 'error_as_result';
+    consult.timeoutErrorFunction = () => 'Timed out';
+    const invocation = vi.spyOn(Runner.prototype, 'run');
+    onTestFinished(() => {
+      invocation.mockRestore();
+    });
+    const state = await RunState.fromString(parent, saved);
+    state.approve(state.getInterruptions()[0]!);
+    const resume = vi.spyOn(child, 'resume');
+    const save = vi.spyOn(store, 'save');
+    const deserialize = child.deserializeSessionState.bind(child);
+    let release!: () => void;
+    const delay = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(child, 'deserializeSessionState').mockImplementationOnce(
+      async (value) => {
+        vi.advanceTimersByTime(60_000);
+        await delay;
+        return deserialize(value);
+      },
+    );
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout'],
+      shouldAdvanceTime: true,
+    });
+    try {
+      const result = await run(parent, state, {
+        sandbox: { client: client(root), snapshot: { type: 'remote', store } },
+      });
+      expect(result.finalOutput).toBe('Timed out');
+      expect(save).toHaveBeenCalledOnce();
+      expect((await save.mock.results[0]!.value).id).not.toBe('project');
+    } finally {
+      vi.useRealTimers();
+      release();
+    }
+    // Wait for the timed-out child runner before checking provider calls.
+    const nested = invocation.mock.calls.findIndex(
+      ([agent]) => agent.name === 'Child',
+    );
+    await expect(invocation.mock.results[nested]!.value).rejects.toThrow(
+      /same remote snapshot/,
+    );
+    expect(resume).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { stream: false, sameStore: true, unnamed: true },
+    { stream: true, sameStore: true },
+    { stream: true, sameStore: true, unnamed: true, outer: true },
+    {
+      stream: false,
+      sameStore: true,
+      unnamed: true,
+      outer: true,
+      failShutdown: true,
+    },
+    { stream: true, sameStore: true, unnamed: true, failShutdown: true },
+    { stream: false, sameStore: false },
+  ])(
+    'checks saved nested snapshot sources before approval resume (stream=$stream, sameStore=$sameStore, outer=$outer, failShutdown=$failShutdown)',
+    async ({ stream, sameStore, unnamed, outer, failShutdown }) => {
+      const root = await sandboxSnapshotRoot();
+      const first = await mkdtemp(join(root, 'first-'));
+      const parentStore = new InMemoryRemoteSnapshotStore();
+      const childStore = new InMemoryRemoteSnapshotStore();
+      const id = 'project';
+      const remote = (
+        store: InMemoryRemoteSnapshotStore,
+        name: string | undefined,
+      ) => ({ type: 'remote' as const, store, id: name });
+      // Docker inspection rejects live reuse, so even a paused parent must close.
+      const ParentClient = snapshotClientFor(
+        failShutdown ? 'Docker' : 'UnixLocal',
+      );
+      const initialSandbox = (store: InMemoryRemoteSnapshotStore) => ({
+        client: new ParentClient({
+          workspaceBaseDir: first,
+          snapshot: remote(store, id),
+        }),
+      });
+      const entry = (parent: ReturnType<typeof nestedApproval>) =>
+        outer
+          ? new Agent({
+              name: 'Outer',
+              tools: [
+                parent.asTool({
+                  toolName: 'call_parent',
+                  toolDescription: 'Ask the parent.',
+                  onStream: stream ? () => {} : undefined,
+                }),
+              ],
+              model: new ScriptedModel([
+                [
+                  functionCall(
+                    'call_parent',
+                    { input: 'Read' },
+                    { callId: 'outer' },
+                  ),
+                ],
+              ]),
+              toolUseBehavior: 'stop_on_first_tool',
+            })
+          : parent;
+      // Separate stores let the SDK emit the same saved IDs as v0.25.0.
+      const initial = nestedApproval(
+        stream,
+        'child-note',
+        initialSandbox(childStore),
+      );
+      const pause = await run(entry(initial), 'Go', {
+        sandbox: initialSandbox(parentStore),
+      });
+      const saved = pause.state.toString();
+      const archive = await parentStore.load({ id });
+      expect((await childStore.load({ id })).data).not.toEqual(archive.data);
+      await rm(first, { recursive: true });
+
+      // In the old shared store only the parent's archive survived.
+      // Load the client separately, as when a CommonJS client is passed to
+      // an ESM runner. The run override must select the actual store.
+      vi.resetModules();
+      const { UnixLocalSandboxClient: Client } =
+        await import('../src/sandbox/local');
+      const defaults = new InMemoryRemoteSnapshotStore();
+      const ResumedClient = failShutdown ? ParentClient : Client;
+      const clientOptions = {
+        workspaceBaseDir: root,
+        snapshot: remote(defaults, id),
+      };
+      const child = {
+        client: new ResumedClient(clientOptions),
+        snapshot: remote(sameStore ? parentStore : childStore, id),
+      };
+      const resume = vi.spyOn(child.client, 'resume');
+      const parent = nestedApproval(stream, 'child-note', child);
+      parent.toolUseBehavior = 'stop_on_first_tool';
+      const agent = entry(parent);
+      const state = await RunState.fromString(agent, saved);
+      const save = vi.spyOn(parentStore, 'save');
+      state.approve(state.getInterruptions()[0]!);
+      const resumed: SandboxRunConfig = {
+        client: new ResumedClient(clientOptions),
+        snapshot: remote(parentStore, unnamed ? undefined : id),
+      };
+      if (failShutdown) failDockerRemoval();
+      const options = { sandbox: resumed };
+      const finish = async () => {
+        const result = stream
+          ? await run(agent, state, { ...options, stream: true })
+          : await run(agent, state, options);
+        if ('completed' in result) await result.completed;
+        return result.finalOutput;
+      };
+      if (sameStore) {
+        const message =
+          'Cannot resume separate sandbox workspaces from the same remote snapshot.';
+        if (failShutdown) {
+          const error = await finish().catch((reason: unknown) => reason);
+          expect(error).toBeInstanceOf(AggregateError);
+          const failure = error as AggregateError;
+          expect(failure.cause).toMatchObject({
+            message: expect.stringContaining(message),
+          });
+          expect(failure.errors[0]).toBe(failure.cause);
+          expect(failure.errors[1]).toMatchObject({
+            message: expect.stringMatching(/daemon unavailable/),
+          });
+        } else {
+          await expect(finish()).rejects.toThrow(message);
+        }
+        expect(resume).not.toHaveBeenCalled();
+        expect(await parentStore.load({ id })).toEqual(archive);
+        if (outer) {
+          // No caller can retrieve the intermediate runner's recovery state.
+          expect(save).not.toHaveBeenCalled();
+          expect(await readdir(root)).toEqual([]);
+        }
+      } else {
+        expect(await finish()).toContain('child-note');
+      }
+    },
+  );
+
+  it.each([
+    { stream: false, id: undefined },
+    { stream: true, id: undefined },
+    { stream: false, id: 'project' },
+    { stream: true, id: 'project' },
+    { stream: false, id: 'project', provided: 'client' },
+    { stream: false, id: 'project', provided: 'local' },
+    { stream: false, id: 'project', provided: 'manual' },
+  ])(
+    'restores each nested sandbox approval workspace (stream=$stream, id=$id, provided=$provided)',
+    async ({ stream, id, provided }) => {
+      const root = await sandboxSnapshotRoot();
+      const first = await mkdtemp(join(root, 'first-'));
+      const store = new InMemoryRemoteSnapshotStore();
+      const save = vi.spyOn(store, 'save');
+      const sandbox = (workspaceBaseDir: string) => ({
+        client: new UnixLocalSandboxClient({
+          workspaceBaseDir,
+          snapshot: { type: 'remote', store, id },
+        }),
+      });
+      const initial = sandbox(first);
+      const session = provided ? await initial.client.create() : undefined;
+      const parent = provided
+        ? nestedApproval(stream, 'child-note', initial)
+        : nestedApproval(stream);
+      const options = {
+        sandbox: provided === 'manual' ? { session } : { ...initial, session },
+      };
+      const pause = stream
+        ? await run(parent, 'Go', { ...options, stream: true })
+        : await run(parent, 'Go', options);
+      if ('completed' in pause) await pause.completed;
+      expect(pause.interruptions).toHaveLength(1);
+      const saved = pause.state.toString();
+      const manual =
+        provided === 'manual'
+          ? await initial.client.serializeSessionState(session!.state)
+          : undefined;
+      await session?.close();
+      await rm(first, { recursive: true });
+      // The explicitly configured child client still uses this base directory.
+      if (provided) await mkdir(first);
+      const state = await RunState.fromString(parent, saved);
+      state.approve(state.getInterruptions()[0]!);
+      const { client } = sandbox(root);
+      const resumed: SandboxRunConfig = { client };
+      if (manual)
+        resumed.sessionState = await client.deserializeSessionState(manual);
+      if (provided === 'local') resumed.snapshot = { type: 'local' };
+      const result = stream
+        ? await run(parent, state, { sandbox: resumed, stream: true })
+        : await run(parent, state, { sandbox: resumed });
+      if ('completed' in result) await result.completed;
+      expect(result.finalOutput).toBe('done');
+      const outputs = result.newItems
+        .filter((item) => item.type === 'tool_call_output_item')
+        .map((item) => item.output);
+      expect(outputs).toEqual([
+        expect.stringContaining('child-note'),
+        expect.stringContaining('parent-note'),
+      ]);
+      // Only the parent can replace the named archive at pause and completion.
+      const childId = id ? expect.not.stringMatching(id) : undefined;
+      expect(save.mock.calls.map(([args]) => args.id)).toEqual([
+        childId,
+        id,
+        childId,
+        id,
+      ]);
+    },
+  );
+
+  it.each([false, true])(
+    'protects a provided parent session on nested sandbox resume (shared=%s)',
+    async (shared) => {
+      const { client, snapshot } = await seededSnapshot();
+      const save = vi.spyOn(snapshot.store, 'save');
+      const session = await client.create();
+      try {
+        const parent = shared
+          ? nestedApproval(false, 'parent-note')
+          : nestedApproval(false, 'child-note', { client });
+        // The approved tool can finish the parent without another model turn.
+        parent.toolUseBehavior = 'stop_on_first_tool';
+        const sandbox = { client, session };
+        const pause = await run(parent, 'Go', { sandbox });
+        expect(pause.interruptions).toHaveLength(1);
+        pause.state.approve(pause.interruptions[0]!);
+        const result = await run(parent, pause.state, { sandbox });
+        expect(result.finalOutput).toContain(
+          shared ? 'parent-note' : 'child-note',
+        );
+        if (shared) {
+          expect(save).toHaveBeenCalled();
+          expect(
+            save.mock.calls.every(([args]) => args.id === snapshot.id),
+          ).toBe(true);
+        }
+      } finally {
+        await session.close();
+      }
+      const restored = await client.create({
+        snapshot: { ...snapshot, restoreOnCreate: true },
+      });
+      try {
+        expect(
+          new TextDecoder().decode(await restored.readFile({ path: 'note' })),
+        ).toBe('parent-note');
+      } finally {
+        await restored.close();
+      }
     },
   );
 
@@ -5295,6 +6207,969 @@ describe('sandbox runner integration', () => {
       }
     }
   });
+
+  async function seededSnapshot(restoreOnCreate?: boolean) {
+    const store = new InMemoryRemoteSnapshotStore();
+    const snapshot = {
+      type: 'remote' as const,
+      store,
+      id: 'project',
+      restoreOnCreate,
+    };
+    const workspaceBaseDir = await sandboxSnapshotRoot();
+    const client = new UnixLocalSandboxClient({
+      workspaceBaseDir,
+      snapshot,
+    });
+    const source = await client.create({
+      manifest: new Manifest({
+        entries: { note: file({ content: 'original' }) },
+      }),
+    });
+    await client
+      .serializeSessionState(source.state)
+      .finally(() => source.close());
+    const original = await store.load(snapshot);
+    return { client, snapshot, original, workspaceBaseDir };
+  }
+
+  function approvalRouter(worker: SandboxAgent) {
+    const transfer = handoff(worker);
+    return new Agent({
+      name: 'Router',
+      handoffs: [transfer],
+      tools: [
+        tool({
+          name: 'confirm',
+          description: 'Confirm the request.',
+          parameters: z.object({}),
+          needsApproval: true,
+          execute: async () => 'ok',
+        }),
+      ],
+      model: new ScriptedModel([
+        [functionCall('confirm', {}, { callId: 'approval' })],
+        [functionCall(transfer.toolName, {}, { callId: 'transfer' })],
+      ]),
+    });
+  }
+
+  describe.each(['UnixLocal', 'Docker'] as const)('%s handoff', (backend) => {
+    it.each([
+      ['failure', false],
+      ['failure', true],
+      ['cancel', false],
+      ['cancel', true],
+      ['success', false],
+      ['success', true],
+    ] as const)(
+      'saves the first sandbox after approval on %s (stream=%s)',
+      async (outcome, stream) => {
+        const { client, snapshot, original, workspaceBaseDir } =
+          await seededSnapshot();
+        const Client = snapshotClientFor(backend);
+        const controller = new AbortController();
+        const failure = new Error('Model failed');
+        const stop = () => {
+          if (outcome === 'cancel') {
+            controller.abort();
+            throw controller.signal.reason;
+          }
+          throw failure;
+        };
+        const worker = new SandboxAgent({
+          name: 'Worker',
+          defaultManifest: new Manifest({
+            entries: { note: file({ content: 'edited' }) },
+          }),
+          model: new ScriptedModel([
+            outcome === 'success'
+              ? [fakeModelMessage('done')]
+              : stream
+                ? modelStreamResponder(stop)
+                : modelResponder(stop),
+          ]),
+        });
+        const agent = approvalRouter(worker);
+        const paused = await run(agent, 'Go');
+        const state = await RunState.fromString(agent, paused.state.toString());
+        state.approve(state.getInterruptions()[0]!);
+        const options = {
+          sandbox: { client: new Client({ workspaceBaseDir, snapshot }) },
+          signal: controller.signal,
+        };
+        if (stream) {
+          const result = await run(agent, state, { ...options, stream: true });
+          if (outcome === 'failure') {
+            await expect(result.completed).rejects.toBe(failure);
+          } else {
+            await result.completed;
+            expect(result.cancelled).toBe(outcome === 'cancel');
+          }
+        } else if (outcome === 'success') {
+          expect((await run(agent, state, options)).finalOutput).toBe('done');
+        } else if (outcome === 'cancel') {
+          await expect(run(agent, state, options)).rejects.toMatchObject({
+            name: 'AbortError',
+          });
+        } else {
+          await expect(run(agent, state, options)).rejects.toBe(failure);
+        }
+
+        async function readNote(id: string) {
+          const restored = await client.create({
+            snapshot: { ...snapshot, id, restoreOnCreate: true },
+          });
+          try {
+            return new TextDecoder().decode(
+              await restored.readFile({ path: 'note' }),
+            );
+          } finally {
+            await restored.close();
+          }
+        }
+
+        const { id } = JSON.parse(state.toString()).sandbox.sessionState
+          .snapshot;
+        if (outcome === 'success') {
+          expect(id).toBe(snapshot.id);
+        } else {
+          expect(await snapshot.store.load(snapshot)).toEqual(original);
+          expect(await readNote(snapshot.id)).toBe('original');
+          expect(id).not.toBe(snapshot.id);
+        }
+        expect(await readNote(id)).toBe('edited');
+      },
+    );
+  });
+
+  it.each(['failure', 'cancel'])(
+    'skips an unreachable recovery archive after an internal stream %s',
+    async (outcome) => {
+      const { client, snapshot, original } = await seededSnapshot();
+      const save = vi.spyOn(snapshot.store, 'save');
+      const controller = new AbortController();
+      const stop = vi.fn(() => {
+        if (outcome === 'cancel') {
+          controller.abort();
+          throw controller.signal.reason;
+        }
+        throw new Error('Worker failed');
+      });
+      const router = approvalRouter(
+        new SandboxAgent({
+          name: 'Worker',
+          model: new ScriptedModel([modelStreamResponder(stop)]),
+        }),
+      );
+      const agent = new Agent({
+        name: 'Parent',
+        tools: [
+          router.asTool({
+            toolName: 'delegate',
+            toolDescription: 'Delegate the request.',
+            onStream: () => {},
+            runOptions: { sandbox: { client }, signal: controller.signal },
+          }),
+        ],
+        model: new ScriptedModel([
+          [functionCall('delegate', { input: 'Go' }, { callId: 'delegate' })],
+          [fakeModelMessage('done')],
+        ]),
+      });
+      const paused = await run(agent, 'Go');
+      paused.state.approve(paused.interruptions[0]!);
+      await run(agent, paused.state);
+      expect(stop).toHaveBeenCalledOnce();
+      expect(await snapshot.store.load(snapshot)).toEqual(original);
+      expect(save).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])(
+    'protects a named snapshot on fresh model failure (stream=%s)',
+    async (stream) => {
+      const { client, snapshot, original } = await seededSnapshot();
+      const save = vi.spyOn(snapshot.store, 'save');
+      const failure = new Error('Model failed');
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        model: new ScriptedModel([{ type: 'error', error: failure }]),
+      });
+      const sandbox = { client };
+      if (stream) {
+        const result = await run(agent, 'Hello', { sandbox, stream: true });
+        await expect(result.completed).rejects.toBe(failure);
+      } else {
+        await expect(run(agent, 'Hello', { sandbox })).rejects.toBe(failure);
+        expect(save).not.toHaveBeenCalled();
+      }
+      expect(await snapshot.store.load(snapshot)).toEqual(original);
+    },
+  );
+
+  it.each([false, true])(
+    'protects a named snapshot and recovers fresh edits after a timeout (stream=%s)',
+    async (stream) => {
+      const { client, snapshot, original } = await seededSnapshot(true);
+      const failure = new ModelTimeoutError({ timeoutMs: 1000 });
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        capabilities: [shell()],
+        model: new ScriptedModel([
+          [
+            functionCall(
+              'exec_command',
+              { cmd: 'printf edited >> note' },
+              { callId: 'edit' },
+            ),
+          ],
+          { type: 'error', error: failure },
+        ]),
+      });
+      const sandbox = { client };
+      if (stream) {
+        const result = await run(agent, 'Edit', { sandbox, stream: true });
+        await expect(result.completed).rejects.toBe(failure);
+      } else {
+        await expect(run(agent, 'Edit', { sandbox })).rejects.toBe(failure);
+      }
+      expect(await snapshot.store.load(snapshot)).toEqual(original);
+      const id = JSON.parse(failure.state!.toString()).sandbox.sessionState
+        .snapshot.id;
+      expect(id).not.toBe(snapshot.id);
+      const recovery = await client.create({ snapshot: { ...snapshot, id } });
+      try {
+        expect(
+          new TextDecoder().decode(await recovery.readFile({ path: 'note' })),
+        ).toBe('originaledited');
+      } finally {
+        await recovery.close();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'preserves both archives when a named snapshot retry times out (stream=%s)',
+    async (stream) => {
+      const { client, snapshot, original } = await seededSnapshot();
+      const first = new ModelTimeoutError({ timeoutMs: 1000 });
+      const second = new ModelTimeoutError({ timeoutMs: 1000 });
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        capabilities: [shell()],
+        model: new ScriptedModel([
+          { type: 'error', error: first },
+          [
+            functionCall(
+              'exec_command',
+              { cmd: 'printf retry >> note' },
+              { callId: 'edit' },
+            ),
+          ],
+          { type: 'error', error: second },
+          [fakeModelMessage('done')],
+        ]),
+      });
+      const attempt = async (saved?: string) => {
+        const input = saved ? await RunState.fromString(agent, saved) : 'Edit';
+        const sandbox = { client };
+        const result = stream
+          ? await run(agent, input, { sandbox, stream: true })
+          : await run(agent, input, { sandbox });
+        if ('completed' in result) await result.completed;
+        return result.finalOutput;
+      };
+      await expect(attempt()).rejects.toBe(first);
+      const incoming = first.state!.toString();
+      const checkpoint = JSON.parse(incoming).sandbox.sessionState.snapshot;
+      expect(checkpoint.id).not.toBe(snapshot.id);
+      const archive = await snapshot.store.load(checkpoint);
+
+      await expect(attempt(incoming)).rejects.toBe(second);
+      expect(await snapshot.store.load(snapshot)).toEqual(original);
+      expect(await snapshot.store.load(checkpoint)).toEqual(archive);
+      const recovery = second.state!.toString();
+      const next = JSON.parse(recovery).sandbox.sessionState.snapshot;
+      expect([snapshot.id, checkpoint.id]).not.toContain(next.id);
+
+      expect(await attempt(recovery)).toBe('done');
+      expect(await snapshot.store.exists(next)).toBe(false);
+      const published = await client.create({
+        snapshot: { ...snapshot, restoreOnCreate: true },
+      });
+      try {
+        expect(
+          new TextDecoder().decode(await published.readFile({ path: 'note' })),
+        ).toBe('retry');
+      } finally {
+        await published.close();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'protects a named snapshot on fresh cancellation (stream=%s)',
+    async (stream) => {
+      const { client, snapshot, original } = await seededSnapshot();
+      const controller = new AbortController();
+      const stop = () => {
+        controller.abort();
+        throw controller.signal.reason;
+      };
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        model: new ScriptedModel([
+          stream ? modelStreamResponder(stop) : modelResponder(stop),
+        ]),
+      });
+      const options = { sandbox: { client }, signal: controller.signal };
+      if (stream) {
+        const result = await run(agent, 'Hello', { ...options, stream: true });
+        await result.completed;
+        expect(result.cancelled).toBe(true);
+        expect(result.state._sandbox?.sessionState.snapshot?.id).toBeDefined();
+      } else {
+        await expect(run(agent, 'Hello', options)).rejects.toMatchObject({
+          name: 'AbortError',
+        });
+      }
+      expect(await snapshot.store.load(snapshot)).toEqual(original);
+    },
+  );
+
+  it.each([false, true])(
+    'protects a named snapshot on cancellation during archive capture (stream=%s)',
+    async (stream) => {
+      const { client, snapshot, original, workspaceBaseDir } =
+        await seededSnapshot();
+      const controller = new AbortController();
+      // Cancel after the model completes, while the provider is preparing the save.
+      const capture = workspaceArchive.createWorkspaceArchive;
+      const spy = vi
+        .spyOn(workspaceArchive, 'createWorkspaceArchive')
+        .mockImplementationOnce(async (...args) => {
+          const archive = await capture(...args);
+          controller.abort();
+          return archive;
+        });
+      onTestFinished(() => {
+        spy.mockRestore();
+      });
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        model: new ScriptedModel([[fakeModelMessage('done')]]),
+      });
+      const options = { sandbox: { client }, signal: controller.signal };
+      const save = vi.spyOn(snapshot.store, 'save');
+      if (stream) {
+        const result = await run(agent, 'Go', { ...options, stream: true });
+        await result.completed;
+        expect(result.cancelled).toBe(true);
+        expect(save).toHaveBeenCalledOnce();
+      } else {
+        await expect(
+          run(agent, 'Go', { ...options, cooperativeCancellation: true }),
+        ).rejects.toMatchObject({ name: 'AbortError' });
+        expect(save).not.toHaveBeenCalled();
+      }
+      expect(await readdir(workspaceBaseDir)).toEqual([]);
+      expect(await snapshot.store.load(snapshot)).toEqual(original);
+    },
+  );
+
+  it.each([false, true])(
+    'keeps an approval out of the Session if the fresh snapshot save fails (stream=%s)',
+    async (stream) => {
+      const { client, snapshot, original, workspaceBaseDir } =
+        await seededSnapshot();
+      const session = new MemorySession();
+      const failure = new Error('Archive save failed');
+      vi.spyOn(snapshot.store, 'save').mockRejectedValueOnce(failure);
+      const { agent } = sandboxConfirmation(
+        new ScriptedModel([
+          [functionCall('confirm', {}, { callId: 'approval' })],
+        ]),
+      );
+      const options = { session, sandbox: { client } };
+      if (stream) {
+        const result = await run(agent, 'Go', { ...options, stream: true });
+        await expect(result.completed).rejects.toBe(failure);
+      } else {
+        await expect(run(agent, 'Go', options)).rejects.toBe(failure);
+      }
+      expect(await session.getItems()).toEqual([]);
+      expect(await snapshot.store.load(snapshot)).toEqual(original);
+      expect(await readdir(workspaceBaseDir)).toEqual([]);
+    },
+  );
+
+  it.each([
+    'capture',
+    'unverifiable-append',
+    'cancel',
+    'cancel-docker',
+    'cancel-save',
+    'cancel-notification',
+    'cancel-read',
+  ] as const)(
+    'releases a fresh approval that cannot be returned (%s)',
+    async (phase) => {
+      const { snapshot, original, workspaceBaseDir } = await seededSnapshot();
+      // The Docker stub rejects live reuse, requiring a snapshot for a surviving pause.
+      const Client = snapshotClientFor(
+        phase === 'cancel-docker' ? 'Docker' : 'UnixLocal',
+      );
+      const client = new Client({ workspaceBaseDir, snapshot });
+      const save = vi.spyOn(snapshot.store, 'save');
+      const session = new MemorySession();
+      const controller = new AbortController();
+      const failure = new Error('Approval write failed');
+      if (
+        phase === 'cancel-notification' ||
+        phase === 'cancel-read' ||
+        phase === 'unverifiable-append'
+      ) {
+        const removeSink = addSandboxEventSink(async (event) => {
+          if (event.name !== 'sandbox.cleanup' || event.phase !== 'end') return;
+          await Promise.resolve();
+          if (phase === 'cancel-notification') {
+            controller.abort(failure);
+          } else if (phase === 'unverifiable-append') {
+            vi.spyOn(session, 'getItems').mockRejectedValueOnce(
+              new Error('No baseline'),
+            );
+            vi.spyOn(session, 'addItems').mockRejectedValueOnce(failure);
+          } else {
+            const read = session.getItems.bind(session);
+            vi.spyOn(session, 'getItems').mockImplementationOnce(
+              async (limit) => {
+                const items = await read(limit);
+                controller.abort(failure);
+                return items;
+              },
+            );
+          }
+        });
+        onTestFinished(removeSink);
+      } else if (phase === 'cancel-save') {
+        const store = InMemoryRemoteSnapshotStore.prototype.save.bind(
+          snapshot.store,
+        );
+        save.mockImplementationOnce(async (args) => {
+          const saved = await store(args);
+          controller.abort(failure);
+          return saved;
+        });
+      } else {
+        // Suspend at the last filesystem step before the Session and archive writes.
+        const capture = workspaceArchive.createWorkspaceArchive;
+        const spy = vi
+          .spyOn(workspaceArchive, 'createWorkspaceArchive')
+          .mockImplementationOnce(async (...args) => {
+            if (phase === 'capture') throw failure;
+            const archive = await capture(...args);
+            controller.abort(failure);
+            return archive;
+          });
+        onTestFinished(() => {
+          spy.mockRestore();
+        });
+      }
+      const { agent } = sandboxConfirmation(
+        new ScriptedModel([
+          [functionCall('confirm', {}, { callId: 'approval' })],
+        ]),
+      );
+      const dispose = vi.fn(async () => {});
+      agent.tools.push(
+        computerTool({
+          computer: { create: async () => new FakeComputer(), dispose },
+        }),
+      );
+      await expect(
+        run(agent, 'Go', {
+          session,
+          sandbox: { client },
+          signal: controller.signal,
+          cooperativeCancellation: true,
+        }),
+      ).rejects.toBe(failure);
+      if (
+        phase === 'cancel-read' ||
+        phase === 'unverifiable-append' ||
+        phase === 'cancel-save' ||
+        phase === 'cancel-notification'
+      ) {
+        expect(save).toHaveBeenCalledOnce();
+        const id = save.mock.calls[0]![0].id!;
+        expect(id).not.toBe(snapshot.id);
+        expect(await snapshot.store.exists({ id })).toBe(false);
+      } else {
+        expect(save).not.toHaveBeenCalled();
+      }
+      expect(await snapshot.store.load(snapshot)).toEqual(original);
+      expect(await session.getItems()).toEqual([]);
+      expect(await readdir(workspaceBaseDir)).toEqual([]);
+      expect(dispose).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('keeps input when a guardrail defers a streamed sandbox approval', async () => {
+    const { client } = await seededSnapshot();
+    const session = new MemorySession();
+    const { agent } = sandboxConfirmation(
+      new ScriptedModel([
+        [
+          functionCall('confirm', {}, { callId: 'approval' }),
+          {
+            type: 'hosted_tool_call',
+            name: 'file_search_call',
+            status: 'completed',
+            providerData: { type: 'file_search_call', queries: ['Go'] },
+          },
+        ],
+      ]),
+    );
+    agent.toolUseBehavior = 'stop_on_first_tool';
+    agent.outputGuardrails = [
+      {
+        name: 'check output',
+        execute: async () => ({
+          outputInfo: undefined,
+          tripwireTriggered: false,
+        }),
+      },
+    ];
+    const options = { session, sandbox: { client } };
+    const pause = await run(agent, 'Go', { ...options, stream: true });
+    await pause.completed;
+    const input = { type: 'message', role: 'user', content: 'Go' };
+    expect(await session.getItems()).toEqual([input]);
+    pause.state.approve(pause.interruptions[0]!);
+    await run(agent, pause.state, options);
+    expect(
+      (await session.getItems()).filter(
+        (item) => item.type === 'message' && item.role === 'user',
+      ),
+    ).toEqual([input]);
+  });
+
+  function failDockerRemoval() {
+    // Reject only container removal. Inspection still rejects live reuse.
+    const docker = vi.mocked(sandboxProcess.runSandboxProcess);
+    const command = docker.getMockImplementation()!;
+    docker.mockImplementation(async (...args) => {
+      const result = await command(...args);
+      if (args[1][0] !== 'rm') return result;
+      docker.mockImplementation(command);
+      return { ...result, status: 1, stderr: 'daemon unavailable' };
+    });
+  }
+
+  async function expectRunAndShutdownFailures(
+    completion: Promise<unknown>,
+    failure: Error,
+  ) {
+    const error = await completion.catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(AggregateError);
+    const aggregate = error as AggregateError;
+    expect(aggregate.cause).toBe(failure);
+    expect(aggregate.errors[0]).toBe(failure);
+    expect(aggregate.errors[1]).toMatchObject({
+      message: expect.stringMatching(/daemon unavailable/),
+    });
+  }
+
+  it.each([false, true])(
+    'reports both model failure and mandatory Docker shutdown failure (stream=%s)',
+    async (stream) => {
+      const { snapshot, original, workspaceBaseDir } = await seededSnapshot();
+      const Client = snapshotClientFor('Docker');
+      const client = new Client({ workspaceBaseDir, snapshot });
+      const failure = new Error('Model failed');
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        model: new ScriptedModel([{ type: 'error', error: failure }]),
+      });
+      failDockerRemoval();
+      const sandbox = { client };
+      const completion = stream
+        ? (await run(agent, 'Go', { sandbox, stream: true })).completed
+        : run(agent, 'Go', { sandbox });
+      await expectRunAndShutdownFailures(completion, failure);
+      expect(await snapshot.store.load(snapshot)).toEqual(original);
+    },
+  );
+
+  it('keeps a queued follow-up owned by the timeout state after failed shutdown', async () => {
+    const { snapshot, workspaceBaseDir } = await seededSnapshot();
+    const Client = snapshotClientFor('Docker');
+    const client = new Client({ workspaceBaseDir, snapshot });
+    const inputQueue = new RunInputQueue();
+    inputQueue.addInput('Follow up');
+    const failure = new ModelTimeoutError({ timeoutMs: 1000 });
+    const model = new ScriptedModel([
+      [fakeModelMessage('First answer')],
+      { type: 'error', error: failure },
+      [fakeModelMessage('Done')],
+    ]);
+    const agent: Agent = new SandboxAgent({ name: 'Worker', model });
+    failDockerRemoval();
+    const options = { sandbox: { client }, inputQueue };
+    await expectRunAndShutdownFailures(run(agent, 'Go', options), failure);
+    expect(failure.state!.pendingInput).toMatchObject([
+      { content: 'Follow up' },
+    ]);
+    expect(inputQueue.pendingInput).toEqual([]);
+    const result = await run(agent, failure.state!, options);
+    expect(result.finalOutput).toBe('Done');
+    expect(model.calls[2]!.request.input).toMatchObject([
+      { content: 'Go' },
+      { role: 'assistant' },
+      { content: 'Follow up' },
+    ]);
+  });
+
+  it('reports failed shutdown after a streamed input write and recovery save fail', async () => {
+    const { snapshot, original, workspaceBaseDir } = await seededSnapshot();
+    const Client = snapshotClientFor('Docker');
+    const client = new Client({ workspaceBaseDir, snapshot });
+    const controller = new AbortController();
+    const failure = new Error('Session write failed');
+    const session = new MemorySession();
+    vi.spyOn(session, 'addItems').mockRejectedValueOnce(failure);
+    const agent = new SandboxAgent({
+      name: 'Worker',
+      model: new ScriptedModel([
+        modelStreamResponder(() => {
+          controller.abort();
+          throw controller.signal.reason;
+        }),
+      ]),
+    });
+    const save = vi
+      .spyOn(snapshot.store, 'save')
+      .mockRejectedValueOnce(new Error('Save failed'));
+    failDockerRemoval();
+    const result = await run(agent, 'Go', {
+      sandbox: { client },
+      stream: true,
+      session,
+      signal: controller.signal,
+    });
+    await expectRunAndShutdownFailures(result.completed, failure);
+    expect(save).toHaveBeenCalledOnce();
+    expect(await snapshot.store.load(snapshot)).toEqual(original);
+  });
+
+  it('reports a failed Docker shutdown even if the recovery save also fails', async () => {
+    const { snapshot, original, workspaceBaseDir } = await seededSnapshot();
+    const Client = snapshotClientFor('Docker');
+    const client = new Client({ workspaceBaseDir, snapshot });
+    const failure = new ModelTimeoutError({ timeoutMs: 1000 });
+    const agent = new SandboxAgent({
+      name: 'Worker',
+      model: new ScriptedModel([
+        [functionCall('work', {}, { callId: 'work' })],
+        { type: 'error', error: failure },
+      ]),
+      tools: [
+        tool({
+          name: 'work',
+          description: 'Do work',
+          parameters: z.object({}),
+          execute: async () => 'done',
+        }),
+      ],
+    });
+    const save = vi
+      .spyOn(snapshot.store, 'save')
+      .mockRejectedValueOnce(new Error('Save failed'));
+    failDockerRemoval();
+    const result = await run(agent, 'Go', {
+      sandbox: { client },
+      stream: true,
+    });
+    await expectRunAndShutdownFailures(result.completed, failure);
+    expect(save).toHaveBeenCalledOnce();
+    expect(await snapshot.store.load(snapshot)).toEqual(original);
+  });
+
+  it('does not publish an approval when mandatory Docker shutdown fails', async () => {
+    const { snapshot, original, workspaceBaseDir } = await seededSnapshot();
+    const Client = snapshotClientFor('Docker');
+    const client = new Client({ workspaceBaseDir, snapshot });
+    const save = vi.spyOn(snapshot.store, 'save');
+    const session = new MemorySession();
+    const { agent } = sandboxConfirmation(
+      new ScriptedModel([
+        [functionCall('confirm', {}, { callId: 'approval' })],
+      ]),
+    );
+    const dispose = vi.fn(async () => {});
+    agent.tools.push(
+      computerTool({
+        computer: { create: async () => new FakeComputer(), dispose },
+      }),
+    );
+    failDockerRemoval();
+    await expect(
+      run(agent, 'Go', { session, sandbox: { client } }),
+    ).rejects.toThrow(/daemon unavailable/);
+    expect(await session.getItems()).toEqual([]);
+    expect(await snapshot.store.load(snapshot)).toEqual(original);
+    expect(save).toHaveBeenCalledOnce();
+    expect(
+      await snapshot.store.exists({ id: save.mock.calls[0]![0].id! }),
+    ).toBe(false);
+    expect(dispose).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])(
+    'retains a failed streamed approval only if the Session can reconcile it (recoverable=%s)',
+    async (recoverable) => {
+      const { client, snapshot, original, workspaceBaseDir } =
+        await seededSnapshot();
+      const save = vi.spyOn(snapshot.store, 'save');
+      const session = new MemorySession();
+      const failure = new Error('Append failed');
+      vi.spyOn(session, 'addItems').mockRejectedValueOnce(failure);
+      const { agent } = sandboxConfirmation(
+        new ScriptedModel([
+          modelResponder(() => {
+            if (!recoverable)
+              vi.spyOn(session, 'getItems').mockRejectedValue(
+                new Error('History unavailable'),
+              );
+            return {
+              usage: new Usage(),
+              output: [functionCall('confirm', {}, { callId: 'approval' })],
+            };
+          }),
+          [fakeModelMessage('done')],
+        ]),
+      );
+      const options = { session, sandbox: { client } };
+      const pause = await run(agent, 'Go', { ...options, stream: true });
+      await expect(pause.completed).rejects.toBe(failure);
+      expect(await snapshot.store.load(snapshot)).toEqual(original);
+      // An unconfirmed append must be reconciled with the original live state.
+      const id = save.mock.calls[0]![0].id!;
+      if (!recoverable) {
+        expect(await snapshot.store.exists({ id })).toBe(false);
+        expect(await readdir(workspaceBaseDir)).toEqual([]);
+        await expect(run(agent, pause.state, options)).rejects.toThrow(
+          'Cannot verify Session history',
+        );
+        return;
+      }
+      expect(await snapshot.store.exists({ id })).toBe(true);
+      pause.state.approve(pause.interruptions[0]!);
+      expect((await run(agent, pause.state, options)).finalOutput).toBe('done');
+      expect(await snapshot.store.exists({ id })).toBe(false);
+    },
+  );
+
+  it.each([true, false])(
+    'reconciles a rejected fresh approval with the original Session (committed=%s)',
+    async (committed) => {
+      const { client, snapshot, original } = await seededSnapshot(true);
+      const session = new MemorySession();
+      const failure = new Error('Lost approval acknowledgement');
+      const append = session.addItems.bind(session);
+      vi.spyOn(session, 'addItems').mockImplementationOnce(async (items) => {
+        if (committed) await append(items);
+        throw failure;
+      });
+      const { agent, execute } = sandboxConfirmation(
+        new ScriptedModel([
+          [functionCall('confirm', {}, { callId: 'approval' })],
+          [fakeModelMessage('done')],
+        ]),
+      );
+      const save = vi.spyOn(snapshot.store, 'save');
+      const options = { session, sandbox: { client } };
+      const error = await run(agent, 'Go', options).catch(
+        (error: unknown) => error,
+      );
+      expect(await session.getItems()).toHaveLength(committed ? 2 : 0);
+      expect(await snapshot.store.load(snapshot)).toEqual(original);
+      expect(error).toBeInstanceOf(SystemError);
+      const failureWithState = error as SystemError;
+      expect(failureWithState.cause).toBe(failure);
+      const state = failureWithState.state as RunState<unknown, typeof agent>;
+      expect(() => state.toString()).toThrow(/original RunState/);
+      const id = save.mock.calls[0]![0].id!;
+      expect(id).not.toBe(snapshot.id);
+      expect(await snapshot.store.exists({ id })).toBe(true);
+      state.approve(state.getInterruptions()[0]!);
+      await expect(
+        run(agent, state, { ...options, session: new MemorySession() }),
+      ).rejects.toThrow(/same local Session/);
+      expect(execute).not.toHaveBeenCalled();
+      expect((await run(agent, state, options)).finalOutput).toBe('done');
+      expect(execute).toHaveBeenCalledOnce();
+      expect((await session.getItems()).map((item) => item.type)).toEqual([
+        'message',
+        'function_call',
+        'function_call_result',
+        'message',
+      ]);
+      expect(await snapshot.store.exists({ id })).toBe(false);
+    },
+  );
+
+  it('stops approval recovery when a peer saves during the Session read', async () => {
+    const { client, snapshot, original } = await seededSnapshot();
+    const session = new MemorySession();
+    // Start the peer before the approval is pending, then hold its response.
+    const started = createSandboxBarrier(2);
+    const publish = createSandboxBarrier(2);
+    const peer = new Agent({
+      name: 'Peer',
+      model: new ScriptedModel([
+        modelResponder(async () => {
+          await started();
+          await publish();
+          return {
+            output: [fakeModelMessage('Peer reply')],
+            usage: new Usage(),
+          };
+        }),
+      ]),
+    });
+    const publisher = run(peer, 'Peer input', { session });
+    await started();
+    const { agent, execute } = sandboxConfirmation(
+      new ScriptedModel([
+        [functionCall('confirm', {}, { callId: 'approval' })],
+        [fakeModelMessage('done')],
+      ]),
+    );
+    vi.spyOn(session, 'addItems').mockRejectedValueOnce(
+      new Error('Append failed'),
+    );
+    const options = { session, sandbox: { client } };
+    const error = await run(agent, 'Go', options).catch(
+      (error: unknown) => error,
+    );
+    const state = (error as SystemError).state as RunState<
+      unknown,
+      typeof agent
+    >;
+    state.approve(state.getInterruptions()[0]!);
+    const read = session.getItems.bind(session);
+    vi.spyOn(session, 'getItems').mockImplementationOnce(async (limit) => {
+      const stale = await read(limit);
+      await publish();
+      await publisher;
+      return stale;
+    });
+    await expect(run(agent, state, options)).rejects.toThrow(
+      /Session history changed/,
+    );
+    await expect(run(agent, state, options)).rejects.toThrow(
+      /Session history changed/,
+    );
+    expect(execute).not.toHaveBeenCalled();
+    expect(await session.getItems()).toMatchObject([
+      { content: 'Peer input' },
+      { role: 'assistant', content: [{ text: 'Peer reply' }] },
+    ]);
+    expect(await snapshot.store.load(snapshot)).toEqual(original);
+  });
+
+  it.each(['append', 'compaction'] as const)(
+    'recovers a fresh approval after Session commit when cancelled during %s',
+    async (phase) => {
+      const { client, snapshot, original } = await seededSnapshot(true);
+      const session = new MemorySession();
+      const controller = new AbortController();
+      const reason = new Error('Cancelled after append');
+      if (phase === 'append') {
+        const append = session.addItems.bind(session);
+        vi.spyOn(session, 'addItems').mockImplementationOnce(async (items) => {
+          await append(items);
+          controller.abort(reason);
+        });
+      } else {
+        // The append and compaction both resolve before the final cancellation check.
+        Object.assign(session, {
+          runCompaction: async () => controller.abort(reason),
+        });
+      }
+      const { agent, execute } = sandboxConfirmation(
+        new ScriptedModel([
+          [functionCall('confirm', {}, { callId: 'approval' })],
+          [fakeModelMessage('done')],
+        ]),
+      );
+      const options = {
+        session,
+        sandbox: { client },
+        cooperativeCancellation: true,
+      };
+      const error = await run(agent, 'Go', {
+        ...options,
+        signal: controller.signal,
+      }).catch((error: unknown) => error);
+      expect(await session.getItems()).toMatchObject([
+        { content: 'Go' },
+        { type: 'function_call', callId: 'approval' },
+      ]);
+      expect(await snapshot.store.load(snapshot)).toEqual(original);
+      expect(error).toBeInstanceOf(SystemError);
+      const failure = error as SystemError;
+      expect(failure.cause).toBe(reason);
+      const serialized = failure.state!.toString();
+      const id = JSON.parse(serialized).sandbox.sessionState.snapshot.id;
+      expect(id).not.toBe(snapshot.id);
+      expect(await snapshot.store.exists({ id })).toBe(true);
+      const restored = await RunState.fromString(agent, serialized);
+      restored.approve(restored.getInterruptions()[0]!);
+      expect((await run(agent, restored, options)).finalOutput).toBe('done');
+      expect(execute).toHaveBeenCalledOnce();
+      expect((await session.getItems()).map((item) => item.type)).toEqual([
+        'message',
+        'function_call',
+        'function_call_result',
+        'message',
+      ]);
+      expect(await snapshot.store.exists({ id })).toBe(false);
+    },
+  );
+
+  it.each([false, true])(
+    'persists a fresh named approval once and resumes it (stream=%s)',
+    async (stream) => {
+      const { client, snapshot, original } = await seededSnapshot();
+      const session = new MemorySession();
+      const append = vi.spyOn(session, 'addItems');
+      const { agent } = sandboxConfirmation(
+        new ScriptedModel([
+          [functionCall('confirm', {}, { callId: 'approval' })],
+          [fakeModelMessage('done')],
+        ]),
+      );
+      const options = { session, sandbox: { client } };
+      const pause = stream
+        ? await run(agent, 'Go', { ...options, stream: true })
+        : await run(agent, 'Go', options);
+      if ('completed' in pause) await pause.completed;
+      expect(append).toHaveBeenCalledOnce();
+      expect(await snapshot.store.load(snapshot)).toEqual(original);
+      const id = JSON.parse(pause.state.toString()).sandbox.sessionState
+        .snapshot.id;
+      expect(id).not.toBe(snapshot.id);
+      expect(await snapshot.store.exists({ id })).toBe(true);
+      const restored = await RunState.fromString(agent, pause.state.toString());
+      restored.approve(restored.getInterruptions()[0]!);
+      expect((await run(agent, restored, options)).finalOutput).toBe('done');
+      expect(await snapshot.store.load(snapshot)).not.toEqual(original);
+      expect(await snapshot.store.exists({ id })).toBe(false);
+    },
+  );
 
   it('replaces a named client snapshot without loading it on a fresh run', async () => {
     const root = await sandboxSnapshotRoot();

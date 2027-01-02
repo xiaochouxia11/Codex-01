@@ -1,3 +1,8 @@
+import {
+  parentSnapshotsKey,
+  type ParentSnapshots,
+} from './sandbox/internal/snapshotPersistence';
+import type { RemoteSnapshotStore } from './sandbox/snapshot';
 import type { RunConfig } from './run';
 import type { Model } from './model';
 import { mergeModelSettings } from './runner/modelSettingsMerge';
@@ -23,10 +28,42 @@ function hasOwn(value: object, key: PropertyKey): boolean {
   return Object.prototype.hasOwnProperty.call(value, key);
 }
 
+export const snapshotsForAgentTool = Symbol('snapshotsForAgentTool');
+
+// Share claims across concurrent and queued agent tools in the same turn.
+export function siblingSnapshots(resuming: boolean): ParentSnapshots {
+  const owners = new WeakMap<RemoteSnapshotStore, Map<string, object>>();
+  return (store, id, workspace, previousId) => {
+    if (workspace === 'resume') return false;
+    // An unopened sibling or a timed-out write can still own a name after
+    // approval. Only the workspace already using it may publish there.
+    if (resuming && previousId !== id) return true;
+    let claims = owners.get(store);
+    if (!claims) owners.set(store, (claims = new Map()));
+    const owner = claims.get(id);
+    if (owner) return owner !== workspace;
+    // Both save and retirement consult this guard before awaiting the store.
+    claims.set(id, workspace);
+    return false;
+  };
+}
+
 export function setAgentToolParentRunConfigOnDetails(
   details: object,
-  parentRunConfig: Partial<RunConfig> | undefined,
+  parentRunConfig:
+    | (Partial<RunConfig> & {
+        [snapshotsForAgentTool]?: () => ParentSnapshots | undefined;
+      })
+    | undefined,
+  siblings?: ParentSnapshots,
 ): void {
+  const ancestors = parentRunConfig?.[snapshotsForAgentTool]?.();
+  const reserved: ParentSnapshots | undefined =
+    ancestors && siblings
+      ? (...args) => ancestors(...args) || siblings(...args)
+      : (ancestors ?? siblings);
+  if (reserved)
+    Object.defineProperty(details, parentSnapshotsKey, { value: reserved });
   const safeParentRunConfig = {
     ...getInheritedAgentToolRunConfig(parentRunConfig, undefined),
     // The invoking tool needs this policy even though nested runners do not inherit it.

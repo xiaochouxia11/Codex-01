@@ -1,6 +1,15 @@
 import { UserError } from '../../../errors';
 import { SandboxConfigError, SandboxSnapshotNotFoundError } from '../../errors';
-import type { SandboxArchiveLimits } from '../../client';
+import {
+  parentSnapshots,
+  snapshotPublicationKey,
+  type ParentSnapshots,
+  type SnapshotPublication,
+} from '../../internal/snapshotPersistence';
+import type {
+  SandboxArchiveLimits,
+  SandboxSessionSerializationOptions,
+} from '../../client';
 import {
   isNoopSnapshotSpec,
   type RemoteSnapshot,
@@ -123,6 +132,9 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
   providerName: string,
   state: TState,
   spec: SnapshotSpec | null,
+  options: SandboxSessionSerializationOptions & {
+    [snapshotPublicationKey]?: SnapshotPublication;
+  },
   capture: <T>(
     operation: (source: LocalSnapshotState) => Promise<T>,
   ) => Promise<T> = (operation) => operation(state),
@@ -133,6 +145,8 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
     return null;
   }
   if (isRemoteSnapshotSpec(spec)) {
+    const publication =
+      spec.id === undefined ? undefined : options[snapshotPublicationKey];
     const { fingerprint, data } = await capture(async (source) => ({
       fingerprint: await computeLocalSnapshotFingerprint(source),
       data: await createWorkspaceArchive(
@@ -140,17 +154,41 @@ export async function persistLocalSnapshot<TState extends LocalSnapshotState>(
         localSnapshotExcludedPaths(source),
       ),
     }));
-    const saved = await spec.store.save({
-      id: spec.id,
-      data,
-      metadata: spec.metadata,
-    });
+    const action = publication?.disposition();
+    if (action === 'skip') return null;
+    // Keep the named destination available to the parent through approval
+    // and resume, including when the child finishes before the parent saves.
+    const reserved = parentSnapshots(options);
+    const fork =
+      action === 'fork' ||
+      (spec.id !== undefined &&
+        reserved?.(
+          spec.store,
+          spec.id,
+          state,
+          state.snapshot?.type === 'remote' ? state.snapshot.id : undefined,
+        ));
+    const id = fork ? randomUUID() : spec.id;
+    const { store } = spec;
+    const saved = await store.save({ id, data, metadata: spec.metadata });
+    // Only this operation's newly allocated ID can be discarded before delivery.
+    if (publication && fork && id && saved.id === id && store.delete) {
+      publication.discardFork = async () => {
+        await store.delete?.({ id });
+      };
+    }
     const snapshot: RemoteSnapshot = {
       id: saved.id,
       type: 'remote',
       ...(saved.metadata ? { metadata: saved.metadata } : {}),
     };
-    await replaceLocalSnapshot(state, snapshot);
+    // Recovery must leave the incoming checkpoint usable. Cancellation can
+    // also arrive after save was submitted but before retiring that checkpoint.
+    if (publication && publication.disposition() !== 'rotate') {
+      state.snapshot = snapshot;
+    } else {
+      await replaceLocalSnapshot(state, snapshot, reserved);
+    }
     replaceLocalSnapshotFingerprint(state, fingerprint);
     return snapshot;
   }
@@ -221,6 +259,7 @@ export function rehydrateLocalSnapshotSpec(
 export async function replaceLocalSnapshot<TState extends LocalSnapshotState>(
   state: TState,
   snapshot: LocalSandboxSnapshot | null,
+  reserved?: ParentSnapshots,
 ): Promise<void> {
   const previousSnapshot = state.snapshot;
   state.snapshot = snapshot;
@@ -236,7 +275,12 @@ export async function replaceLocalSnapshot<TState extends LocalSnapshotState>(
     previousSnapshot.id !== snapshot?.id
   ) {
     const store = remoteSnapshotStoreFromSpec(state);
-    await store?.delete?.({ id: previousSnapshot.id }).catch(() => undefined);
+    if (
+      store &&
+      !reserved?.(store, previousSnapshot.id, state, previousSnapshot.id)
+    ) {
+      await store.delete?.({ id: previousSnapshot.id }).catch(() => undefined);
+    }
   }
 }
 

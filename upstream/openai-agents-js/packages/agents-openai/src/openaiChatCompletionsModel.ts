@@ -1,6 +1,7 @@
 import { rejectPersistentReasoning } from '@openai/agents-core/utils/internal';
 import {
   isOfficialOpenAIEndpoint,
+  isRegionalOpenAIBaseURL,
   requiresChatCompletionFinishReason,
 } from './utils/openaiEndpoint';
 import {
@@ -895,7 +896,9 @@ export class OpenAIChatCompletionsModel implements Model {
       );
     if (
       (defaultForTools || defaultForSampling) &&
-      isOfficialOpenAIEndpoint(this.#client.baseURL, 'http')
+      (isOfficialOpenAIEndpoint(this.#client.baseURL, 'http') ||
+        (requestData.model === 'gpt-6-luna' &&
+          isRegionalOpenAIBaseURL(this.#client.baseURL)))
     ) {
       requestData.reasoning_effort = 'none';
     }

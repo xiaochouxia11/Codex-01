@@ -66,6 +66,7 @@ import type { InputQueue } from './runInputQueue/inMemory';
 import type { RemoteConsumer } from './runInputQueue/remoteConsumer';
 import { RunResult, StreamedRunResult } from './result';
 import {
+  assertDistinctAgentToolSnapshots,
   assertPendingSessionCompactionTerminalAuthority,
   assertResumableCallbackOutputs,
   RunState,
@@ -89,6 +90,8 @@ import { DEFAULT_MAX_TURNS } from './runner/constants';
 import { StreamEvent, StreamEventResponseCompleted } from './types/protocol';
 import type { Session, SessionInputCallback } from './memory/session';
 import type { SandboxRunConfig } from './sandbox/client';
+import { snapshotsForAgentTool } from './agentToolRunConfig';
+import { parentSnapshots } from './sandbox/internal/snapshotPersistence';
 import { SandboxRuntimeManager } from './sandbox/runtime';
 import { assertSandboxSaveSucceeded } from './sandbox/runtime/sessionState';
 import type { SandboxRuntimeModel } from './sandbox/runtime/agentPreparation';
@@ -246,7 +249,11 @@ import type {
   RunErrorHandlers,
 } from './runner/errorHandlers';
 import {
+  checkNonStreamingCancellation,
+  primaryRunError,
+  SandboxRunCleanupError,
   finalizeSandboxRuntime,
+  namedSnapshotPublication,
   isSandboxRuntimeAgent,
   prepareSandboxInterruptedTurnResume,
   type SandboxMemoryPersistenceContext,
@@ -884,11 +891,12 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       }
       return result;
     } catch (error) {
+      const primary = primaryRunError(error);
       await live
         .finish(
           !(input instanceof RunState) &&
             // A nested runner can propagate an error carrying its own state.
-            !(error instanceof AgentsError && error.state === live.owner),
+            !(primary instanceof AgentsError && primary.state === live.owner),
         )
         .catch(() => {});
       throw error;
@@ -928,6 +936,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         this.config.runHandoffInputGuardrails) === true;
     if (input instanceof RunState) {
       await input._assertHandoffGuardrails(runHandoffInputGuardrails);
+      await assertDistinctAgentToolSnapshots(
+        input,
+        options.sandbox ?? this.config.sandbox,
+      );
     }
     if (
       input instanceof RunState &&
@@ -1246,7 +1258,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           return streamResult;
         }
         checkCancellation(runContext);
-        const runResult = await this.#runIndividualNonStream(
+        return await this.#runIndividualNonStream(
           agent,
           preparedInput,
           effectiveOptions,
@@ -1278,8 +1290,6 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           sessionCompaction,
           sessionReasoningItemIds,
         );
-        checkCancellation(runContext);
-        return runResult;
       };
 
       if (this.config.tracingDisabled) {
@@ -1306,9 +1316,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             }
             return result;
           } catch (error) {
-            if (error instanceof AgentsError && error.state) {
-              error.state._trace = null;
-              error.state.setCurrentAgentSpan(undefined);
+            const primary = primaryRunError(error);
+            if (primary instanceof AgentsError && primary.state) {
+              primary.state._trace = null;
+              primary.state.setCurrentAgentSpan(undefined);
             }
             throw error;
           }
@@ -1559,7 +1570,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
   #getAgentToolParentRunConfig<
     TContext,
     TAgent extends Agent<TContext, AgentOutputType>,
-  >(options: SharedRunOptions<TContext, TAgent>): Partial<RunConfig> {
+  >(
+    options: SharedRunOptions<TContext, TAgent>,
+    sandboxRuntime: SandboxRuntimeManager<TContext>,
+  ) {
     const hasSandboxOverride = typeof options.sandbox !== 'undefined';
     const hasToolExecutionOverride =
       typeof options.toolExecution !== 'undefined';
@@ -1569,6 +1583,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       typeof options.toolNameCollisionPolicy !== 'undefined';
     const hasTracingOverride = typeof options.tracing !== 'undefined';
     if (
+      !this.config.sandbox &&
+      !parentSnapshots(options) &&
       !hasSandboxOverride &&
       !hasToolExecutionOverride &&
       !hasToolNotFoundBehaviorOverride &&
@@ -1579,6 +1595,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     }
     return {
       ...this.config,
+      [snapshotsForAgentTool]: () => sandboxRuntime.snapshotsForAgentTool(),
       ...(hasSandboxOverride ? { sandbox: options.sandbox } : {}),
       ...(hasToolExecutionOverride
         ? { toolExecution: options.toolExecution }
@@ -1619,7 +1636,9 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     sessionCompaction?: SessionCompactionState,
     sessionReasoningItemIds?: Set<string>,
   ): Promise<RunResult<TContext, TAgent>> {
-    return withNewSpanContext(async () => {
+    let snapshotPublication:
+      ReturnType<typeof namedSnapshotPublication> | undefined;
+    const runResult = await withNewSpanContext(async () => {
       // if we have a saved state we use that one, otherwise we create a new one
       const isResumedState = input instanceof RunState;
       const state = isResumedState
@@ -1652,13 +1671,16 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       const sandboxRuntime = new SandboxRuntimeManager<TContext>({
         startingAgent,
         sandboxConfig: options.sandbox ?? this.config.sandbox,
+        parentSnapshots: parentSnapshots(options),
         traceIncludeSensitiveData: this.config.traceIncludeSensitiveData,
         runState: isResumedState
           ? (state as RunState<TContext, Agent<TContext, AgentOutputType>>)
           : undefined,
       });
-      const agentToolParentRunConfig =
-        this.#getAgentToolParentRunConfig(options);
+      const agentToolParentRunConfig = this.#getAgentToolParentRunConfig(
+        options,
+        sandboxRuntime,
+      );
       const resolvedReasoningItemIdPolicy =
         options.reasoningItemIdPolicy ??
         (isResumedState ? state._reasoningItemIdPolicy : undefined) ??
@@ -1751,7 +1773,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       const live = activeInput(options.inputQueue);
       let followup: Followup | undefined;
       let runError: unknown;
-      const attemptedRunErrorHandlers = new WeakSet<object>();
+      const attemptedRunErrorHandlers = new Set<object>();
       let currentTurnSpan: ReturnType<typeof startTurnSpan> | undefined;
       let turnPendingModelRequest: TurnPreparationSnapshot | undefined;
       let guardrailTracker = createGuardrailTracker();
@@ -2015,7 +2037,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           state._context,
           currentStep.output,
         );
-        return completeResult(result);
+        return result;
       };
 
       try {
@@ -2749,8 +2771,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               options.signal?.throwIfAborted();
               const answer = await finalizeCurrentOutput();
               followup = live && (await this.#followup(state, options));
-              if (!followup) return answer;
-              completedResult = undefined;
+              if (!followup) return completeResult(answer);
               completedResultPersisted = false;
               continue;
             }
@@ -2824,7 +2845,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               });
         if (errorHandled) {
           try {
-            return await finalizeCurrentOutput(errorHandled);
+            return completeResult(await finalizeCurrentOutput(errorHandled));
           } catch (finalizationError) {
             recordNonStreamingError(finalizationError);
             throw finalizationError;
@@ -2859,35 +2880,9 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         const preserveSandboxSessions =
           !!state.checkpointReason ||
           state._currentStep?.type === 'next_step_interruption';
-        try {
-          try {
-            await finalizeSandboxRuntime({
-              state: state as RunState<
-                TContext,
-                Agent<TContext, AgentOutputType>
-              >,
-              sandboxRuntime,
-              preserveSessionsForInterruption: preserveSandboxSessions,
-              finishAgentSpanForInterruption:
-                Boolean(taskSpan) || runError !== undefined,
-              runError,
-              groupId: this.config.groupId,
-              memoryContext: sandboxMemoryRunContext,
-              runAgent: async (agent, input, runOptions) =>
-                await this.run(agent, input, runOptions),
-              tracingParent:
-                taskSpan?.span ??
-                state._currentAgentSpan ??
-                invocationSpanParent,
-            });
-          } catch (error) {
-            setRunnerSpanError(
-              taskSpan,
-              error,
-              this.config.traceIncludeSensitiveData,
-            );
-            await Promise.reject(error);
-          }
+        const persistPendingResult = async (
+          persistenceOptions?: SessionPersistenceOptions,
+        ) => {
           const resultToPersist = completedResult ?? persistenceCheckpoint;
           if (resultToPersist && !completedResultPersisted) {
             try {
@@ -2895,7 +2890,9 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                 resultToPersist,
                 // The current response is already redacted; append the full
                 // suffix so earlier completed turns remain replayable.
-                cancelledOutputRedacted ? { runCompaction: false } : undefined,
+                cancelledOutputRedacted
+                  ? { runCompaction: false }
+                  : persistenceOptions,
               );
             } catch (error) {
               setRunnerSpanError(
@@ -2917,11 +2914,77 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               await Promise.reject(error);
             }
           }
+        };
+        // A conflict also needs recovery and cleanup error handling when
+        // the caller no longer specifies a destination ID.
+        const guardSnapshots =
+          sandboxRuntime.hasNamedSnapshot() ||
+          ChildCheckpointError.isSandboxConflict(runError);
+        snapshotPublication = guardSnapshots
+          ? namedSnapshotPublication({
+              state,
+              completed: !!completedResult,
+              failure: completedResult ? undefined : { error: runError },
+              // The caller retains the input state even on a plain model error.
+              callerHasState:
+                (isResumedState && !nestedRunners.has(this)) ||
+                attemptedRunErrorHandlers.size > 0,
+              signal: options.signal,
+              persistSession:
+                completedResult && !completedResultPersisted && persistResult
+                  ? persistPendingResult
+                  : undefined,
+            })
+          : undefined;
+        try {
+          try {
+            await finalizeSandboxRuntime({
+              state: state as RunState<
+                TContext,
+                Agent<TContext, AgentOutputType>
+              >,
+              sandboxRuntime,
+              preserveSessionsForInterruption: preserveSandboxSessions,
+              finishAgentSpanForInterruption:
+                Boolean(taskSpan) || runError !== undefined,
+              runError,
+              snapshotPublication,
+              groupId: this.config.groupId,
+              memoryContext: sandboxMemoryRunContext,
+              runAgent: async (agent, input, runOptions) =>
+                await this.run(agent, input, runOptions),
+              tracingParent:
+                taskSpan?.span ??
+                state._currentAgentSpan ??
+                invocationSpanParent,
+            });
+          } catch (error) {
+            if (snapshotPublication?.failure) {
+              await Promise.reject(
+                new SandboxRunCleanupError(
+                  snapshotPublication.failure.error,
+                  error,
+                ),
+              );
+            } else {
+              setRunnerSpanError(
+                taskSpan,
+                error,
+                this.config.traceIncludeSensitiveData,
+              );
+              await Promise.reject(error);
+            }
+          }
+          if (completedResult && snapshotPublication?.failure)
+            await Promise.reject(snapshotPublication.failure.error);
+          if (!snapshotPublication?.afterCleanup) await persistPendingResult();
         } finally {
           finishRunnerSpan(taskSpan);
         }
       }
     });
+    checkNonStreamingCancellation(runResult.state, snapshotPublication);
+    return runResult;
   }
 
   /**
@@ -3000,7 +3063,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       options.outputGuardrailBlockedMessage === undefined
         ? this.config.outputGuardrailBlockedMessage
         : options.outputGuardrailBlockedMessage;
-    const agentToolParentRunConfig = this.#getAgentToolParentRunConfig(options);
+    const agentToolParentRunConfig = this.#getAgentToolParentRunConfig(
+      options,
+      sandboxRuntime,
+    );
     const useTaskAndTurnSpans =
       !this.config.tracingDisabled && includeTaskAndTurnSpans(options.tracing);
     // Tracks when we resume an approval interruption so the next run-again step stays in the same turn.
@@ -3010,7 +3076,9 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     const live = activeInput(options.inputQueue);
     let followup: Followup | undefined;
     let runFailure: { error: unknown } | undefined;
-    const attemptedRunErrorHandlers = new WeakSet<object>();
+    let modelStreamAborted = false;
+    let pendingApprovalWrite: (() => Promise<void>) | undefined;
+    const attemptedRunErrorHandlers = new Set<object>();
     let suppressStreamInputPersistence = false;
     const resumedStateHasPersistedToolOutput =
       isResumedState && hasPersistedToolOutput(result.state);
@@ -3264,8 +3332,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             streamStepItemsToRunResult(result, [
               preparedErrorOutput.deferredItem,
             ]);
-            if (live) {
-              // Settle completed only after the stream loop releases its queue.
+            if (live || sandboxRuntime.hasNamedSnapshot()) {
+              // Let queue release and mandatory sandbox cleanup settle first.
               result._preserveQueuedItemsOnError();
               throw error;
             }
@@ -4031,6 +4099,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               await awaitInputGuardrails();
               await commitDeferredLocalPendingInput?.();
               await reconcileStreamAbortIfNeeded();
+              modelStreamAborted = true;
               return;
             }
             primaryFailure = { error };
@@ -4240,9 +4309,19 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             // We are done for now. Don't run any output guardrails.
             if (!serverManagesConversation) {
               // The first pause can append both the input and the approval call.
-              await saveStreamResultWithCompactionOwnership({
-                recoverStoppedWrite: !isResumedState,
-              });
+              const saveApproval = () =>
+                saveStreamResultWithCompactionOwnership({
+                  recoverStoppedWrite: !isResumedState,
+                });
+              if (
+                options.session &&
+                sandboxRuntime.hasNamedSnapshot() &&
+                !this.#shouldDeferInterruptedSessionItems(result.state)
+              ) {
+                pendingApprovalWrite = saveApproval;
+              } else {
+                await saveApproval();
+              }
             }
             return;
           case 'next_step_handoff':
@@ -4329,6 +4408,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       }
       let sessionFailure: { error: unknown } | undefined;
       if (
+        !pendingApprovalWrite &&
         ensureStreamInputPersisted &&
         sentInputToModel &&
         !guardrailTracker.failed &&
@@ -4363,6 +4443,19 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         (result.cancelled || !runFailure) &&
         result.state._currentStep?.type !== 'next_step_final_output';
       if (cancelledAfterDelivery) checkpointAcceptedInput(result.state);
+      const guardSnapshots =
+        sandboxRuntime.hasNamedSnapshot() ||
+        ChildCheckpointError.isSandboxConflict(runFailure?.error);
+      const snapshotPublication = guardSnapshots
+        ? namedSnapshotPublication({
+            failure: runFailure ?? sessionFailure,
+            modelStreamAborted,
+            callerHasState:
+              !nestedRunners.has(this) || attemptedRunErrorHandlers.size > 0,
+            stream: result,
+            persistSession: pendingApprovalWrite,
+          })
+        : undefined;
       const preserveSandboxSessions =
         !cancelledAfterDelivery &&
         canResumeStreamInput(result.state) &&
@@ -4383,6 +4476,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             finishAgentSpanForInterruption:
               Boolean(taskSpan) || Boolean(runFailure),
             runError: runFailure?.error,
+            snapshotPublication,
             groupId: this.config.groupId,
             memoryContext: sandboxMemoryRunContext,
             runAgent: async (agent, input, runOptions) =>
@@ -4393,7 +4487,14 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               invocationSpanParent,
           });
         } catch (error) {
-          if (sessionFailure) {
+          if (snapshotPublication?.failure) {
+            await Promise.reject(
+              new SandboxRunCleanupError(
+                snapshotPublication.failure.error,
+                error,
+              ),
+            );
+          } else if (sessionFailure) {
             logger.warn(
               'Both streamed session persistence and sandbox cleanup failed.',
             );
@@ -4408,6 +4509,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             await Promise.reject(error);
           }
         }
+        if (!runFailure) sessionFailure ??= snapshotPublication?.failure;
         if (sessionFailure) {
           if (!runFailure) {
             setRunnerSpanError(
@@ -4504,6 +4606,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       const sandboxRuntime = new SandboxRuntimeManager<TContext>({
         startingAgent: agent,
         sandboxConfig: options.sandbox ?? this.config.sandbox,
+        parentSnapshots: parentSnapshots(options),
         traceIncludeSensitiveData: this.config.traceIncludeSensitiveData,
         runState: isResumedState
           ? (state as RunState<TContext, Agent<TContext, AgentOutputType>>)
