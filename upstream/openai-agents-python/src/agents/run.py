@@ -1082,6 +1082,7 @@ class AgentRunner:
                     ),
                     run_state=run_state,
                 )
+                resources.enter_context(sandbox_runtime._session_manager.agent_tool_scope())
                 prompt_cache_key_resolver = PromptCacheKeyResolver.from_run_state(
                     run_state=run_state,
                 )
@@ -2954,7 +2955,11 @@ class AgentRunner:
                     finally:
                         # Release the sandbox and agent guard even if earlier cleanup is cancelled.
                         try:
-                            await sandbox_runtime.cleanup(completed_result)
+                            await sandbox_runtime.cleanup(
+                                completed_result,
+                                failed=returning_result is None,
+                                retained_state=isinstance(input, RunState),
+                            )
                         except Exception as error:
                             if returning_result is not None and (
                                 returning_result.interruptions
@@ -3448,6 +3453,7 @@ class AgentRunner:
                 custom_span(name="Agent run", disabled=True)
                 if run_config.tracing_disabled
                 else contextlib.nullcontext(),
+                sandbox_runtime._session_manager.agent_tool_scope(),
                 _session_history_scope(session, run_state),
                 agent_tool_configuration_run(configuration_agent),
                 input_guardrail_tool_gate_scope(
